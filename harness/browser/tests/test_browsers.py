@@ -385,6 +385,10 @@ class Browser(NamedTuple):
     again: Callable[[], Awaitable[Page]]
 
 
+# Said of a tab that crashed, so that its test's failure isn't read as one.
+LOST = "the browser's own process ended; no check of the member failed"
+
+
 def machine_now() -> str:
     """The memory the machine has left and who holds most of it, for a tab that
     crashed: its own log says nothing about either."""
@@ -439,7 +443,7 @@ async def browser(
             page = context.pages[0] if context.pages else await context.new_page()
             page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
             page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
-            page.on("crash", lambda _: print(f"[{engine} page crashed]\n{machine_now()}"))
+            page.on("crash", lambda _: print(f"[{engine} page crashed] {LOST}\n{machine_now()}"))
             page.on(
                 "worker",
                 lambda w: w.on("console", lambda m: print(f"[{engine} worker] {m.text}")),
@@ -839,6 +843,8 @@ class Member:
 
     def __init__(self, page: Page, relay: RelayProcess, name: str) -> None:
         self.page, self.name = page, name
+        # How many of its workers were ended in the middle of something.
+        self.stopped = 0
         self.settings = json.dumps({"relay": {"url": relay.ws_url}})
 
     async def worker(self, call: str, *args: object) -> Any:
@@ -1693,6 +1699,217 @@ async def test_a_member_that_joined_goes_on_in_a_new_worker(
     assert await texts(main, 2) == ["text 3", "text 4"]
     await main.done("POST", path, {"text": "text 5"})
     assert await texts(other, 1) == ["text 5"]
+
+
+# -- the node's own receive, stopped anywhere ----------------------------------
+
+
+def stops_in(points: list[str], what: str) -> list[str]:
+    """Every point of the node and its core that receiving `what` passes: a
+    `message`, a `commit` or a `welcome`."""
+    own, core = ("welcome.", "join.") if what == "welcome" else ("receive.", "process.")
+    passed = [p for p in points if p.startswith((own, f"core.{core}", "core.consume."))]
+    if what == "commit":
+        # Its event, between the record, the agent's notice and the mark.
+        return passed + [p for p in points if p.startswith("event.")]
+    return [p for p in passed if p != "core.process.after_merge"]
+
+
+async def holds(member: Member, group: str) -> dict[str, Any]:
+    return await member.worker("memberHolds", group)
+
+
+async def stopped(main: Member, where: str, cause: Callable[[], Awaitable[object]]) -> None:
+    """What `cause` has the relay send `main` stops its worker `where`, and
+    the page ends it there."""
+    async with main.page.expect_console_message(lambda m: "crash: " in m.text) as said:
+        await cause()
+    await main.page.evaluate("(key) => window.endWorker(key)", main.name)
+    assert (await said.value).text == f"crash: stopped at {where}"
+    # Counted, for a tab that a browser loses as one of them ends.
+    main.stopped += 1
+    print(f"end {main.stopped} of a worker: {where}")
+
+
+class Watched(NamedTuple):
+    """A group of an owner, a control member that is never stopped, and `main`."""
+
+    main: Member
+    owner: Member
+    control: Member
+    group: str
+
+    async def say(self, text: str) -> None:
+        await self.owner.done("POST", f"/v0/groups/{self.group}/messages", {"text": text})
+
+    async def commit(self, turns: int) -> None:
+        """A commit that changes nothing here."""
+        await self.owner.done("POST", f"/v0/groups/{self.group}/policy", {"max_agent_turns": turns})
+
+    async def since(self, member: Member, before: dict[str, Any]) -> dict[str, Any]:
+        """What `member` holds, of its inbox and events what came after `before`."""
+        now = await holds(member, self.group)
+        return now | {k: now[k][len(before[k]) :] for k in ("inbox", "events")}
+
+    async def alike(self, mine: dict[str, Any], theirs: dict[str, Any]) -> None:
+        """`main` comes to hold what the control member does since these, and
+        has nothing left to finish."""
+        until = asyncio.get_running_loop().time() + 30
+        while True:
+            got = await self.since(self.main, mine)
+            want = await self.since(self.control, theirs)
+            if got == want or asyncio.get_running_loop().time() > until:
+                break
+            await asyncio.sleep(0.05)
+        assert got == want
+        assert (got["unconsumed"], got["integrity"]) == (0, ["ok"])
+
+
+async def heard(member: Member, group: str) -> None:
+    """`member` holds the one message that a joiner sends by itself, what it
+    accepts. A test that notes what `member` holds before that takes it for
+    something new."""
+    until = asyncio.get_running_loop().time() + 30
+    while True:
+        inbox = (await holds(member, group))["inbox"]
+        # The owner's commit or Welcome, and the joiner.
+        senders = {sender.removeprefix("welcome:") for sender, _, _ in inbox}
+        if len(senders) == 2:
+            return
+        assert asyncio.get_running_loop().time() < until, inbox
+        await asyncio.sleep(0.05)
+
+
+async def watched(page: Page, relay: RelayProcess) -> Watched:
+    main, owner, control = (Member(page, relay, name) for name in ("main", "owner", "control"))
+    for member in (main, owner, control):
+        await member.open()
+    group = (await owner.done("POST", "/v0/groups", {"name": "Stopped"}))["group_id"]
+    for member, told in ((control, owner), (main, control)):
+        url = (await owner.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+        await member.done("POST", "/v0/invites/accept", {"url": url})
+        await joined(owner, group, member)
+        await heard(told, group)
+    return Watched(main, owner, control, group)
+
+
+@pytest.mark.timeout(400)
+@pytest.mark.parametrize("what", ["message", "commit"])
+async def test_a_member_ended_at_any_point_of_a_receive_loses_and_doubles_nothing(
+    page: Page, listed_relay: RelayProcess, what: str
+) -> None:
+    """The member's worker is ended at each point of its node's receive of a
+    message or a commit. A new worker opens the member, the relay sends what
+    wasn't acknowledged, and it ends where a member of the same group is that
+    was never stopped: the same view of the group, the same inbox and events,
+    and its agent gets each message once."""
+    w = await watched(page, listed_relay)
+    stops = stops_in(await w.main.worker("memberPoints"), what)
+    assert len(stops) >= 9, stops
+    text = 0
+    for n, point in enumerate(stops):
+        mine, theirs = await holds(w.main, w.group), await holds(w.control, w.group)
+        await w.main.worker("memberStopAt", point)
+        sent = []
+        if what == "message":
+            text += 1
+            sent.append(f"text {text}")
+            await stopped(w.main, point.removeprefix("core."), partial(w.say, sent[-1]))
+        else:
+            await stopped(w.main, point.removeprefix("core."), partial(w.commit, 10 + n))
+        await w.main.open()
+        text += 1
+        sent.append(f"text {text}")
+        await w.say(sent[-1])
+        assert await texts(w.main, len(sent)) == sent, point
+        assert await texts(w.control, len(sent)) == sent, point
+        await w.alike(mine, theirs)
+
+
+@pytest.mark.timeout(400)
+async def test_a_member_ended_at_any_point_of_a_join_joins_once(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """The same for a Welcome, against a join in which nothing was stopped."""
+    main, owner = Member(page, listed_relay, "main"), Member(page, listed_relay, "owner")
+    await main.open()
+    await owner.open()
+    whole: dict[str, Any] | None = None
+    for point in ["", *stops_in(await main.worker("memberPoints"), "welcome")]:
+        group = (await owner.done("POST", "/v0/groups", {"name": "Joined"}))["group_id"]
+        url = (await owner.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+        await main.done("POST", "/v0/invites/accept", {"url": url})
+        request = await join_request(owner)
+        approve = partial(owner.done, "POST", f"/v0/approvals/{request}/approve", {})
+        if point:
+            await main.worker("memberStopAt", point)
+            await stopped(main, point.removeprefix("core."), approve)
+            await main.open()
+        else:
+            await approve()
+        await main.until(
+            "GET",
+            "/v0/groups",
+            lambda got, group=group: any(
+                g["group_id"] == group and g["status"] == "active" for g in got["groups"]
+            ),
+        )
+        path = f"/v0/groups/{group}/messages"
+        await owner.done("POST", path, {"text": "text 1"})
+        assert await texts(main, 1) == ["text 1"], point
+        await main.done("POST", path, {"text": "text 2"})
+        assert await texts(owner, 1) == ["text 2"], point
+        got = await holds(main, group)
+        assert got["view"] == (await holds(owner, group))["view"], point
+        assert (got["unconsumed"], got["integrity"]) == (0, ["ok"]), point
+        shape = {
+            "inbox": [state for _, _, state in got["inbox"]],
+            "events": [kind for kind, _ in got["events"]],
+        }
+        whole = whole or shape
+        assert shape == whole, point
+
+
+@pytest.mark.timeout(400)
+async def test_a_member_ended_between_two_file_calls_loses_and_doubles_nothing(
+    page: Page, listed_relay: RelayProcess, rng: random.Random
+) -> None:
+    """The same for a member ended before a call that changes a file, or with
+    half of a write done, while it receives a message, a commit and a message
+    in its epoch. The files change in these calls only. The places are drawn
+    from the run's seed."""
+    w = await watched(page, listed_relay)
+    text, calls, rounds = 0, 0, 12
+    for n in range(rounds + 1):
+        mine, theirs = await holds(w.main, w.group), await holds(w.control, w.group)
+        # A receive makes a few calls more or fewer than another, so not up to
+        # the last ones: the points above are there too.
+        nth = 1 + int((n - 1 + rng.random()) * 0.9 * calls / rounds) if n else 0
+        await w.main.worker("memberStopAtFileCall", nth, n % 4 == 3)
+        sent = [f"text {text + 1}", f"text {text + 2}"]
+        text += 2
+
+        async def three(n: int = n, sent: list[str] = sent) -> None:
+            await w.say(sent[0])
+            await w.commit(10 + n)
+            await w.say(sent[1])
+
+        if n:
+            await stopped(w.main, f"file call {nth}", three)
+            await w.main.open()
+        else:
+            await three()
+            # What the agent then takes isn't part of the receive.
+            await w.alike(mine, theirs)
+            calls = await w.main.worker("memberFileCalls")
+            print(f"{calls} calls")
+            assert calls > rounds
+        assert await texts(w.main, 2) == sent, nth
+        assert await texts(w.control, 2) == sent, nth
+        await w.alike(mine, theirs)
+
+
+# -- how a module that ended is replaced -----------------------------------------
 
 
 @pytest.mark.timeout(240)

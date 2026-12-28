@@ -82,6 +82,12 @@ impl ArmedFailpoints {
         Ok(())
     }
 
+    /// Every failpoint of the code under test.
+    #[must_use]
+    pub fn points(&self) -> &'static [&'static str] {
+        self.points
+    }
+
     /// The failpoints that fired, in order.
     #[must_use]
     pub fn fired(&self) -> Vec<String> {

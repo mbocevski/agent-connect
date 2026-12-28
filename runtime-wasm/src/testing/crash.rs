@@ -6,7 +6,7 @@
 //! A receive is what the runtime does with a frame, in its order: the core
 //! processes it and keeps the result in its journal (`mls.sqlite3`), the
 //! result goes into the inbox (`daemon.sqlite3`), and the journal's entry is
-//! consumed. The node itself isn't in the browser build yet.
+//! consumed. The node's own receive is tested in `node_crash.rs`.
 //!
 //! The worker stops at one of the core's failpoints, at one of
 //! [`HANDOVER`]'s points around the inbox, or before a call on OPFS's files
@@ -37,11 +37,11 @@ const HANDOVER: [&str; 3] = ["handover.before", "handover.in_tx", "handover.afte
 #[wasm_bindgen(module = "/js/crash.js")]
 extern "C" {
     #[wasm_bindgen(js_name = stopHere)]
-    fn stop_here(at: &str);
+    pub(super) fn stop_here(at: &str);
     #[wasm_bindgen(js_name = watchFiles)]
-    fn watch_files(at: u32, half: bool);
+    pub(super) fn watch_files(at: u32, half: bool);
     #[wasm_bindgen(js_name = fileCalls)]
-    fn file_calls() -> u32;
+    pub(super) fn file_calls() -> u32;
 }
 
 /// One frame from the relay.
