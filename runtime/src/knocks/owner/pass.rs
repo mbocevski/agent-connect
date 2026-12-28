@@ -6,7 +6,7 @@
 //! The knocker's side of the pass, a sent knock that never got its
 //! Welcome (`lapse_due`), is the host's: the knocker's knocks.
 
-use super::{Abort, KnockOwnerHost, OwnerKnocks, event, in_tx, obj, received, s};
+use super::{Abort, KnockOwnerHost, OwnerKnocks, UNDECIDED, event, in_tx, obj, received, s};
 use crate::inbound::Failure;
 use crate::introductions;
 use crate::ledger::{self, Ledger};
@@ -14,7 +14,7 @@ use crate::owner_domains::{self, OpenAuto};
 use crate::platform::{StorageError, Tx};
 use crate::policy::Verdict;
 use crate::store::knocks::{self, KnockRequestRow};
-use crate::store::{budgets, ledger as ledger_rows, owner_domains as table, trust};
+use crate::store::{budgets, knockers, ledger as ledger_rows, owner_domains as table, trust};
 use crate::trust::identity_fingerprint;
 
 use super::GIVE_UP_SECS;
@@ -221,6 +221,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
             trust::purge_autos(tx, now - retention_days * DAY)?;
             knocks::purge(tx, now - RETENTION_SECS)?;
             knocks::purge_sent(tx, now - RETENTION_SECS)?;
+            knockers::purge(tx, now)?;
             table::purge_history(tx, now - owner_domains::HISTORY_RETENTION_SECS)?;
             Ok(())
         })
@@ -271,28 +272,29 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     }
 
     /// Decide a request a human or a rule may still decide, in the caller's
-    /// transaction (`_decide`).
-    fn decide_in(
+    /// transaction (`_decide`); `false` if it was decided already.
+    pub(super) fn decide_in(
         &self,
         tx: &mut dyn Tx,
         batch: &mut Vec<crate::emit::Event>,
         row: &KnockRequestRow,
         status: &str,
         kind: &str,
-    ) -> Result<(), Abort> {
+    ) -> Result<bool, Abort> {
         let host = &self.host;
         let request_id = row.request_id.as_str();
         let decision = knocks::Decision {
-            expect: &["pending", "auto", "checking"],
+            expect: &UNDECIDED,
             ..knocks::Decision::default()
         };
-        if knocks::decide(tx, request_id, status, host.now(), &decision)? {
-            self.audit(tx, row, status, "")?;
-            let cause = format!("knock={request_id}/{status}");
-            let data = obj(vec![("request_id", s(request_id))]);
-            event(host, tx, batch, kind, &cause, &data)?;
+        if !knocks::decide(tx, request_id, status, host.now(), &decision)? {
+            return Ok(false);
         }
-        Ok(())
+        self.audit(tx, row, status, "")?;
+        let cause = format!("knock={request_id}/{status}");
+        let data = obj(vec![("request_id", s(request_id))]);
+        event(host, tx, batch, kind, &cause, &data)?;
+        Ok(true)
     }
 }
 

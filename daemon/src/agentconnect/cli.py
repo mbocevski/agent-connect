@@ -33,6 +33,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import typer
 
@@ -1425,6 +1426,7 @@ def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
             "note_verified": a["note_verified"],
             "lapses_at": a["lapses_at"],
             "known": a["known"],
+            **{k: a[k] for k in ("earlier_knocks",) if k in a},
         }
     info = api.request("GET", f"/v0/groups/{a['group_id']}")
     return {
@@ -1455,6 +1457,11 @@ def _history(known: dict[str, Any]) -> str:
     return text
 
 
+def _counts(earlier: dict[str, Any]) -> str:
+    """How an identity's earlier knocks ended."""
+    return f"{int(earlier['rejected'])} rejected, {int(earlier['lapsed'])} lapsed"
+
+
 def _print_knock_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
     listing = v["listing"]
     _say(
@@ -1470,8 +1477,11 @@ def _print_knock_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
             f'  note         "{clean(v["note"])}" (written by the knocker, not verified)',
             as_json=as_json,
         )
+    _say(f"  identity     {v['identity']}", as_json=as_json)
     _say(f"  fingerprint  {v['fingerprint']}", as_json=as_json)
     _say(f"  history      {_history(v['known'])}", as_json=as_json)
+    if "earlier_knocks" in v:
+        _say(f"  knocked      before: {_counts(v['earlier_knocks'])}", as_json=as_json)
     _say(f"  lapses       {_when(int(v['lapses_at']))}", as_json=as_json)
 
 
@@ -1785,12 +1795,17 @@ def approvals_reject(request_id: str, config: ConfigOpt = None, as_json: JsonOpt
             else:
                 typer.echo(f"Dropped held message {request_id}.")
             return
-        _pending(api, request_id)
+        request = _pending(api, request_id)
         api.request("POST", f"/v0/approvals/{request_id}/reject")
         if as_json:
             emit_json({"request_id": request_id, "status": "rejected"})
-        else:
-            typer.echo(f"Rejected {request_id}.")
+            return
+        typer.echo(f"Rejected {request_id}.")
+        if request.get("kind") == "knock":
+            typer.echo(
+                "Its knocks are dropped for at least 24 hours. To drop them for good: "
+                f"agentconnect trust block {request['identity']}"
+            )
 
 
 # -- verification (human) -------------------------------------------------------------
@@ -3846,6 +3861,78 @@ def trust_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
             typer.echo(f"{who}{label}")
         if rule is not None and not rule["enabled"]:
             typer.echo("The pinned rule is disabled: these approve nothing until it is enabled.")
+
+
+@trust_app.command(
+    "block",
+    cls=IdArgsCommand,
+    help="Block an identity (the `identity` line of its knock in `agentconnect approvals`): "
+    "its knocks are dropped from now on, those that wait are rejected, and no standing rule "
+    "approves it. A request to join through an invite waits for you. Groups you share with it "
+    f"already stay: remove it there with `agentconnect remove`. {HUMAN_ONLY_HELP}",
+)
+def trust_block(
+    identity: Annotated[str, typer.Argument(help="An identity (ac:v0:...).")],
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        body = {"identity": identity.strip()}
+        out = connect(config, human=True).request("POST", "/v0/trust/blocks", body)
+        if as_json:
+            emit_json(out)
+            return
+        typer.echo(f"Blocked {out['identity']}.")
+        if out["rejected"]:
+            typer.echo(f"Rejected {out['rejected']} of its knocks that waited.")
+        if out["groups"]:
+            typer.echo("It is still in these groups with you:")
+            for group_id in out["groups"]:
+                typer.echo(f"  agentconnect remove {group_id} {out['identity']}")
+
+
+@trust_app.command(
+    "unblock",
+    cls=IdArgsCommand,
+    help="End the block of an identity, or its pause after a knock you rejected, and forget "
+    f"how many of its knocks were rejected or lapsed. {HUMAN_ONLY_HELP}",
+)
+def trust_unblock(
+    identity: Annotated[str, typer.Argument(help="An identity (ac:v0:...).")],
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        path = f"/v0/trust/blocks/{quote(identity.strip(), safe=':')}"
+        out = connect(config, human=True).request("DELETE", path)
+        if as_json:
+            emit_json(out)
+            return
+        typer.echo(f"Unblocked {out['identity']}.")
+
+
+@trust_app.command(
+    "blocked",
+    help="List the identities you block, and those whose knocks are dropped for a while "
+    f"because you rejected one or one lapsed. {HUMAN_ONLY_HELP}",
+)
+def trust_blocked(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        out = connect(config, human=True).request("GET", "/v0/trust/blocks")
+        if as_json:
+            emit_json(out)
+            return
+        if not out["blocks"]:
+            typer.echo("Nobody is blocked or paused.")
+        for b in out["blocks"]:
+            blocked = b["blocked_at"] is not None
+            state = (
+                f"blocked since {_when(b['blocked_at'])}"
+                if blocked
+                else f"paused until {_when(b['paused_until'])}"
+            )
+            typer.echo(f"{b['identity']}  {state}  knocks: {_counts(b)}")
+            typer.echo(f"  fingerprint {b['fingerprint']}")
 
 
 @trust_rule_app.command("enable", help=f"Enable a rule again. {HUMAN_ONLY_HELP}")

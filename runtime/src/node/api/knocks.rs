@@ -14,13 +14,16 @@ use serde_json::Value;
 
 use super::{Caller, internal, not_ported};
 use crate::errors::ApiError;
+use crate::json_object;
 use crate::knocks::LookupError;
 use crate::knocks::routes::{self, Who};
 use crate::node::Node;
 use crate::node::knocker::KnockerPort;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
+use crate::store::knockers;
 use crate::tokens::Human;
+use crate::trust::identity_fingerprint;
 
 /// The port the knock routes wait for while the node's knocker isn't
 /// started.
@@ -333,6 +336,61 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Ok(done) => Ok(Some(Json::from(&done))),
             Err(crate::knocks::owner::OwnerError::Api(e)) => Err(e),
             Err(crate::knocks::owner::OwnerError::Failed(f)) => Err(internal(&f.reason)),
+        }
+    }
+
+    /// `GET /v0/trust/blocks`: the identities the human blocks, and those that
+    /// are paused after a rejected or lapsed knock. **The human's only.**
+    ///
+    /// # Errors
+    ///
+    /// `500 internal`.
+    pub fn blocks(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
+        let now = self.now_secs();
+        let all = self.api_tx(|tx| knockers::refused(tx, now))?;
+        let shown = all.iter().map(|k| {
+            let fingerprint = identity_fingerprint(&k.identity).unwrap_or_default();
+            let paused = (k.paused_until > now).then_some(k.paused_until);
+            json_object! {
+                "identity": k.identity.as_str(),
+                "fingerprint": fingerprint.as_str(),
+                "blocked_at": k.blocked_at.map_or(Json::Null, Json::from),
+                "paused_until": paused.map_or(Json::Null, Json::from),
+                "rejected": k.rejected,
+                "lapsed": k.lapsed,
+            }
+        });
+        Ok(json_object! {"blocks": Json::Array(shown.collect())})
+    }
+
+    /// `POST /v0/trust/blocks` ([`crate::knocks::owner::OwnerKnocks::block`]).
+    /// **The human's only.**
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for what can't be blocked, or `500 internal`.
+    pub fn block(&self, human: &Human<'_>, identity: &str) -> Result<Json, ApiError> {
+        self.owner_knock_port()?
+            .block(human, identity)
+            .map_err(|e| match e {
+                crate::knocks::owner::OwnerError::Api(e) => e,
+                crate::knocks::owner::OwnerError::Failed(f) => internal(&f.reason),
+            })
+    }
+
+    /// `DELETE /v0/trust/blocks/{identity}`: its block and its pause end, and
+    /// what was counted is forgotten. **The human's only.**
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for an identity that is neither blocked nor remembered,
+    /// or `500 internal`.
+    pub fn unblock(&self, _human: &Human<'_>, identity: &str) -> Result<Json, ApiError> {
+        if self.api_tx(|tx| knockers::unblock(tx, identity))? {
+            Ok(json_object! {"identity": identity})
+        } else {
+            let why = "that identity is neither blocked nor paused";
+            Err(ApiError::new(404, "not_found", why))
         }
     }
 }

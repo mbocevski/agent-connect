@@ -972,7 +972,11 @@ this order:
    (§6.2, "Replays", is the same rule for JoinRequests.) On top of that:
    at most one pending approval per knocker identity per door.
 7. Apply the local limits: at most 32 pending knocks per door; the rest are
-   dropped. Local policy (§10.6) may only tighten these limits.
+   dropped. Local policy (§10.6) may only tighten these limits. It MAY drop
+   the knocks of an identity for a while after the human rejected one or
+   one lapsed, and those of an identity that the human blocks. A block is
+   set and ended only through a human-only surface, and no standing rule
+   approves an identity while it is blocked.
 8. Apply the owner's standing rules, if any (§6.6.4). Otherwise, queue a
    **human** approval. It shows the listing name, the knocker's display
    name and note as unverified text, the knocker's fingerprint (§2), and

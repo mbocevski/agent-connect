@@ -21,7 +21,7 @@ use crate::rules::connections;
 use crate::store::knocks::{self, Decision, KnockRequestRow};
 use crate::store::membership::{self, NewGroup};
 use crate::store::trust::{self as trust_store, AutoConnection};
-use crate::store::{groups, invites, listings, members, outbox, savepoint};
+use crate::store::{groups, invites, knockers, listings, members, outbox, savepoint};
 use crate::tokens::Human;
 use crate::trust::{MAX_PURPOSE_CHARS, identity_fingerprint, one_line};
 
@@ -80,26 +80,41 @@ fn description(content: &str) -> Result<String, StorageError> {
 /// What this runtime already knows about a knocker (`_known`): the active
 /// groups it shares with it, and those where the human verified it.
 fn known(tx: &dyn Tx, identity: &str) -> Result<Json, StorageError> {
-    let (mut shared, mut verified) = (0_i64, Vec::new());
+    let shared = shared(tx, identity)?;
+    let verified = shared.iter().filter(|g| g.verified);
+    Ok(obj(vec![
+        ("groups", n(i64::try_from(shared.len()).unwrap_or(i64::MAX))),
+        (
+            "verified_in",
+            Json::Array(verified.map(|g| s(&g.name)).collect()),
+        ),
+    ]))
+}
+
+/// An active group that a knocker is in too.
+pub(super) struct Shared {
+    pub group_id: String,
+    name: String,
+    verified: bool,
+}
+
+/// The active groups that this runtime shares with `identity`.
+pub(super) fn shared(tx: &dyn Tx, identity: &str) -> Result<Vec<Shared>, StorageError> {
+    let mut shared = Vec::new();
     for g in groups::all(tx)? {
         if g.status != "active" {
             continue;
         }
-        let Some(member) = members::of(tx, &g.group_id)?
-            .into_iter()
-            .find(|m| m.identity == identity)
-        else {
-            continue;
-        };
-        shared += 1;
-        if member.verified {
-            verified.push(s(&g.name));
+        let members = members::of(tx, &g.group_id)?;
+        if let Some(member) = members.iter().find(|m| m.identity == identity) {
+            shared.push(Shared {
+                group_id: g.group_id,
+                name: g.name,
+                verified: member.verified,
+            });
         }
     }
-    Ok(obj(vec![
-        ("groups", n(shared)),
-        ("verified_in", Json::Array(verified)),
-    ]))
+    Ok(shared)
 }
 
 /// Python's `str()` of a member instance's `instance_id`.
@@ -404,6 +419,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// The store's, also for a request whose identity isn't one.
     pub fn approvals(&self, _human: &Human<'_>) -> Result<Vec<Json>, Failure> {
         self.expire_due(None)?;
+        let now = self.host.now();
         in_tx(&self.host, |tx, _| {
             let mut out = Vec::new();
             for r in knocks::in_states(tx, &["pending"])? {
@@ -431,6 +447,14 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 if let Some(domain) = r.owner_domain.as_deref() {
                     fields.push(("owner_domain", s(domain)));
                     fields.push(("owner_domain_check", opt(r.owner_check.as_deref())));
+                }
+                let before = knockers::known(tx, &r.identity, now)?;
+                if before.rejected > 0 || before.lapsed > 0 {
+                    let counts = vec![
+                        ("rejected", n(before.rejected)),
+                        ("lapsed", n(before.lapsed)),
+                    ];
+                    fields.push(("earlier_knocks", obj(counts)));
                 }
                 out.push(obj(fields));
             }
@@ -808,7 +832,11 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 continue;
             };
             if knock_lapsed(now, r.lapses_at) || force == Some(r.request_id.as_str()) {
-                self.decide(&r, "expired", "knock_expired")?;
+                // Only one that the human left waiting says that nobody looked,
+                // not one that they approved too late.
+                let waited = r.status == "pending" && force.is_none();
+                let note: Option<super::Note> = if waited { Some(knockers::lapse) } else { None };
+                self.decide(&r, "expired", "knock_expired", note)?;
             }
         }
         for id in ids(&["approving"])? {

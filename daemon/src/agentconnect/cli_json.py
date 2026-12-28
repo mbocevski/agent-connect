@@ -194,6 +194,7 @@ APPROVAL: dict[str, Any] = {
     "ts?": "int",
     "lapses_at?": "int",
     "known?": {"groups": "int", "verified_in": ["str"]},
+    "earlier_knocks?": {"rejected": "int", "lapsed": "int"},
     "owner_domain?": "str",
     "owner_domain_check?": Opt("str"),
     "device_key?": Opt("str"),
@@ -377,6 +378,7 @@ SCHEMAS: dict[str, Any] = {
                 "note_verified?": "bool",
                 "lapses_at?": "int",
                 "known?": {"groups": "int", "verified_in": ["str"]},
+                "earlier_knocks?": {"rejected": "int", "lapsed": "int"},
             }
         ],
         "messages": [HELD],
@@ -498,6 +500,20 @@ SCHEMAS: dict[str, Any] = {
     "trust pin": {"rule": RULE, "moved": [MOVE]},
     "trust unpin": {"rule": Opt(RULE)},
     "trust list": {"pins": [PIN]},
+    "trust block": {"identity": "str", "rejected": "int", "groups": ["str"]},
+    "trust unblock": {"identity": "str"},
+    "trust blocked": {
+        "blocks": [
+            {
+                "identity": "str",
+                "fingerprint": "str",
+                "blocked_at": Opt("int"),
+                "paused_until": Opt("int"),
+                "rejected": "int",
+                "lapsed": "int",
+            }
+        ]
+    },
     "trust rule list": {"rules": [RULE]},
     "trust rule show": RULE,
     "trust rule enable": RULE,

@@ -220,20 +220,31 @@ impl World {
         from: &Knocker,
         domain: Option<&str>,
     ) {
+        let env = self.envelope(name, door, from, domain);
+        crate::receive::Handling::knock(&*self.node, &env)
+            .await
+            .unwrap();
+    }
+
+    /// The envelope of a knock.
+    fn envelope(
+        &self,
+        name: &str,
+        door: &(String, Door),
+        from: &Knocker,
+        domain: Option<&str>,
+    ) -> Value {
         let (sealed, _) = from
             .client
             .create_knock_claiming(door.1.id(), door.1.public_key(), name, None, domain)
             .unwrap();
-        let env = json!({
+        json!({
             "t": "knock",
             "sender": "mb-knocker",
             "door_id": door.0,
             "msg_id": format!("m-{}", b64(&self.node.event_rng().array::<9>().unwrap())),
             "ct": b64(&sealed),
-        });
-        crate::receive::Handling::knock(&*self.node, &env)
-            .await
-            .unwrap();
+        })
     }
 
     /// One pass of the knock timer.
@@ -799,4 +810,290 @@ async fn a_knock_under_the_nodes_own_identity_is_dropped_whatever_a_rule_says() 
     assert_eq!(w.knocks("status"), [""; 0]);
     let dropped = w.texts("SELECT reason FROM audit WHERE decision = 'drop'");
     assert_eq!(dropped, ["knock_self"]);
+}
+
+/// The human's proof, for the routes that take it.
+fn human() -> crate::tokens::HumanDigest {
+    crate::tokens::HumanDigest::for_tests("human token")
+}
+
+impl World {
+    /// `from` knocks on the listing `door`; what became of it.
+    async fn tries(&self, door: usize, from: &Knocker) -> String {
+        self.knock(&self.doors[door], from, None).await;
+        let last = "SELECT reason FROM audit WHERE kind = 'knock' ORDER BY rowid DESC LIMIT 1";
+        self.texts(last).remove(0)
+    }
+
+    /// The human rejects the knock that waits.
+    fn reject(&self) {
+        let id = self.texts("SELECT request_id FROM knock_requests WHERE status = 'pending'");
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        self.node.reject(&by, &id[0]).unwrap();
+    }
+
+    fn block(&self, identity: &str) -> Value {
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        Value::from(&self.node.block(&by, identity).unwrap())
+    }
+
+    fn blocks(&self) -> Value {
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        Value::from(&self.node.blocks(&by).unwrap())["blocks"].take()
+    }
+
+    fn unblock(&self, identity: &str) {
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        self.node.unblock(&by, identity).unwrap();
+    }
+
+    /// The one knock that waits, as the human's list shows it.
+    fn waiting(&self) -> Value {
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        let list = Value::from(&self.node.knock_approvals(&by).unwrap());
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        list[0].clone()
+    }
+}
+
+const HOUR: u64 = 3_600;
+
+/// A rejection keeps the knocker quiet for a day, on every listing, and each
+/// further one for twice as long, up to 30 days. Somebody else isn't touched.
+/// The next approval says how many there were.
+#[tokio::test]
+async fn each_rejection_keeps_the_knocker_quiet_for_longer() {
+    let w = world(&["alice", "other"]);
+    let (bob, carol) = (w.knocker("bob"), w.knocker("carol"));
+    for (n, days) in (0_u64..).zip([1, 2, 4, 8, 16, 30, 30]) {
+        assert_eq!(w.tries(0, &bob).await, "knock", "after {n}");
+        let earlier = w.waiting()["earlier_knocks"].clone();
+        if n == 0 {
+            assert_eq!(earlier, Value::Null);
+        } else {
+            assert_eq!(earlier, json!({"rejected": n, "lapsed": 0}));
+        }
+        w.reject();
+        let until = i64::try_from(START + n * 60 + days * 24 * HOUR).unwrap();
+        assert_eq!(w.blocks()[0]["paused_until"], until);
+        for door in [0, 1] {
+            assert_eq!(w.tries(door, &bob).await, "knock_paused", "{days}");
+        }
+        if n == 0 {
+            assert_eq!(w.tries(1, &carol).await, "knock");
+            w.run("DELETE FROM knock_requests WHERE status = 'pending'", &[]);
+        }
+        // The days go by for the pause alone: a door doesn't live that long.
+        w.run(
+            "UPDATE knockers SET paused_until = ?",
+            &[SqlValue::Integer(w.node.now_secs() + 60)],
+        );
+        w.clock.advance(Duration::from_secs(59));
+        assert_eq!(w.tries(0, &bob).await, "knock_paused", "{days}");
+        w.clock.advance(Duration::from_secs(1));
+    }
+}
+
+/// A pause is in the database: a service started during it drops the knock.
+#[tokio::test]
+async fn a_restart_doesnt_end_a_pause() {
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    w.tries(0, &bob).await;
+    w.reject();
+    let restarted = OwnerKnocks::new(NodeKnockHost::new(&w.node).unwrap()).unwrap();
+    let door = &w.doors[0];
+    for (hours, waiting) in [(23, 0), (1, 1)] {
+        w.clock.advance(Duration::from_hours(hours));
+        let env = w.envelope("agent", door, &bob, None);
+        restarted.on_knock(&env).await.unwrap();
+        let states = w.knocks("status");
+        let pending = states.iter().filter(|s| *s == "pending").count();
+        assert_eq!(pending, waiting, "{hours}");
+    }
+}
+
+/// A knock that nobody answered pauses for an hour, each time, and shortens no
+/// longer pause. One that the human approved too late pauses nobody, nor does
+/// one that never waited for them.
+#[tokio::test]
+async fn a_lapse_pauses_for_an_hour_and_no_longer() {
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    for n in 0..3 {
+        assert_eq!(w.tries(0, &bob).await, "knock", "{n}");
+        w.clock.advance(Duration::from_hours(1));
+        w.pass().await;
+        assert_eq!(w.knocks("status").last().unwrap(), "expired");
+        w.clock.advance(Duration::from_secs(HOUR - 1));
+        assert_eq!(w.tries(0, &bob).await, "knock_paused", "{n}");
+        w.clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(w.tries(0, &bob).await, "knock");
+    let earlier = json!({"rejected": 0, "lapsed": 3});
+    assert_eq!(w.waiting()["earlier_knocks"], earlier);
+
+    // Approved a minute before the lapse: too late, and not the knocker's fault.
+    w.clock.advance(Duration::from_secs(HOUR - 30));
+    let id = w.waiting()["request_id"].as_str().unwrap().to_owned();
+    let proof = human();
+    let by = proof.admit("human token").unwrap();
+    let late = w.node.approve(&by, &id, None).unwrap_err();
+    assert_eq!(late.code, "expired");
+    assert_eq!(w.tries(0, &bob).await, "knock");
+    // Nor is one that a rule was still deciding.
+    w.run(
+        "UPDATE knock_requests SET status = 'checking' WHERE status = 'pending'",
+        &[],
+    );
+    w.clock.advance(Duration::from_hours(1));
+    w.pass().await;
+    assert_eq!(w.tries(0, &bob).await, "knock");
+
+    // A lapse during a longer pause leaves it as it is.
+    let now = w.node.now_secs();
+    let later = SqlValue::Integer(now + 100_000);
+    w.run(
+        "UPDATE knockers SET paused_until = ?",
+        std::slice::from_ref(&later),
+    );
+    w.clock.advance(Duration::from_hours(1));
+    w.pass().await;
+    assert_eq!(w.rows("SELECT paused_until FROM knockers"), [[later]]);
+}
+
+/// A block drops every knock, without end. It rejects those that wait as the
+/// human does by hand: the same row, event and audit row, and nothing that
+/// goes out. A rule approves the identity no more.
+#[tokio::test]
+async fn a_block_has_no_end_and_no_rule_gets_past_it() {
+    let sent = "SELECT * FROM outbox";
+    let mut ended = Vec::new();
+    for by_hand in [true, false] {
+        let w = world(&["alice", "other"]);
+        let bob = w.knocker("bob");
+        w.tries(0, &bob).await;
+        let before = (w.rows(sent), w.node.acks_sent());
+        if by_hand {
+            w.reject();
+        } else {
+            let done = w.block(&bob.identity);
+            assert_eq!(done["rejected"], 1);
+            assert_eq!(done["groups"], json!([]));
+        }
+        assert_eq!((w.rows(sent), w.node.acks_sent()), before);
+        ended.push((
+            w.rows("SELECT status, decided_at, knock, note, display_name FROM knock_requests"),
+            w.texts("SELECT type FROM events ORDER BY rowid"),
+            w.rows("SELECT decision, reason, kind, sender FROM audit WHERE kind = 'knock'"),
+        ));
+        if by_hand {
+            continue;
+        }
+        w.pinned("friends", 5, &[&bob.identity]);
+        assert_eq!(w.tries(1, &bob).await, "knock_blocked");
+        w.clock.advance(Duration::from_hours(24 * 6));
+        w.pass().await;
+        assert_eq!(w.tries(0, &bob).await, "knock_blocked");
+        assert_eq!(w.blocks()[0]["blocked_at"], START);
+        assert_eq!(w.blocks()[0]["paused_until"], Value::Null);
+        w.unblock(&bob.identity);
+        assert_eq!(w.blocks(), json!([]));
+        w.knock(&w.doors[0], &bob, None).await;
+        assert_eq!(
+            w.knocks("status").last().unwrap(),
+            "approving",
+            "the rule's"
+        );
+    }
+    assert_eq!(ended[0], ended[1]);
+}
+
+/// A rule's approval that is on its way when the human blocks the knocker isn't
+/// carried out.
+#[tokio::test]
+async fn a_block_stops_a_rules_approval_on_its_way() {
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    w.pinned("friends", 5, &[&bob.identity]);
+    w.knock(&w.doors[0], &bob, None).await;
+    assert_eq!(w.knocks("status"), ["approving"]);
+    let host = NodeKnockHost::new(&w.node).unwrap();
+    let owner = OwnerKnocks::new(host).unwrap();
+    let stands = |w: &World| {
+        let store = w.node.databases().unwrap();
+        let id = w.knocks("request_id").remove(0);
+        store
+            .store()
+            .transaction(|tx| {
+                let row = crate::store::knocks::get(tx, &id)?.unwrap();
+                owner.rule_stands(tx, &row)
+            })
+            .unwrap()
+    };
+    assert!(stands(&w));
+    w.block(&bob.identity);
+    assert!(!stands(&w));
+}
+
+/// What a knocker, the relay and the agent see of a knock that is dropped for a
+/// pause or a block is what they see of any other dropped one.
+#[tokio::test]
+async fn a_paused_or_blocked_knock_looks_like_any_other_dropped_one() {
+    let seen = |w: &World| {
+        let agent = &crate::node::api::Caller::Agent;
+        (
+            w.node.acks_sent(),
+            w.rows("SELECT * FROM outbox"),
+            Value::from(&w.node.events(agent, None, None).unwrap()),
+            Value::from(&w.node.status(agent).unwrap()),
+            Value::from(&w.node.approvals_list(agent).unwrap()),
+            w.texts("SELECT state FROM inbox ORDER BY rowid DESC LIMIT 1"),
+        )
+    };
+    let mut after = Vec::new();
+    for reason in ["knock_door_full", "knock_paused", "knock_blocked"] {
+        let w = world_configured(&["alice"], |c| {
+            let limits = c.knock_limits.iter_mut();
+            for (_, most) in limits.filter(|(key, _)| *key == "max_pending_per_door") {
+                *most = 1;
+            }
+        });
+        let (bob, carol) = (w.knocker("bob"), w.knocker("carol"));
+        w.tries(0, &bob).await;
+        let from = match reason {
+            "knock_door_full" => &carol,
+            "knock_paused" => {
+                w.reject();
+                &bob
+            }
+            _ => {
+                w.block(&bob.identity);
+                &bob
+            }
+        };
+        assert_eq!(w.tries(0, from).await, reason);
+        after.push(seen(&w));
+    }
+    assert_eq!(after[0], after[1]);
+    assert_eq!(after[0], after[2]);
+}
+
+/// Only an identity can be blocked, and not one's own.
+#[tokio::test]
+async fn what_isnt_a_strangers_identity_cant_be_blocked() {
+    let w = world(&["alice"]);
+    let proof = human();
+    let by = proof.admit("human token").unwrap();
+    for who in ["", "bob", &w.node.me()] {
+        let refused = w.node.block(&by, who).unwrap_err();
+        assert_eq!((refused.status, &*refused.code), (400, "bad_request"));
+    }
+    let nobody = w.node.unblock(&by, &w.knocker("bob").identity);
+    assert_eq!(nobody.unwrap_err().code, "not_found");
 }

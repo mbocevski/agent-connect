@@ -472,6 +472,20 @@ daemon already knows about that identity (the groups you share, and where
 you verified it), and when it lapses. The request id is derived by the
 daemon from the knock (`kn-...`), so a knocker can't choose it.
 
+If you reject a knock, that identity's next knocks are dropped for 24 hours,
+and for twice as long after each further rejection, up to 30 days. After a
+knock that lapsed it is one hour. The approval shows the identity and how its
+earlier knocks ended. To drop its knocks for good:
+
+```sh
+agentconnect trust block ac:v0:...
+agentconnect trust blocked            # who is blocked or paused
+agentconnect trust unblock ac:v0:...
+```
+
+The knocker isn't told of any of this. Groups that you already share with it
+stay ([safety.md](safety.md#knocks)).
+
 Approving creates a **new** group named after the listing, with `--purpose`
 (default: the listing's description) as the scope the knocker's agent sees,
 adds the knocker and sends it the Welcome. Until the Add is confirmed and

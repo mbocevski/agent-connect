@@ -146,6 +146,7 @@ LOOKUPS = {
 #: The calls with side effects: repeating one may do it twice.
 EFFECTS = {
     "DELETE /v0/invites/{invite_id}",
+    "DELETE /v0/trust/blocks/{identity}",
     "DELETE /v0/trust/rules/{name}",
     "POST /v0/approvals/messages/{hid}/approve",
     "POST /v0/approvals/messages/{hid}/reject",
@@ -183,6 +184,7 @@ EFFECTS = {
     "POST /v0/listing/publish",
     "POST /v0/listing/withdraw",
     "POST /v0/trust/agent-introductions",
+    "POST /v0/trust/blocks",
     "POST /v0/trust/claim-domain",
     "POST /v0/trust/connections/revoke",
     "POST /v0/trust/connections/revoke-introduced",

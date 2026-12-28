@@ -29,8 +29,8 @@ use crate::platform::{FailpointError, Storage, StorageError, Tx};
 use crate::policy::{self, KnockInbound, Verdict};
 use crate::pyjson::Json;
 use crate::store::Store;
-use crate::store::knocks::{self, Decision, KnockRequestRow};
-use crate::store::{doors, inbox};
+use crate::store::knocks::{self, KnockRequestRow};
+use crate::store::{doors, inbox, knockers};
 use crate::tokens::Human;
 use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
 
@@ -614,6 +614,13 @@ pub enum Outcome {
     Held,
 }
 
+/// The states of a request that a human or a rule may still decide.
+const UNDECIDED: [&str; 3] = ["pending", "auto", "checking"];
+
+/// What a decision leaves for the knocker's next knocks
+/// ([`knockers::reject`], [`knockers::lapse`]).
+type Note = fn(&mut dyn Tx, &str, i64) -> Result<(), StorageError>;
+
 /// A verified knock on its way into the store.
 struct Arrival<'a> {
     verified: &'a dyn Knocked,
@@ -1004,6 +1011,9 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 // The knocker chose a knock_id it used before, past the
                 // ledger's window: the id is still taken.
                 drop_it(tx, "knock_replay")?
+            } else if let Some(refused) = knockers::known(tx, &identity, now)?.refused(now) {
+                // Before the rules: the human's no counts for more.
+                drop_it(tx, refused.reason())?
             } else {
                 let (on_door, for_identity) =
                     knocks::open_counts(tx, door_id, directory, name, &identity)?;
@@ -1267,7 +1277,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// use agentconnect_runtime::store::knocks::KnockRequestRow;
     ///
     /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>, row: &KnockRequestRow) {
-    ///     let _ = owner.decide(row, "rejected", "knock_rejected");
+    ///     let _ = owner.decide(row, "rejected", "knock_rejected", None);
     /// }
     /// ```
     ///
@@ -1279,12 +1289,59 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         let Some(row) = row.filter(|r| r.status == "pending") else {
             return Err(ApiError::new(404, "not_found", "no such pending request").into());
         };
-        self.decide(&row, "rejected", "knock_rejected")?;
+        self.decide(&row, "rejected", "knock_rejected", Some(knockers::reject))?;
         Ok(json!({"status": "rejected"}))
     }
 
+    /// **Human-only.** Block `identity`: its knocks are dropped from now on, no
+    /// standing rule approves it, and the ones that wait are rejected, as
+    /// [`Self::reject`] does it. The groups shared with it stay, and are
+    /// answered.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::knocks::owner::{KnockOwnerHost, OwnerKnocks};
+    ///
+    /// fn agent<H: KnockOwnerHost>(owner: &OwnerKnocks<H>) {
+    ///     let _ = owner.block("ac:v0:x");
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for what isn't an identity, or is this runtime's own;
+    /// the store's.
+    pub fn block(&self, _human: &Human<'_>, identity: &str) -> Result<Json, OwnerError> {
+        let bad = |why| OwnerError::from(ApiError::new(400, "bad_request", why));
+        if identity_fingerprint(identity).is_err() {
+            return Err(bad("identity isn't an ac:v0 identity"));
+        }
+        if identity == self.host.me() {
+            return Err(bad("that is this runtime's own identity"));
+        }
+        let (rejected, groups) = in_tx(&self.host, |tx, batch| {
+            knockers::block(tx, identity, self.host.now())?;
+            let mut rejected = 0;
+            for row in knocks::in_states(tx, &UNDECIDED)? {
+                if row.identity == identity {
+                    self.decide_in(tx, batch, &row, "rejected", "knock_rejected")?;
+                    rejected += 1;
+                }
+            }
+            Ok((rejected, approve::shared(tx, identity)?))
+        })?;
+        Ok(obj(vec![
+            ("identity", s(identity)),
+            ("rejected", n(rejected)),
+            (
+                "groups",
+                Json::Array(groups.iter().map(|g| s(&g.group_id)).collect()),
+            ),
+        ]))
+    }
+
     /// Decide a request a human or a rule may still decide (`_decide`): the
-    /// audit row and the event only when this decision won.
+    /// audit row and the event only when this decision won, and then `note`
+    /// what it means for the knocker's next knocks.
     ///
     /// # Errors
     ///
@@ -1294,19 +1351,14 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         row: &KnockRequestRow,
         status: &str,
         kind: &str,
+        note: Option<Note>,
     ) -> Result<(), Failure> {
         let host = &self.host;
-        let request_id = row.request_id.as_str();
         in_tx(host, |tx, batch| {
-            let decision = Decision {
-                expect: &["pending", "auto", "checking"],
-                ..Decision::default()
-            };
-            if knocks::decide(tx, request_id, status, host.now(), &decision)? {
-                self.audit(tx, row, status, "")?;
-                let cause = format!("knock={request_id}/{status}");
-                let data = obj(vec![("request_id", s(request_id))]);
-                event(host, tx, batch, kind, &cause, &data)?;
+            if self.decide_in(tx, batch, row, status, kind)?
+                && let Some(note) = note
+            {
+                note(tx, &row.identity, host.now())?;
             }
             Ok(())
         })
@@ -1379,7 +1431,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         status: &str,
         kind: &str,
     ) -> Result<(), Failure> {
-        self.decide(row, status, kind)
+        self.decide(row, status, kind, None)
     }
 
     /// [`Self::to_human`], for the tests (the `testing` feature): never in

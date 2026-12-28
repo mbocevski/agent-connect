@@ -2,12 +2,15 @@
 //! /v0/knocks/inspect`, `POST /v0/knocks`, `GET /v0/knocks`, and `GET` and
 //! `POST /v0/trust/claim-domain` (`ApiServer._knock_inspect`, `_knock`,
 //! `_knocks`, `_claimed_domain`, `_claim_domain`). The node's methods read
-//! their bodies as the Python's handlers do; the claim is the human's.
+//! their bodies as the Python's handlers do; the claim is the human's. And
+//! whom the human blocks: `GET` and `POST /v0/trust/blocks`, and `DELETE
+//! /v0/trust/blocks/{identity}`, the human's only.
 
-use super::{Request, Served, human_only, ready};
+use super::{Request, Served, human_only, ready, refuse};
 use crate::node::Node;
 use crate::node::api::Caller;
 use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
 
 /// The handler names this group serves.
 pub(super) const NAMES: &[&str] = &[
@@ -16,12 +19,15 @@ pub(super) const NAMES: &[&str] = &[
     "_knocks",
     "_claimed_domain",
     "_claim_domain",
+    "_blocks",
+    "_block",
+    "_unblock",
 ];
 
 /// The files in testdata that record the Python's answers for this group's
 /// routes.
 #[cfg(test)]
-pub(super) const VECTORS: &[&str] = &["runtime-api-routes-knocks.json"];
+pub(super) const VECTORS: &[&str] = &["runtime-api-routes-knocks.json", "runtime-api-routes-blocks.json"];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
@@ -36,6 +42,9 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_knocks" => list(node, req),
         "_claimed_domain" => claimed_domain(node, req),
         "_claim_domain" => claim_domain(node, req),
+        "_blocks" => blocks(node, req),
+        "_block" => block(node, req),
+        "_unblock" => unblock(node, req),
         _ => return None,
     })
 }
@@ -84,4 +93,44 @@ pub(super) fn claim_domain<'a, T: Transport + 'static, M: Timer + 'static>(
         return ready(Err(human_only()));
     };
     ready(node.claim_domain(human, &req.body))
+}
+
+/// `GET /v0/trust/blocks`.
+pub(super) fn blocks<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.blocks(human))
+}
+
+/// `POST /v0/trust/blocks`: `identity` (a string) and nothing else.
+pub(super) fn block<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    let identity = match &req.body {
+        Json::Object(members) => match &members[..] {
+            [(key, Json::String(identity))] if key == "identity" => identity,
+            _ => return ready(Err(refuse(400, "bad_request", "the body takes identity"))),
+        },
+        _ => return ready(Err(refuse(400, "bad_request", "the body takes identity"))),
+    };
+    ready(node.block(human, identity))
+}
+
+/// `DELETE /v0/trust/blocks/{identity}`.
+pub(super) fn unblock<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.unblock(human, req.params.path("identity")))
 }
