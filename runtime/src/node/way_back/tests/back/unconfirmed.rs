@@ -400,9 +400,13 @@ async fn a_connection_that_goes_on_lifts_no_decision() {
         "revoked with every device",
         "another rule's",
     ];
-    for how in ways {
+    let joined = [("lifetime", true), ("revoked by name", true)];
+    for (how, joined) in ways.map(|how| (how, false)).into_iter().chain(joined) {
         let mut w = trip();
         let (cat, mut dan) = w.in_dans_copy();
+        if joined {
+            w.by_a_join(&cat);
+        }
         for rule in ["od", "other"] {
             write(
                 &w.node,
@@ -782,6 +786,23 @@ async fn a_return_that_fails_leaves_the_group_unconfirmed() {
         assert_eq!(w.texts(unconfirmed), ["0"], "{what}");
         assert!(w.held(), "{what}");
         assert_eq!(w.abandons(&cat), Ok(()), "{what}");
+    }
+}
+
+/// A join by invite isn't taken for a return, whatever the core says of the
+/// group: one that had ended is active again. A return brings none back.
+#[tokio::test]
+async fn a_failed_join_by_invite_is_no_return() {
+    for (invite, status) in [(Some("inv-1"), "active"), (None, "left")] {
+        let mut w = trip();
+        w.missed();
+        w.returns();
+        assert!(!w.is_confirmed());
+        write(&w.node, "UPDATE groups SET status = 'left'");
+        w.node
+            .transact(None, |t| w.node.joined_out_of_sync(t, &w.group, invite))
+            .unwrap();
+        assert_eq!(w.texts("SELECT status FROM groups"), [status]);
     }
 }
 

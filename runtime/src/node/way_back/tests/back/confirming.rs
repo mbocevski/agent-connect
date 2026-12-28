@@ -26,7 +26,7 @@ fn beacon(who: &mut Member, group: &str) -> Value {
 
 impl Trip {
     /// Whether the node goes by the group: the store and the core say the same.
-    fn is_confirmed(&self) -> bool {
+    pub(super) fn is_confirmed(&self) -> bool {
         let gid = b64_decode(&self.group, "group_id").unwrap();
         let databases = self.node.databases().unwrap();
         let open = {
