@@ -3001,7 +3001,7 @@ impl Group {
             key: hashes[0],
             is_current: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
             kept_keys: hashes.len() - 1,
-            keeps_keys: client.keeps_leaf_keys && self.others_take_a_resync()?,
+            keeps_keys: client.keeps_leaf_keys && self.others_take_a_resync(client)?,
             lacks_resync: names(&client.capabilities, EXT_RESYNC) && !lists(leaf, EXT_RESYNC),
         })
     }
@@ -3097,12 +3097,21 @@ impl Group {
             .transpose()
     }
 
-    /// Whether every other leaf lists `ac_resync`, before the pending commit or
-    /// after it. Otherwise this instance couldn't ask for its way back, and an
-    /// old key would be of no use. One of the two is enough, as the commit may
-    /// reach nobody. The own leaf doesn't count: the commit that the relay lies
+    /// Whether every other leaf lists `ac_resync` in one of the views that a
+    /// request may go by: that before the pending commit, the one after it, or
+    /// one kept of an earlier epoch. Otherwise this instance couldn't ask for its
+    /// way back, and an old key would be of no use. One is enough: the commit may
+    /// reach nobody, and a request goes by the last epoch in which another member
+    /// was heard. The own leaf doesn't count: the commit that the relay lies
     /// about may be the one that adds it there.
-    fn others_take_a_resync(&self) -> Result<bool> {
+    fn others_take_a_resync<S: Store>(&self, client: &Client<S>) -> Result<bool> {
+        let me = client.instance.mailbox_id();
+        if let Some(standing) = self.standing(client)? {
+            let mut earlier = standing.views_kept();
+            if earlier.any(|v| v.without_resync.iter().all(|m| m.mailbox_id == me)) {
+                return Ok(true);
+            }
+        }
         let mut without: BTreeSet<u32> = (self.members_without_resync()?.iter())
             .map(|m| m.leaf_index)
             .collect();
@@ -3129,9 +3138,13 @@ impl Group {
 
     /// Keeps the new leaf key of the pending commit, which is about to be
     /// dropped: the relay may have delivered it.
-    fn keep_pending_leaf_key(&self, kept: &mut KeptKeys) -> Result<()> {
+    fn keep_pending_leaf_key<S: Store>(
+        &self,
+        client: &Client<S>,
+        kept: &mut KeptKeys,
+    ) -> Result<()> {
         let staged = self.mls.pending_commit().ok_or(Error::NoPendingCommit)?;
-        if !self.others_take_a_resync()? {
+        if !self.others_take_a_resync(client)? {
             return Ok(());
         }
         if let Some(key) = leaf_keys::of_commit(staged)? {
@@ -3151,7 +3164,7 @@ impl Group {
         let mut kept = self.kept_leaf_keys(client)?;
         if let Some(kept) = &mut kept {
             if self.has_pending_commit() {
-                self.keep_pending_leaf_key(kept)?;
+                self.keep_pending_leaf_key(client, kept)?;
             }
             kept.hear(committer, epoch);
         }
@@ -4582,7 +4595,7 @@ impl Group {
         self.stand(client, |s| s.went_on_alone(view))?;
         let keeps = client.keeps_leaf_keys
             && staged.update_path_leaf_node().is_some()
-            && self.others_take_a_resync()?;
+            && self.others_take_a_resync(client)?;
         let replaced = keeps
             .then(|| leaf_keys::current(&client.provider, &self.mls))
             .transpose()?;
@@ -4617,7 +4630,7 @@ impl Group {
         }
         let mut kept = self.kept_leaf_keys(client)?;
         if let Some(kept) = &mut kept {
-            self.keep_pending_leaf_key(kept)?;
+            self.keep_pending_leaf_key(client, kept)?;
         }
         self.settle_leaf_keys(client, kept, &[])?;
         let mut own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;

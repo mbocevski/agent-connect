@@ -18,6 +18,32 @@ use crate::node::resync_waits;
 use crate::platform::SqlValue;
 use crate::receive::Dispatching as _;
 
+/// The timer leaves a group alone that is out of sync, so a message there would
+/// wake it again and again.
+#[tokio::test]
+async fn a_message_wakes_nothing_while_the_group_is_out_of_sync() {
+    let mut w = admin().await;
+    keeps(&w, 255);
+    check(&w);
+    let theirs = w.update();
+    arrives(&mut w, &theirs).await;
+    check(&w);
+    woken(&w).await;
+    assert!(stored(&w).weekly);
+    write(&w.node, "UPDATE groups SET out_of_sync = 1");
+    for n in 1..3 {
+        let hi = message(&mut w, n);
+        arrives(&mut w, &hi).await;
+        assert!(!woken(&w).await);
+        check(&w);
+    }
+    // Few keys are left by now, so it is only that which holds it.
+    write(&w.node, "UPDATE groups SET out_of_sync = 0");
+    let hi = message(&mut w, 3);
+    arrives(&mut w, &hi).await;
+    assert!(woken(&w).await);
+}
+
 /// The node's leaves list `ac_resync` from now on, as after an upgrade.
 fn upgrade(w: &World) {
     let databases = w.node.databases().unwrap();

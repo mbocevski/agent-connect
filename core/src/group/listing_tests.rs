@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use super::leaf_key_tests::{C, World, client};
 use super::resync_ask::tests::{answered, ask, back};
-use super::resync_commit_tests::{FAR, missed_by, world};
+use super::resync_commit_tests::{FAR, answer, deliver, mailbox, missed_by, world};
 use super::*;
 use crate::clock::FakeClock;
+use crate::policy::InvitePermission;
 use crate::resync::MAX_LEAVES;
 
 /// An instance as an earlier version has it: it keeps nothing either.
@@ -95,7 +96,8 @@ fn the_own_leaf_doesnt_count() {
 }
 
 /// The view before the commit or the one after it is enough, as nobody may ever
-/// see the commit, or everybody.
+/// see the commit, or everybody. So is that of the last epoch in which another
+/// member was heard, which a request goes by.
 #[test]
 fn one_view_in_which_the_others_list_it_is_enough() {
     for refused in [false, true] {
@@ -113,7 +115,7 @@ fn one_view_in_which_the_others_list_it_is_enough() {
         assert_eq!(w.kept(0), 1);
 
         // It adds the first one.
-        let mut w = World::of(&["first-a", "first-b"]);
+        let mut w = World::of(&["first-a", "first-b", "first-c"]);
         let (_, out) = w.commit_add(&older("first-old"));
         assert!(keeps_keys(&w, 0));
         if refused {
@@ -121,16 +123,121 @@ fn one_view_in_which_the_others_list_it_is_enough() {
             assert_eq!(w.kept(0), 1);
             continue;
         }
-        w.accept_alone(0, &out);
+        w.accept(0, &out);
         assert_eq!(w.kept(0), 1);
-        // The next commit keeps none, and what was kept before stays: this
-        // decides what is kept, never what is erased.
+        assert!(keeps_keys(&w, 0), "nobody was heard since");
+        // Once somebody is, the next commit keeps none, and what was kept before
+        // stays: this decides what is kept, never what is erased.
+        w.hear(0, 1);
         assert!(!keeps_keys(&w, 0));
         let out = w.update(0);
         w.accept_alone(0, &out);
         assert_eq!(w.kept(0), 1);
-        assert!(w.opens(0, 1));
     }
+}
+
+/// Member 0 asks, and member 1 lets it back in: the request names the leaf that
+/// the group has, and its key is there to open the Welcome.
+fn can_come_back(w: &mut World) {
+    let asked = w.gs[0].request_resync(&w.cs[0], 7 * 24 * 3600).unwrap();
+    let sender = mailbox(w, 0);
+    let opened = w.gs[1]
+        .open_resync(&w.cs[1], &sender, asked.epoch, &asked.ct)
+        .unwrap()
+        .unwrap();
+    answer(w, 1, &opened).unwrap();
+    assert!(w.opens(0, 1));
+}
+
+/// Everyone sees that an older instance was added, but not the next own commit.
+/// Once that instance is upgraded, the way back is open.
+#[test]
+fn a_key_is_kept_after_an_own_add_of_an_older_one() {
+    let mut w = world(&["then-a", "then-b", "then-c"]);
+    w.all_heard();
+    w.join(older("then-old"));
+    let out = w.update(0);
+    w.accept_alone(0, &out);
+    upgrade(&mut w, 3);
+    w.cs[3].end_resync_at_for_testing(FAR);
+    let out = w.update(3);
+    deliver(&mut w, &out, &[0, 3]);
+    w.accept_alone(3, &out);
+    can_come_back(&mut w);
+}
+
+/// With many old keys an Add brings none, so the next commit replaces the leaf
+/// that the group has. The relay delivers neither.
+#[test]
+fn a_key_is_kept_after_an_add_that_renewed_no_leaf() {
+    let mut w = world(&["many-a", "many-b", "many-c"]);
+    w.all_heard();
+    w.fill(QUIET_AT_KEYS);
+    let (_, out) = w.commit_add(&older("many-old"));
+    w.accept_alone(0, &out);
+    assert!(w.opens(0, 1));
+    let out = w.update(0);
+    w.accept_alone(0, &out);
+    missed_by(&mut w, 0, 1);
+    can_come_back(&mut w);
+}
+
+/// An unconfirmed group may be one that the relay and a member made up. The one
+/// from before counts, whoever is added since, by itself or by another.
+#[test]
+fn a_key_is_kept_in_an_unconfirmed_group() {
+    for by in [0, 2] {
+        let mut w = world(&["made-a", "made-b", "made-c"]);
+        let admin = w.cs[2].instance().identity().to_owned();
+        let policy = GroupPolicy {
+            admins: vec![admin],
+            invite: InvitePermission::Admins,
+            ..w.gs[0].policy().unwrap()
+        };
+        let out = w.gs[0].set_policy(&w.cs[0], &policy).unwrap();
+        w.accept(0, &out);
+        w.all_heard();
+        missed_by(&mut w, 0, 1);
+        let asked = ask(&mut w, 0);
+        let welcome = answered(&mut w, 1, 0, &asked);
+        back(&mut w, 0, &welcome, "made");
+
+        w.cs.swap(0, by);
+        w.gs.swap(0, by);
+        let (_, out) = w.commit_add(&older("made-old"));
+        w.cs.swap(0, by);
+        w.gs.swap(0, by);
+        if by == 0 {
+            w.accept_alone(0, &out);
+        } else {
+            w.gs[0].process(&w.cs[0], &out.commit).unwrap();
+        }
+        for _ in 0..2 {
+            let out = w.update(0);
+            w.accept_alone(0, &out);
+            assert!(w.opens(0, 1));
+        }
+        can_come_back(&mut w);
+    }
+}
+
+/// A message may come late from the epoch before, and then a request goes by
+/// that one.
+#[test]
+fn a_key_is_kept_if_a_view_still_held_allows_it() {
+    let mut w = with_an_older_one("late");
+    let old = w.gs[2].own_leaf_index();
+    let out = w.gs[0].remove_instances(&w.cs[0], &[old]).unwrap();
+    w.accept(0, &out);
+    let late = w.sealed(1);
+    let (_, out) = w.commit_add(&older("late-more"));
+    w.accept_alone(0, &out);
+    let kept = w.kept(0);
+    w.update(0);
+    w.discard(0);
+    assert_eq!(w.kept(0), kept + 1);
+    w.gs[0].process(&w.cs[0], &late).unwrap();
+    assert!(w.gs[0].request_resync(&w.cs[0], 3600).is_ok());
 }
 
 /// A removal of one of two that don't list it changes nothing, nor does one

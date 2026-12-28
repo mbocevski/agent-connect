@@ -293,12 +293,14 @@ answer. All of them are erased when the instance leaves, is removed, or its
 human deletes the group.
 
 **From when on.** A key is kept if every other leaf lists `ac_resync` ([Members on
-0.2.x](#members-on-02x)), in the instance's view before the commit or in the one
-after it. Otherwise the instance couldn't ask for its way back, and the key would
+0.2.x](#members-on-02x)), in one of the views that a request may go by: the
+instance's view before the commit, the one after it, or one it still holds of an
+earlier epoch, the last confirmed one above all. Otherwise the instance couldn't ask for its way back, and the key would
 be of no use. Its own leaf doesn't count, since the commit the relay lies about
-may be the one that adds the capability. Either view is enough: a commit that
+may be the one that adds the capability. One view is enough: a commit that
 removes the last member on 0.2.x may reach nobody, and so may one that adds such a
-member. This decides only what is kept, never what is erased. Adding one old
+member. After such an Add the request still goes by the epoch before it until
+somebody is heard, so the keys of further commits have to be kept too. This decides only what is kept, never what is erased. Adding one old
 instance must not wipe the keys. There is no limit in time, since a relay would
 only have to wait for it.
 

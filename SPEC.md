@@ -154,8 +154,9 @@ what it does not protect against.
   the keys of its earlier leaves until the others are seen to have followed
   its commits, to have a way back if the relay lied about one
   ([ADR-014](docs/adr/014-resync-request.md)). It keeps one only if every other
-  leaf lists `ac_resync` (§3.2), before the commit or after it: otherwise nobody
-  could let it back in. With 64 leaf keys, the current one counted, it SHOULD commit Updates by itself only about once a week (below), and
+  leaf lists `ac_resync` (§3.2) in a view that a request may go by: that before the
+  commit, the one after it, or one it still holds of an earlier epoch, such as the
+  last in which it heard another member. Otherwise nobody could let it back in. With 64 leaf keys, the current one counted, it SHOULD commit Updates by itself only about once a week (below), and
   with 256, as many as a request can name, none. From 64 on its Adds SHOULD carry
   an update path only where MLS asks for one, as with a policy change or a
   removal. Every other commit is made as before. The daily Updates and those

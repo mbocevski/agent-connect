@@ -250,7 +250,7 @@ impl<S: Store> Client<S> {
         let mut kept = records::kept_leaf_keys(self.provider.records(), group_id)?;
         let own_policy = if held.is_active() {
             if held.has_pending_commit() {
-                held.keep_pending_leaf_key(&mut kept)?;
+                held.keep_pending_leaf_key(self, &mut kept)?;
             }
             let now = leaf_keys::current(&self.provider, &held.mls)?;
             kept.keep(now, held.epoch(), Some(self.now()));

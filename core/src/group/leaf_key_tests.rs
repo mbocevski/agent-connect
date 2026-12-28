@@ -200,7 +200,7 @@ impl World {
 
     /// Member 0 keeps `n` old keys, of leaves that nobody has, until others
     /// are heard in the present epoch.
-    fn fill(&mut self, n: usize) {
+    pub fn fill(&mut self, n: usize) {
         let (c, g) = (&self.cs[0], &self.gs[0]);
         let mut kept = KeptKeys::default();
         let rng = Rng::for_test("leaf-key-limit");

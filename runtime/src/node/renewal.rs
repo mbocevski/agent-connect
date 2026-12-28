@@ -297,6 +297,10 @@ pub(super) fn heard<T: Transport + 'static, M: Timer + 'static>(
     if !t.stored(|tx| load(tx, group_id))?.is_some_and(|r| r.weekly) {
         return Ok(());
     }
+    // Where [`check`] leaves the group alone, every message would wake it.
+    if current(t, group_id)?.is_none() {
+        return Ok(());
+    }
     let host = GroupsHost::new(t);
     let kept = host
         .active_or_applying(group_id, |g, c| Ok(g.own_leaf(c)?.kept_keys))
