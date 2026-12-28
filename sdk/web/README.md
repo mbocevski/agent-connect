@@ -28,6 +28,11 @@ once before that.
 
 - **The page needs** module workers and the origin's private file system. The
   relay has to allow the page's origin.
+- **A Content Security Policy** has to allow at least
+  `script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'`
+  and in `connect-src` the relay too, with its `wss:` and its `https:` address.
+- **Bundlers** find the worker and the module by themselves. It was tried with
+  Vite 8, webpack 5 and Rspack 2. The module has 8 MB, which some warn about.
 - **One tab at a time** runs a member. Another one waits, says so in `onState`
   (`held`), and takes over if the first is closed within about a minute and a
   half. After that, `openMember` fails with `held`.
