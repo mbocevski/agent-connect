@@ -35,6 +35,7 @@ let person; // The person's: no agent in a page may get this.
 let groupId; // The group that is shown.
 let comparison;
 let compared; // Whom it is with: [group, person, device to compare with next].
+let answer; // What the person's answer that ended it came to.
 const messages = new Map(); // By group. This page keeps them only while it is open.
 
 // Runs what a button does. An error has a code from a fixed list and a text for the
@@ -232,6 +233,7 @@ onClick("differ", () => codesDiffer(() => person.different(groupId)));
 async function compare(group, one, options) {
   const mine = await person.compare(group, one.identity, options);
   compared = [group, one, undefined];
+  answer = undefined;
   say("with", `${nameOf(one)}. Nobody has confirmed the name.`);
   show("comparison");
   await follow(mine);
@@ -252,7 +254,8 @@ async function follow(next) {
 
 async function showComparison({ state, code, help, warning, endedBy, stoppedBy, offerDifferent }) {
   const [group] = compared;
-  say("step", help ?? (state === "over" ? "Done." : ""));
+  // The comparison's own end can be told after the answer, and says less.
+  say("step", answer ?? help ?? (state === "over" ? "Done." : ""));
   const blamed = [...new Set([...(endedBy ? [endedBy] : []), ...stoppedBy])];
   const people = blamed.length ? (await member.groupInfo(group)).people : [];
   const names = blamed.map((id) => {
@@ -280,7 +283,8 @@ onClick("same", async () => {
   const more = remaining === null ? "Their other devices couldn't be read." : remaining.length ? "They have more devices: compare with each." : "";
   show("code", false);
   show("different", false);
-  say("step", `Confirmed. ${more}`);
+  answer = `Confirmed. ${more}`;
+  say("step", answer);
   await showGroup(compared[0]);
 });
 onClick("different", () => codesDiffer(() => comparison.different()));
@@ -312,6 +316,8 @@ onClick("read-send", async () => {
     left: "You have left the group.",
   };
   say("step", told[said.outcome]);
+  // After the first two the comparison goes on, and has an end of its own.
+  if (!["mirrored", "check"].includes(said.outcome)) answer = told[said.outcome];
   if (said.outcome === "compare_with") {
     compared[2] = said.device;
     show("again");
