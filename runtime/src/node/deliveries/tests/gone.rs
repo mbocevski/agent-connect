@@ -378,10 +378,10 @@ async fn a_message_of_a_device_that_is_there_is_checked_alone() {
     let unread = "UPDATE inbox SET delivery = ? WHERE msg_id = 'm-2'";
     let kept = query(&node, "SELECT delivery FROM inbox WHERE msg_id = 'm-2'").remove(0);
     write(&node, unread, &[text("not json")]);
-    assert!(!checked("m-1").unwrap());
+    assert_eq!(checked("m-1").unwrap(), Checked::Passes);
     write(&node, unread, &kept);
-    assert!(checked("m-2").unwrap());
-    assert!(!checked("m-2").unwrap(), "it doesn't wait any more");
+    assert_eq!(checked("m-2").unwrap(), Checked::Held);
+    assert_eq!(checked("m-2").unwrap(), Checked::Passes, "it is held");
     assert_eq!(state(&node, "m-1"), "pending");
 }
 
@@ -447,10 +447,76 @@ async fn only_the_message_asked_about_is_looked_at() {
     set("state = 'done'", "m-settled");
     set("delivery = NULL", "m-empty");
     set("delivery = json_remove(delivery, '$.inner.kind')", "m-odd");
-    assert!(!checked("m-settled"));
-    assert!(!checked("m-empty"));
+    assert_eq!(checked("m-settled"), Checked::Passes);
+    assert_eq!(checked("m-empty"), Checked::Passes);
     assert_eq!(state(&node, "m-odd"), "pending", "it wasn't asked about");
-    assert!(checked("m-odd"));
+    assert_eq!(checked("m-odd"), Checked::Held);
     assert_eq!(state(&node, "m-odd"), "dropped");
     assert_eq!(events(&node, "message_held"), NONE);
+}
+
+/// What the delivery is told about the message `msg_id`, once it is past the
+/// gate.
+fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
+    let host = Host::<NativeTransport, ManualTimer>::new(
+        Arc::downgrade(node),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    let rows = deliver::Host::pending(&host, group, 10, None, 0).unwrap();
+    let row = rows.iter().find(|r| r.msg_id == msg_id).unwrap();
+    deliver::Host::hold_if_gone(&host, group, row).unwrap()
+}
+
+/// The core has seen this instance's removal and has no policy for the group
+/// any more, and the store doesn't say so yet: the message sent before it is
+/// neither held nor handed out. Once the removal is stored, it goes out in a
+/// group that asked for nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_waits_while_the_removal_behind_it_is_being_stored() {
+    // No group of the core's.
+    const ENDING: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    let (_dir, node, group, _timer) = opened();
+    write(
+        &node,
+        "UPDATE groups SET group_id = ? WHERE group_id = ?",
+        &[text(ENDING), text(&group)],
+    );
+    waits(&node, ENDING, &device(PEER, "mb-peer"), "m-before", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Waits);
+    assert_eq!(state(&node, "m-before"), "pending");
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "no policy, no delivery");
+
+    write(&node, "UPDATE groups SET status = 'removed'", &[]);
+    assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Passes);
+    wake(&node).await;
+    assert_eq!(a.msg_ids(), ["m-before"]);
+    assert_eq!(events(&node, "message_held"), NONE);
+}
+
+/// In a group that asked for verified members, a message that is past the gate
+/// when the group ends isn't held: the human couldn't release it. It waits
+/// with the group's others.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_held_that_nobody_can_release() {
+    let (_dir, node, group, _timer) = verified_group();
+    waits(&node, &group, &device(PEER, "mb-gone"), "m-gone", "{}");
+    write(
+        &node,
+        "UPDATE groups SET status = 'removed', policy = '{\"require_verified\": true}'",
+        &[],
+    );
+    assert_eq!(past_the_gate(&node, &group, "m-gone"), Checked::Waits);
+    // The end is stored after the group was read as active.
+    let seq = number(&node, "SELECT seq FROM inbox WHERE msg_id = 'm-gone'");
+    let checked = node.transact(None, |t| crate::node::holds::hold_gone(t, &group, seq));
+    assert_eq!(checked.unwrap(), Checked::Waits);
+    assert_eq!(state(&node, "m-gone"), "pending");
+    assert_eq!(events(&node, "message_held"), NONE);
+    assert_eq!(number(&node, "SELECT COUNT(*) FROM held"), 0);
 }

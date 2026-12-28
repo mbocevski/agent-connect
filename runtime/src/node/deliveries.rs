@@ -22,7 +22,7 @@ use super::inbound::stopped;
 use super::tx::InTx;
 use super::{ClockRef, Node, lock};
 use crate::admissions::Instance;
-use crate::deliver::{self, Cursors, Handed, Member, Row};
+use crate::deliver::{self, Checked, Cursors, Handed, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
 use crate::limits::MAX_PAYLOAD_DEPTH;
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -406,13 +406,20 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         })
     }
 
-    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<bool, Failure> {
+    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<Checked, Failure> {
         let Some(known) = self.tx(|tx| groups::get(tx, group))? else {
-            return Ok(false);
+            return Ok(Checked::Passes);
         };
-        // The core is read outside the transaction, as `gated` reads it.
-        if !crate::gated::requires_verified(&known, || self.core_required(group)) {
-            return Ok(false);
+        // The core is read outside the transaction, as `gated` reads it. It
+        // has no policy for a group whose end it has seen, which the row
+        // doesn't say before the end is stored: that says nothing about what
+        // the group asked for.
+        let core = (known.status == "active").then(|| self.core_required(group));
+        if core == Some(None) {
+            return Ok(Checked::Waits);
+        }
+        if !crate::gated::requires_verified(&known, || core.flatten()) {
+            return Ok(Checked::Passes);
         }
         self.node()?
             .transact(None, |t| super::holds::hold_gone(t, group, row.seq))

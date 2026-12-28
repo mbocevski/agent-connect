@@ -25,6 +25,7 @@ use super::Node;
 use super::inbound::{Stored, storage};
 use super::tx::InTx;
 use crate::admissions::{Admissions, Instance};
+use crate::deliver::Checked;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -508,8 +509,10 @@ pub(super) fn hold_inbound<T: Transport + 'static, M: Timer + 'static>(
 /// device is gone becomes a held one (SPEC §10.4), except one the human
 /// released already. A control or an Agent Card is dropped: it gives the
 /// human nothing to decide. What is over the limits is dropped too, with one
-/// `held_dropped` that says how many. Whether the inbox row `asked` was one
-/// of either.
+/// `held_dropped` that says how many. What the inbox row `asked` came to.
+///
+/// A group that has ended has no device in it, and its human can't release
+/// anything: there the row waits.
 ///
 /// # Errors
 ///
@@ -518,7 +521,7 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
     asked: i64,
-) -> Result<bool, Failure> {
+) -> Result<Checked, Failure> {
     let host = NodeHolds::new(t);
     let gone = host.stored(|tx| {
         // The one row first: this runs for every message handed over, and
@@ -530,7 +533,10 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
         gone_rows(tx, group_id, &known, None)
     })?;
     if gone.is_empty() {
-        return Ok(false);
+        return Ok(Checked::Passes);
+    }
+    if !HeldRoutes::group_active(&host, group_id)? {
+        return Ok(Checked::Waits);
     }
     let settings = {
         let tx = t.lend();
@@ -597,7 +603,7 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
             &data,
         )?;
     }
-    Ok(true)
+    Ok(Checked::Held)
 }
 
 fn text_of(v: Option<&Json>) -> &str {

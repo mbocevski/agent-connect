@@ -25,7 +25,7 @@ use std::time::Duration;
 use agentconnect_core::clock::Clock;
 
 use super::{Gate, Handlers, lock};
-use crate::deliver::{Cursors, Handed, Host, Member, Row};
+use crate::deliver::{Checked, Cursors, Handed, Host, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
 use crate::json_object;
 use crate::platform::Timer;
@@ -446,8 +446,8 @@ where
         ok(()) // no connection is ending here
     }
 
-    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
-        ok(false) // no group of this host asks for verified members
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<Checked, Failure> {
+        ok(Checked::Passes) // no group of this host asks for verified members
     }
 
     fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {

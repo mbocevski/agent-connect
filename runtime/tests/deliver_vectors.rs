@@ -12,7 +12,7 @@ use agentconnect_core::rng::Rng;
 use agentconnect_runtime::admissions::Instance;
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::deliver::{
-    Cursors, Handed, Host, Member, Row, Settled, Workers, deliver_group, start,
+    Checked, Cursors, Handed, Host, Member, Row, Settled, Workers, deliver_group, start,
 };
 use agentconnect_runtime::inbound::{BoxFuture, Failure, Kind};
 use agentconnect_runtime::pyjson::{self, Json};
@@ -265,8 +265,8 @@ impl Host for Fake<'_> {
         Ok(())
     }
 
-    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
-        Ok(false) // no recorded group has a sender that is gone
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<Checked, Failure> {
+        Ok(Checked::Passes) // no recorded group has a sender that is gone
     }
 
     fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
