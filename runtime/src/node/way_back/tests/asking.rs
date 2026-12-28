@@ -157,22 +157,41 @@ async fn the_human_hears_whose_version_is_too_old() {
     assert!(!w.node.may_return(&old));
 }
 
+/// The core doesn't know the group: the human hears that it isn't possible.
+#[tokio::test]
+async fn the_human_hears_that_no_request_can_be_made() {
+    let mut w = world();
+    write(&w.node, "UPDATE groups SET group_id = 'gone'");
+    let mut peer = w.connect(taken()).await;
+    let (_, sent) = w.pass(&mut peer, true, accepted).await;
+    assert!(sent.is_none());
+    assert_eq!(told(&w), [unanswered("not_possible")]);
+    // Nothing is said of a group that isn't asked.
+    let late = w
+        .node
+        .transact(None, |t| super::super::told::requested(t, "back"));
+    late.unwrap();
+    assert_eq!(told(&w), [unanswered("not_possible")]);
+}
+
 /// One that can't be read begins again, and holds up nothing.
 #[tokio::test]
 async fn a_damaged_count_begins_again() {
-    let mut w = world();
-    let mut peer = w.connect(taken()).await;
-    w.pass(&mut peer, true, accepted).await;
-    write(
-        &w.node,
-        "UPDATE kv SET value = 'x' WHERE key LIKE 'asking/%'",
-    );
-    runs(&w, Duration::from_hours(1));
-    assert_eq!(watch(&w), None);
-    assert!(w.node.may_return(&w.group));
-    w.timer.advance(Duration::from_hours(6));
-    w.pass(&mut peer, false, accepted).await;
-    assert_eq!(watch(&w), Some(24 * HOUR));
-    let kept = w.node.tx(|tx| asking::get(tx, &w.group)).unwrap();
-    assert_eq!(kept.unwrap().since, w.node.now_secs());
+    for damaged in ["'x'", "x'ff'"] {
+        let mut w = world();
+        let mut peer = w.connect(taken()).await;
+        w.pass(&mut peer, true, accepted).await;
+        write(
+            &w.node,
+            &format!("UPDATE kv SET value = {damaged} WHERE key LIKE 'asking/%'"),
+        );
+        runs(&w, Duration::from_hours(1));
+        assert_eq!(watch(&w), None);
+        assert!(w.node.may_return(&w.group));
+        w.timer.advance(Duration::from_hours(6));
+        w.pass(&mut peer, false, accepted).await;
+        assert_eq!(watch(&w), Some(24 * HOUR));
+        let kept = w.node.tx(|tx| asking::get(tx, &w.group)).unwrap();
+        assert_eq!(kept.unwrap().since, w.node.now_secs());
+    }
 }

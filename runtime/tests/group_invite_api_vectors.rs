@@ -325,6 +325,10 @@ impl InviteApiHost for Host<'_> {
         Ok(false)
     }
 
+    fn way_back(&self, _: &str) -> Result<agentconnect_runtime::resync::lost::WayBack, GroupError> {
+        Ok(agentconnect_runtime::resync::lost::WayBack::Off)
+    }
+
     fn add_invite(
         &self,
         i: &NewInvite<'_>,

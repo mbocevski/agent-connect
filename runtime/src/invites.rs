@@ -138,10 +138,7 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// # Errors
     ///
     /// The store's.
-    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError> {
-        let _ = group_id;
-        Ok(WayBack::Off)
-    }
+    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError>;
 
     /// Add an invite created now (`store.add_invite`), unless `allowed` refuses
     /// its group as it is stored in the same transaction, and whether that one

@@ -476,10 +476,7 @@ pub trait PolicyHost {
     /// # Errors
     ///
     /// The store's.
-    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError> {
-        let _ = group_id;
-        Ok(WayBack::Off)
-    }
+    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError>;
 
     /// The policy in force in the core's group state.
     ///

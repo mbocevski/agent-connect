@@ -474,7 +474,7 @@ pub(super) struct TxJoins<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> TxJoins<'b, 'a, T, M> {
-    fn new(t: &'b InTx<'a, T, M>) -> Self {
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
             seam: Cell::new(None),

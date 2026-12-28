@@ -260,6 +260,8 @@ mod tests {
             (vec!["wait", "leave"], None)
         );
         assert!(ways.hint().unwrap().starts_with("wait until other members"));
+        let text = ways.held("g", "eve", &[]);
+        assert!(!text.contains("agentconnect resync"));
         ways.others_can = false;
         assert_eq!(ways.names(), ["leave"]);
         let hint = ways.hint().unwrap();

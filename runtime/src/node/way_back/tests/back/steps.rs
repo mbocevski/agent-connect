@@ -99,6 +99,8 @@ async fn a_change_from_an_instance_that_lost_track_names_the_next_step() {
 #[tokio::test]
 async fn without_a_way_back_none_is_named() {
     let mut w = trip();
+    let me = w.node.me();
+    w.both_read(|policy| policy.admins.push(me));
     w.missed();
     {
         let databases = w.node.databases().unwrap();
@@ -113,6 +115,46 @@ async fn without_a_way_back_none_is_named() {
     let (code, text) = w.asks_again().unwrap_err();
     assert_eq!(code, "resync_unsupported");
     assert!(text.contains("remove this device"));
+    // Nor to an admin, who can't remove the owner's device either.
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let ann = w.ann.client.instance().identity();
+    let said = w
+        .node
+        .remove_member(&human, &w.group, ann, &Json::from(&json!({})));
+    let refused = said.unwrap_err();
+    assert_eq!(refused.code, "not_permitted");
+    assert!(!refused.message.contains("resync"));
+}
+
+/// An instance that came back and can't ask any more stays in the group that it
+/// has: asking again would only put it out of step.
+#[tokio::test]
+async fn one_that_cant_ask_again_stays_in_the_group() {
+    let mut w = trip();
+    w.missed();
+    w.returns();
+    {
+        let databases = w.node.databases().unwrap();
+        let mut core = databases.client().lock().unwrap();
+        core.keep_epoch_keys_for_testing(false);
+        core.keep_leaf_keys_for_testing(false);
+    }
+    assert_eq!(w.asks_again().unwrap_err().0, "resync_unsupported");
+    assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"]);
+    assert_eq!(w.looks()["status"], "unconfirmed");
+}
+
+/// The person hears it if the request can't be made, and can ask once more.
+#[tokio::test]
+async fn a_request_that_fails_can_be_asked_for_once_more() {
+    let mut w = trip();
+    w.missed();
+    let databases = w.node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    assert_eq!(w.asks_again().unwrap_err().0, "internal");
+    databases.core_faults().heal();
+    assert_eq!(w.asks_again().unwrap()["status"], "asking");
 }
 
 /// The person has it ask again. It goes out at once, the days begin anew, and
@@ -234,6 +276,16 @@ async fn an_owners_device_isnt_removed_by_others() {
     ] {
         write(&w.node, &sql);
     }
+    // Nor does a standing rule let it in, which asks nobody.
+    let by_a_rule = w.node.transact(None, |t| {
+        let host = crate::node::join_requests::TxJoins::new(t);
+        let said = crate::approvals::approve_join(&host, &mut **t.lend(), "r");
+        Ok(matches!(
+            said,
+            Err(crate::groups::GroupError::Refused(e)) if e.code == "already_member"
+        ))
+    });
+    assert!(by_a_rule.unwrap());
     let refused = w.node.approve(&human, "r", None).unwrap_err();
     assert_eq!((refused.status, &*refused.code), (409, "already_member"));
     for part in ["owner's own devices", "asks for a way back by itself"] {

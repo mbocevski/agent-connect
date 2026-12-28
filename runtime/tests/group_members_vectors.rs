@@ -61,6 +61,10 @@ impl PolicyHost for Host<'_> {
         Ok(false)
     }
 
+    fn way_back(&self, _: &str) -> Result<agentconnect_runtime::resync::lost::WayBack, GroupError> {
+        Ok(agentconnect_runtime::resync::lost::WayBack::Off)
+    }
+
     fn me(&self) -> &str {
         ME
     }
