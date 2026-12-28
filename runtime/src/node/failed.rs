@@ -353,11 +353,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // merged, this member is behind the group. Either way its view
             // can't be trusted, nor can its commits land, so its invites
             // close.
-            let group_id = &group.group_id;
-            Self::mark_out_of_sync(t, group_id, "commit_unapplied", None, Vec::new())?;
-            let host = super::groups::GroupsHost::new(t);
-            crate::groups::close_invites(&host, group_id, false)
-                .map_err(|e| host.failure(group_id, e))?;
+            Self::commit_unapplied(t, &group.group_id)?;
         }
         if merged && etype != Some("removed") {
             // SPEC 11.3: the earlier epoch's SAS runs end with it.
@@ -375,6 +371,40 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             guard_failed(t, group, msg_id, identity, inner);
         }
         Ok(())
+    }
+
+    /// The bookkeeping of a commit of `group_id` never ran: the group is
+    /// marked out of sync, and its invites close.
+    fn commit_unapplied(t: &InTx<'_, T, M>, group_id: &str) -> Result<(), Failure> {
+        Self::mark_out_of_sync(t, group_id, "commit_unapplied", None, Vec::new())?;
+        let host = super::groups::GroupsHost::new(t);
+        crate::groups::close_invites(&host, group_id, false).map_err(|e| host.failure(group_id, e))
+    }
+
+    /// [`Write::CommitUnapplied`](crate::journal::Write::CommitUnapplied), for
+    /// a commit settled bare: nothing for a group that is over or out of sync
+    /// already, nor for an `unmerged` one of an epoch that has passed.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or the core's when its epoch can't be read.
+    pub(super) fn bare_commit(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        unmerged: Option<u64>,
+    ) -> Result<(), Failure> {
+        let group = t.stored(|tx| groups::get(tx, group_id))?;
+        if !group.is_some_and(|g| g.status == "active" && !g.out_of_sync) {
+            return Ok(());
+        }
+        if let Some(epoch) = unmerged {
+            let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+            if epoch < self.core_epoch(&gid)? {
+                return Ok(());
+            }
+        }
+        Self::commit_unapplied(t, group_id)
     }
 
     /// What follows a failure's records (`_fail_message`'s end): the
@@ -1235,6 +1265,77 @@ mod tests {
         );
         assert_eq!(events(&node, "out_of_sync").len(), 1);
         assert_eq!(statuses()[1], [text("inv-b"), text("open")]);
+    }
+
+    /// A commit settled bare, journalled or not, marks its group as well, with
+    /// its record. Nothing is marked for another message, a commit of an epoch
+    /// that has passed, or one that was recorded before; and if the mark fails,
+    /// nothing is recorded.
+    #[tokio::test]
+    async fn a_commit_settled_bare_marks_its_group() {
+        let message = |group: &str, kind: &str, epoch: u64| {
+            json!({"v": 0, "kind": kind, "msg_id": "m-c", "sender": "mbox-peer",
+                "group_id": group, "epoch": epoch, "ct": "Y3Q"})
+        };
+        let entry = |env: &Value| agentconnect_core::journal::JournalEntry {
+            group_id: b64_decode(env["group_id"].as_str().unwrap(), "group").unwrap(),
+            key: envelope::journal_key("mbox-peer", "m-c"),
+            welcome: false,
+            context: crate::journal::context(env, true, None, None),
+            event: None,
+        };
+        let marked = |node: &Native| {
+            let sql = "SELECT count(*) FROM groups WHERE out_of_sync = 1 \
+                       AND out_of_sync_reason = 'commit_unapplied'";
+            query(node, sql) == [[SqlValue::Integer(1)]]
+        };
+        for (kind, epoch, bare, journalled) in [
+            ("commit", 1, true, true),
+            ("commit", 0, false, true),
+            ("application", 1, false, false),
+        ] {
+            let (_dir, node, group) = node();
+            let env = message(&group, kind, epoch);
+            // The group's epoch is 1.
+            {
+                let databases = node.databases().unwrap();
+                let client = databases.client().lock().unwrap();
+                let raw = b64_decode(&group, "group").unwrap();
+                let mut g = client.load_group(&raw).unwrap().unwrap();
+                let out = g.update(&client).unwrap();
+                g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            }
+            assert!(crate::settle::fail_bare(&node, &env).await);
+            assert_eq!(marked(&node), bare, "{kind} {epoch}, not journalled");
+            assert_eq!(events(&node, "out_of_sync").len(), usize::from(bare));
+
+            let (_dir, node, group) = self::node();
+            let env = message(&group, kind, epoch);
+            assert!(crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+            assert_eq!(marked(&node), journalled, "{kind} {epoch}, journalled");
+        }
+
+        let (_dir, node, group) = node();
+        let env = message(&group, "commit", 0);
+        let run = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        run(
+            "CREATE TRIGGER no_mark BEFORE UPDATE OF out_of_sync ON groups \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        );
+        assert!(!crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+        let recorded = query(&node, "SELECT count(*) FROM inbox");
+        assert_eq!(recorded, [[SqlValue::Integer(0)]]);
+        run("DROP TRIGGER no_mark");
+        run("INSERT INTO inbox (sender, msg_id, state, received_at) \
+             VALUES ('mbox-peer', 'm-c', 'done', 0)");
+        assert!(crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+        assert!(!marked(&node), "its effects are applied");
     }
 
     /// A commit the core didn't merge, sealed in the group's epoch or a
