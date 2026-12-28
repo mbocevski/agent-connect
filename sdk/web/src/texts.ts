@@ -35,6 +35,8 @@ const KINDS: Readonly<Record<string, string>> = {
   adapter_unavailable: "Nothing takes this group's messages now. They wait here. Reload the page.",
   beacon_clock_ahead: "A member's clock is ahead, so what they say about how new the group is doesn't count. They should set their clock.",
   change_waiting: "A change to the group has waited for more than ten minutes, and messages may wait behind it. Check the connection. It goes on by itself.",
+  changes_unseen:
+    "The others haven't been seen to follow many of this member's changes to the group. Most of these are key updates that it makes by itself. The others may be offline or quiet, or the relay may hold the changes back. If somebody has left or was removed, they may still read what the others send. Send a message here and ask the others, on a call or in person, whether it has come. If it has, have one or two of them who were here before those changes send something in this group. If they are online and it hasn't come, also not as one that waits for approval, the group has to be made anew, through another relay.",
   clock_differs: "This device's clock and the relay's differ by more than five minutes. Set this device's clock, or messages may be refused.",
   close_requested: "The group's owner asks everyone to leave. Decide whether you leave or stay.",
   delivery_resumed: "The messages that waited in this group are through.",
@@ -74,12 +76,15 @@ const LEFT: Readonly<Record<string, string>> = {
   no_owner: "The codes differed, and the group has no owner any more. Its members have to make it anew.",
 };
 
+const UNSEEN_AT_LIMIT = " If this member loses track of the group now, it may need a new invite.";
+
 /** The kinds that have a text of their own. */
 export const NOTICES: readonly string[] = Object.keys(KINDS);
 
 export function notice(kind: string, data: Readonly<Record<string, unknown>>): string {
   const outcome = data["outcome"];
   if (kind === "mismatch_leave" && typeof outcome === "string" && Object.hasOwn(LEFT, outcome)) return LEFT[outcome] as string;
+  if (kind === "changes_unseen" && data["at_limit"] === true) return `${KINDS[kind]}${UNSEEN_AT_LIMIT}`;
   if (Object.hasOwn(KINDS, kind)) return KINDS[kind] as string;
   return "Something happened that this version of the app has no text for.";
 }
