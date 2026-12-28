@@ -27,6 +27,12 @@ CARD: dict[str, Any] = {
 }
 
 
+def _events(node: Node) -> list[str]:
+    """The types of the events the node's human can read."""
+    page = node.api_now("GET", "/v0/events?after=0") or {"events": []}
+    return [e["type"] for e in page["events"]]
+
+
 class Human:
     """The person at ``node``: `agentconnect` commands against its daemon."""
 
@@ -206,6 +212,9 @@ async def test_a_contact_takes_back_what_it_let_the_old_identity_do(cluster: Clu
     await old.wait(lambda: status(old, pair) == "active")
     await converged([contact.node, old], pair)
     await old.introduce(pair, carol.me)
+    # The contact holds the introduction before carol asks: a join that arrives
+    # before the introduction it relies on waits for the person.
+    await contact.node.wait(lambda: "introduction_received" in _events(contact.node))
     link = await contact("invite", "create", "--group", ops, "--pinned-only", "--or-introduced")
     await carol.accept_invite(link["url"])
     await carol.wait(lambda: status(carol, ops) == "active")
