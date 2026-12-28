@@ -3693,11 +3693,17 @@ def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_js
         for c in api.request("GET", "/v0/trust/connections")["connections"]
         if c.get("introducer") == introducer and c["state"] != "ending"
     ]
+    path = "/v0/trust/connections/revoke-introduced"
     if not live:
+        # Asked all the same: it voids the introductions not used yet.
+        out = api.request("POST", path, {"introducer": introducer, "expect": []})
         if as_json:
-            emit_json({"introducer": introducer, "ending": []})
+            emit_json(out)
         else:
-            typer.echo("No live connection was made by that peer's introductions.")
+            typer.echo(
+                "No live connection was made by that peer's introductions. Those of its "
+                "introductions that weren't used yet no longer count."
+            )
         return
     _require_yes(as_json, yes, "end these connections")
     noun = "connection" if len(live) == 1 else "connections"
@@ -3708,7 +3714,7 @@ def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_js
     if not _confirm("End them?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
     body = {"introducer": introducer, "expect": [c["group_id"] for c in live]}
-    out = api.request("POST", "/v0/trust/connections/revoke-introduced", body)
+    out = api.request("POST", path, body)
     if as_json:
         emit_json(out)
     else:

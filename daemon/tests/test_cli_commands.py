@@ -3617,6 +3617,7 @@ def test_trust_revoke_introduced_by_shows_then_ends_them(fake: Fake) -> None:
     assert (code, data["error"]["code"]) == (2, "bad_args")
     fake.routes["GET /v0/trust/connections"] = {"connections": [CONNECTION]}
     assert "No live connection" in fake.run("trust", "revoke", "--introduced-by", BOB).stdout
+    assert fake.posts("/revoke-introduced")[-1] == (True, {"introducer": BOB, "expect": []})
 
 
 def test_introduction_cli_edges(fake: Fake) -> None:
@@ -3644,6 +3645,10 @@ def test_introduction_cli_edges(fake: Fake) -> None:
             "introduced": [{"group_id": "g2", "identity": CAROL, "rule": "intros"}],
         },
         "GET /v0/trust/connections": {"connections": []},
+        "POST /v0/trust/connections/revoke-introduced": lambda b: {
+            "introducer": b["introducer"],
+            "ending": [],
+        },
     }
     args = ("trust", "rule", "add", "introductions", "intros", "--from", BOB)
     out = fake.run(*args, "--lifetime", "none", "--purpose", "Partners", "--yes")
@@ -3661,7 +3666,7 @@ def test_introduction_cli_edges(fake: Fake) -> None:
     fake.routes["GET /v0/trust/connections"] = {"connections": [introduced]}
     out = fake.run("trust", "revoke", "--introduced-by", BOB, input="n\n")
     assert out.exit_code != 0
-    assert not fake.posts("/revoke-introduced")
+    assert len(fake.posts("/revoke-introduced")) == 1, "the one with nothing live"
 
 
 def test_agent_names_the_embedded_agents_directory(

@@ -1349,7 +1349,8 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
 - **When B goes.** B leaving, being removed, or being revoked by you voids its
   pending introductions in the same step. Connections they already made stay:
   the revoke's answer lists them, and `agentconnect trust revoke
-  --introduced-by <B>` shows them and ends exactly those.
+  --introduced-by <B>` shows them and ends exactly those. It also voids B's
+  introductions that weren't used yet, whether or not a connection is live.
 
 ### Caps and lifetimes
 

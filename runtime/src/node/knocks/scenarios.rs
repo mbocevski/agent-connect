@@ -518,6 +518,37 @@ async fn an_introduction_by_an_unconfirmed_instance_decides_nothing() {
     assert_eq!(w.knocks("rule")[1..], ["intros"]);
 }
 
+/// A verified peer of a rule that lists introducers, and who it introduced and
+/// who hasn't knocked yet: the peer's identity, the rule's fields, the knocker.
+fn an_unused_introduction(w: &World) -> (String, Value, Knocker) {
+    let carol = w.knocker("carol");
+    let introducer = w.knocker("peer").identity;
+    let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
+    let instance = peer_instances(w, &introducer, &blob, true);
+    let fields = json!({"from": [introducer], "require_verified": true, "accept_agent": false});
+    w.rule("intros", "introductions", 10, &fields);
+    introduced(w, &introducer, &instance, &carol.identity, &blob);
+    (introducer, fields, carol)
+}
+
+/// A revoke of an introducer also voids what it introduced and wasn't used.
+#[tokio::test]
+async fn a_revoked_introducers_unused_introduction_approves_nobody() {
+    for (revoked, status) in [(false, "approving"), (true, "pending")] {
+        let w = world(&["alice"]);
+        let (introducer, _, carol) = an_unused_introduction(&w);
+        if revoked {
+            let proof = human();
+            let by = proof.admit("human token").unwrap();
+            w.node
+                .trust_revoke_introduced(&by, &introducer, &[])
+                .unwrap();
+        }
+        w.knock(&w.doors[0], &carol, None).await;
+        assert_eq!(w.knocks("status"), [status]);
+    }
+}
+
 /// A knock waiting for its owner domain's fetch is decided by an
 /// introduction that arrived meanwhile, ahead of the domain rule.
 #[tokio::test]
