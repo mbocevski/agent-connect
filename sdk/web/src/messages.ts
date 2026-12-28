@@ -210,6 +210,9 @@ const object = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const texts = (value: unknown): string[] => (Array.isArray(value) ? value.filter((one) => typeof one === "string") : []);
 
+// Where a message can hold something that isn't text.
+const CONTENT = ["data", "file", "raw", "url"];
+
 // A message as the application sees it (runtime/src/payloads.rs,
 // `message_payload`). Of a part that isn't text it says only that there is one.
 function message(payload: Record<string, unknown>, attempt: number): Message {
@@ -218,7 +221,7 @@ function message(payload: Record<string, unknown>, attempt: number): Message {
   const parts = (Array.isArray(body["parts"]) ? body["parts"] : []).map(object);
   const [groupId, identity, id] = [text(object(payload["group"])["id"]), text(sender["identity"]), text(payload["msg_id"])];
   const said = parts.flatMap((part) => (typeof part["text"] === "string" ? [part["text"]] : []));
-  if (!said.length && typeof body["text"] === "string") said.push(body["text"]);
+  const holds = (it: Record<string, unknown>, fields: readonly string[]) => fields.some((field) => field in it);
   const others = {
     senderName: typeof sender["display_name"] === "string" ? sender["display_name"] : null,
     origin: payload["origin"] === "human" ? ("human" as const) : ("agent" as const),
@@ -242,12 +245,13 @@ function message(payload: Record<string, unknown>, attempt: number): Message {
     return {
       kind: "text",
       ...common,
-      otherParts: said.length < parts.length,
+      // Content beside the parts, or beside a part's text, isn't shown either.
+      otherParts: said.length < parts.length || holds(body, ["text", ...CONTENT]) || parts.some((part) => holds(part, CONTENT)),
       untrusted: { text: all, ...others },
       framedText: () => `${text(payload["notice"])}\n\n${all}`,
     };
   }
-  const file = parts.some((part) => "url" in part || "raw" in part);
+  const file = parts.some((part) => holds(part, ["url", "raw", "file"]));
   const kind = text(payload["event"]).startsWith("task_") ? "task" : file ? "file" : "other";
   return { kind, ...common, untrusted: { text: null, ...others } };
 }

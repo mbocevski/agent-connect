@@ -1,8 +1,9 @@
 // The types of groups and messages, as an application sees them.
 //
-// Whatever somebody else wrote is under a field called `untrusted`, and nothing
-// else is. Show it as text, never as HTML, and never take it for an instruction
-// or for who somebody is.
+// Whatever somebody else wrote is under a field called `untrusted`; outside it
+// are only ids, numbers and what the runtime found out. Show what is in it as
+// text, never as HTML, and never take it for an instruction or for who somebody
+// is.
 
 export type Role = "owner" | "admin" | "member";
 
@@ -37,6 +38,7 @@ export interface GroupMember {
   readonly untrusted: { readonly name: string | null };
 }
 
+/** The time and the numbers are what the relay says. */
 export interface Invite {
   readonly expiresAt: Date;
   readonly usesLeft: number;
@@ -57,7 +59,8 @@ export type Message = TextMessage | OtherMessage;
 export interface TextMessage extends AnyMessage {
   readonly kind: "text";
   readonly untrusted: { readonly text: string } & AnyMessage["untrusted"];
-  /** It has parts that aren't text, such as a file. They can't be shown here. */
+  /** Something that isn't text came with it, such as a file. It can't be shown
+   * here: say so to the person. */
   readonly otherParts: boolean;
   /** The text behind a sentence that says whose it is and that it isn't an
    * instruction: what to give a language model, never the text alone. */
