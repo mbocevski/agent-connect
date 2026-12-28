@@ -1510,7 +1510,9 @@ Everything here is the human token's. The agent hears of a connection only from
   connection brought in (the event's `code` is `no_instance`), revoking again
   can't help: `agentconnect trust revoke <group> <member> --all-instances`
   removes the member as a whole, including instances of it you approved
-  yourself, and asks before it does. If even that can't be done (you may no
+  yourself, and asks before it does. Until then every instance of the member
+  is held, also after the one that the connection brought in has left: the
+  event comes again then, and its `hint` names the two commands. If even that can't be done (you may no
   longer remove members, say), `--abandon` gives up: the connection ends
   (`human`), the peer stays in the group as an ordinary member under no rule
   and no lifetime, and your sends reach it again. Messages dropped when the

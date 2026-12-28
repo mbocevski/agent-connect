@@ -2673,9 +2673,9 @@ def events(
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
     events about who holds a role in a group, about a removal that failed,
-    about messages an MCP session left, about clocks that differ, about a
-    request from a device that claims to be you and about devices that aren't
-    verified any more.
+    about a revoked connection that is still held, about messages an MCP
+    session left, about clocks that differ, about a request from a device that
+    claims to be you and about devices that aren't verified any more.
     Warns on stderr when events it asks for are gone
     (daemon.event_retention_days)."""
     with guard(as_json):

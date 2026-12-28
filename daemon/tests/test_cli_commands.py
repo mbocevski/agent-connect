@@ -1768,6 +1768,26 @@ def test_events_say_that_a_rejoin_may_leave_messages_unread(fake: Fake, data: An
         assert told not in shown_event(fake, kind, data)[0]
 
 
+def test_events_say_what_ends_the_hold_of_a_revoked_connection(fake: Fake) -> None:
+    kind = "auto_connection_end_failed"
+    revoke = f"agentconnect trust revoke {GID} {BOB}"
+    data = {"rule": "od", "group_id": GID, "identity": BOB, "code": "not_permitted"}
+    lines, _ = shown_event(fake, kind, data)
+    assert lines[1:] == [
+        "    The removal of the member that a rule connected failed (not_permitted).",
+        "    The member is still held, and nothing is sent to the group until you act.",
+        f"    To try again: `{revoke}`.",
+        f"    To let them go on as an ordinary member: `{revoke} --abandon`.",
+    ]
+    lines, _ = shown_event(fake, kind, {**data, "code": "no_instance"})
+    assert "doesn't know which device" in lines[1]
+    assert f"`{revoke} --all-instances`" in lines[3]
+    assert f"`{revoke} --abandon`" in lines[4]
+    # The node's own words, if it has some.
+    lines, _ = shown_event(fake, kind, {**data, "code": "no_instance", "hint": "Do\x1b this."})
+    assert lines[1:] == ["    Do? this."]
+
+
 def test_events_say_when_a_removals_outcome_is_unknown(fake: Fake) -> None:
     data = {"identity": BOB, "intent": "remove", "code": "out_of_sync", "outcome": "unknown"}
     lines, _ = shown_event(fake, "removal_failed", data)
