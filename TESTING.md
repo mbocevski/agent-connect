@@ -90,7 +90,7 @@ doesn't start the heavy jobs.
 | `quick-checks`, step `licences` | python |
 | `quick-checks`, step `contract` | rust or python |
 | `quick-checks`, step `wasm` (`just wasm`: the core and the runtime built for `wasm32-unknown-unknown`, the module's brotli size against its budget, its tests in Node, and the harness scenarios that a browser member runs) | rust, harness or web-package |
-| `quick-checks`, step `web package` (`just web`: the browser package `sdk/web` built, its types compared with the runtime's routes, and the files it would publish checked; nothing is published) | as `wasm` |
+| `quick-checks`, step `web package` (`just web`: the browser package `sdk/web` built, its types written from the runtime's routes, and the files it would publish checked; nothing is published) | as `wasm` |
 | `platforms` (Linux arm64, and macOS where it runs: see below) | rust or python |
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |

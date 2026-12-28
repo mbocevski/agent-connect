@@ -352,7 +352,7 @@ wasm: build-relay-dev
     rustup target add wasm32-unknown-unknown
     scripts/wasm.sh
 
-# The browser package sdk/web: build it, compare its types with the runtime's
+# The browser package sdk/web: build it, its types from the runtime's
 # routes and check the files it would publish. Publishes nothing
 # (scripts/web.sh; needs wasm-bindgen, wasm-opt, Node and npm)
 web:

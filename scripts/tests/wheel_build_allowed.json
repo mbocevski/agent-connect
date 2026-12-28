@@ -2031,8 +2031,7 @@
   "npm run --silent check"
  ],
  "sdk/web/package.json": [
-  "routes: node scripts/routes.mjs",
-  "build: node scripts/routes.mjs --check && tsc && node scripts/assemble.mjs",
+  "build: node scripts/routes.mjs && tsc && node scripts/assemble.mjs",
   "check: node --test tests/package.test.mjs",
   "test: node --test tests/*.test.mjs"
  ],
@@ -2056,14 +2055,11 @@
   "import { readFileSync, writeFileSync } from \"node:fs\";",
   "import { fileURLToPath } from \"node:url\";",
   "const here = (path) => fileURLToPath(new URL(path, import.meta.url));",
-  "const args = process.argv.slice(2);",
-  "const check = args[0] === \"--check\";",
-  "if (check) args.shift();",
   "const [",
   "table = here(\"../../../runtime/src/api_server/routes.json\"),",
   "mine = here(\"../browser-routes.json\"),",
-  "] = args;",
-  "const out = here(\"../src/routes.gen.ts\");",
+  "out = here(\"../src/routes.gen.ts\"),",
+  "] = process.argv.slice(2);",
   "const SIMPLE = { str: \"string\", int: \"number\", bool: \"boolean\", object: \"Record<string, unknown>\" };",
   "export function typeOf(shape, indent = \"\") {",
   "if (shape === null) return \"null\";",
@@ -2102,16 +2098,10 @@
   "return ` ${JSON.stringify(route)}: {\\n${body}\\n };`;",
   "return `/** ${what} */\\nexport interface ${name} {\\n${members.join(\"\\n\")}\\n}\\n`;",
   "return (",
-  "\"// Written by scripts/routes.mjs from the runtime's table of routes. Don't edit:\\n\" +",
-  "\"// `npm run routes` writes it anew.\\n\\n\" +",
+  "\"// Written by scripts/routes.mjs from the runtime's table of routes.\\n\" +",
+  "\"// Don't edit: each build writes it anew.\\n\\n\" +",
   "parts.join(\"\\n\")",
-  "if (process.argv[1] === fileURLToPath(import.meta.url)) {",
-  "const text = generated();",
-  "if (!check) writeFileSync(out, text);",
-  "else if (readFileSync(out, \"utf8\") !== text) {",
-  "console.error(",
-  "\"sdk/web: src/routes.gen.ts isn't what the runtime's routes give. Run `npm --prefix sdk/web run routes`, commit the file, then look at what changed for the package's code.\",",
-  "process.exit(1);"
+  "if (process.argv[1] === fileURLToPath(import.meta.url)) writeFileSync(out, generated());"
  ],
  "sdk/web/tests/package.test.mjs": [
   "import assert from \"node:assert/strict\";",

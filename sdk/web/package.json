@@ -21,8 +21,7 @@
     "dist"
   ],
   "scripts": {
-    "routes": "node scripts/routes.mjs",
-    "build": "node scripts/routes.mjs --check && tsc && node scripts/assemble.mjs",
+    "build": "node scripts/routes.mjs && tsc && node scripts/assemble.mjs",
     "check": "node --test tests/package.test.mjs",
     "test": "node --test tests/*.test.mjs"
   },
