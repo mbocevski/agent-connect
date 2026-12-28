@@ -32,6 +32,8 @@ pub struct Ways {
     /// Those of `each_of` whose codes say nothing: every device they have here was
     /// to be removed, or let in by one that was. So the human can't confirm it.
     pub stuck: BTreeSet<String>,
+    /// The human has no way to confirm it here at all: in a browser (ADR-011 §7).
+    pub closed: bool,
     /// Nobody has to be accounted for, and nobody is left to ask.
     pub alone: Option<Alone>,
     /// The human owns the group, or did when it was last confirmed: their
@@ -50,14 +52,34 @@ impl Ways {
     pub fn names(&self) -> Vec<&'static str> {
         let wait = self.others_can.then_some("wait");
         let last = if self.owner { "new_group" } else { "leave" };
-        let confirm = self.stuck.is_empty().then_some("confirm");
+        let confirm = self.can_confirm().then_some("confirm");
         wait.into_iter().chain(confirm).chain([last]).collect()
     }
 
     /// How the human confirms the group themselves; `None` if they can't.
     #[must_use]
     pub fn by_hand(&self) -> Option<String> {
-        self.stuck.is_empty().then(|| self.steps())
+        self.can_confirm().then(|| self.steps())
+    }
+
+    fn can_confirm(&self) -> bool {
+        self.stuck.is_empty() && !self.closed
+    }
+
+    /// What the human can do, after "You can": [`Self::by_hand`], or where that is
+    /// closed, what is left. `None` if there is only leaving, or a new group.
+    #[must_use]
+    pub fn hint(&self) -> Option<String> {
+        if !self.closed {
+            return self.by_hand();
+        }
+        let leave = "leave the group and ask another member, outside the group, for a new \
+                     invite. This app can't confirm the group";
+        Some(if self.others_can {
+            format!("wait until other members confirm the group; or {leave}")
+        } else {
+            leave.to_owned()
+        })
     }
 
     fn steps(&self) -> String {
@@ -200,6 +222,31 @@ mod tests {
         assert_eq!((bob.names(), bob.by_hand()), (vec!["leave"], None));
         let text = bob.held("eve", &[]);
         assert!(text.contains("You can: leave the group"), "{text}");
+    }
+
+    /// Where the human can't confirm it, nothing tells them to.
+    #[test]
+    fn a_closed_confirmation_isnt_named() {
+        let mut ways = Ways {
+            others_can: true,
+            any_of: ids(&["bob"]),
+            closed: true,
+            ..Ways::default()
+        };
+        assert_eq!(
+            (ways.names(), ways.by_hand()),
+            (vec!["wait", "leave"], None)
+        );
+        assert!(ways.hint().unwrap().starts_with("wait until other members"));
+        ways.others_can = false;
+        assert_eq!(ways.names(), ["leave"]);
+        let hint = ways.hint().unwrap();
+        assert!(
+            hint.starts_with("leave the group and ask another member"),
+            "{hint}"
+        );
+        ways.closed = false;
+        assert_eq!(ways.hint(), ways.by_hand());
     }
 
     /// Nobody is left to ask: the human hears what, if anything, speaks for it.

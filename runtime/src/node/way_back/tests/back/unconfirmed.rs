@@ -1074,6 +1074,37 @@ async fn the_person_is_reminded_of_an_unconfirmed_group() {
     assert_eq!(told(&w), [only_they; 2]);
 }
 
+/// In a browser, where the person can't confirm a group, the event sends nobody
+/// there: it says to wait if the members can still do it, or to leave.
+#[tokio::test]
+async fn a_browser_members_person_isnt_told_to_confirm() {
+    for others_can in [true, false] {
+        let mut w = trip();
+        w.node.may_own = false;
+        w.missed();
+        if !others_can {
+            w.cat_goes();
+        }
+        w.returns();
+        w.clock.advance(Duration::from_hours(1));
+        w.node.tell_waiting_changes().unwrap();
+        let told = "SELECT data FROM events WHERE type = 'group_unconfirmed'";
+        let told = w.texts(told);
+        assert_eq!(told.len(), 1);
+        let told: Value = serde_json::from_str(&told[0]).unwrap();
+        let ways = if others_can {
+            json!(["wait", "leave"])
+        } else {
+            json!(["leave"])
+        };
+        assert_eq!(told["ways"], ways);
+        let hint = told["hint"].as_str().unwrap();
+        assert!(hint.contains("for a new invite"), "{hint}");
+        assert_eq!(hint.contains("wait until"), others_can, "{hint}");
+        assert!(!hint.contains("confirm the group yourself"), "{hint}");
+    }
+}
+
 /// The person hears that messages wait for the group to be confirmed as soon as
 /// the first one does, and once for each return, not once for each message. Of
 /// what the runtime does by itself they hear nothing, and no change that waits

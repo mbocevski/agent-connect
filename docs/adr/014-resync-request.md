@@ -833,6 +833,9 @@ Some of what stays is looked at again, as after any commit:
   meanwhile is held in the same step, and its removal queued. If its owner domain
   stopped vouching meanwhile, the next recheck of the domain ends it, as for an
   instance that was offline.
+- **In a browser** nobody can confirm the group by hand: both routes are closed there
+  ([ADR-011](011-runtime-in-rust.md)). The person's event names waiting, if the
+  members can still confirm it, and otherwise leaving and a new invite.
 - **A removal under way** goes first once the group is confirmed, whether or not a
   rule made the connection: messages, changes and whoever is to be let in wait until
   the member is out. If it fails for good they go on waiting, and the human is told. They remove

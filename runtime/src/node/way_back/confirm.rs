@@ -210,7 +210,11 @@ pub(in crate::node) fn view<T: Transport + 'static, M: Timer + 'static>(
         epoch: seen.epoch,
         needed: back.needed(),
         others_wait: seen.policy.freshness.is_some(),
-        ways: back.ways(&open, anchored),
+        ways: Ways {
+            // Nobody owns a group in a browser, and nobody confirms one there.
+            closed: !t.node.may_own,
+            ..back.ways(&open, anchored)
+        },
         changes: back.changes(),
         open,
         kept,

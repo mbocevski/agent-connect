@@ -267,6 +267,7 @@ impl Return<'_> {
             each_of,
             missing,
             stuck,
+            closed: false,
             alone: self.alone(open),
             owner: [&self.last.policy, &self.last.own_policy]
                 .iter()
