@@ -671,7 +671,7 @@ async def test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role(
     await c.wait(lambda: status(c, gid) == "removed")
     back = await cluster.node(identity_of=c)
     await cluster.invite(b, back, gid, approve=False)
-    await back.wait(lambda: back.has_group(gid))
+    await cluster.admitted(b, back, gid)  # the role isn't gone yet
     await heal(a)
     await a.wait(lambda: c.me not in policy(a, gid)["admins"])
     await converged([a, b, back], gid)
@@ -772,7 +772,7 @@ async def test_an_owners_removal_beaten_by_another_commit_still_takes_the_role(
     if returns:
         back = await cluster.node(identity_of=c)
         await cluster.invite(b, back, gid, approve=False)
-        await back.wait(lambda: back.has_group(gid))
+        await cluster.admitted(b, back, gid)  # the role isn't gone yet
     await until(lambda: sum(map(is_commit, held)) == 1 + returns)
     await a.remove_member(gid, c.me)
     await until(lambda: bool(released))
@@ -811,7 +811,7 @@ async def test_a_returned_admin_loses_the_role_after_a_cleanup_with_nothing_to_d
         await gone.wait(lambda: status(gone, gid) == "removed")
         again = await cluster.node(identity_of=gone)
         await cluster.invite(b, again, gid, approve=False)
-        await again.wait(lambda: again.has_group(gid))
+        await cluster.admitted(b, again, gid)  # the role isn't gone yet
         await converged([a2, b, again, *others], gid)
         return again
 

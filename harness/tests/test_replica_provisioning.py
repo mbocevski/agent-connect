@@ -288,6 +288,47 @@ async def test_an_ordinary_invite_lets_no_device_of_the_inviter_in_unasked(
     assert data(a, "instance_joined") == []
 
 
+@pytest.mark.parametrize("role", ["owner", "admin"])
+async def test_a_new_device_of_the_owner_or_an_admin_waits_for_the_inviter(
+    cluster: Cluster, group: GroupFixture, role: str
+) -> None:
+    """Another member's invite, with auto_approve on: its human is asked about a
+    new device of the group's owner or of an admin (SPEC 6.2), and one that a
+    replica invite of the owner's or admin's own names gets in unasked."""
+    (a, b, c), gid = await group(3)
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await converged([a, b, c], gid)
+    assert await a.set_role(gid, c.me, "admin") == "committing"
+    await converged([a, b, c], gid)
+    holder = a if role == "owner" else c
+    epoch = b.epoch(gid)
+    invite = await b.create_invite(gid, max_uses=2)
+    device = await cluster.node("device", identity_of=holder)
+    await device.accept_invite(invite["url"])
+    await b.wait(lambda: len(b.approvals()) == 1)
+    (waiting,) = b.approvals()
+    assert (waiting["identity"], waiting["device_key"]) == (holder.me, device.device_key)
+    assert waiting["claims"] == f"group_{role}"
+    (told,) = b.human_events(gid, "pending_approval")
+    assert (told["claims"], told["warning"]) == (waiting["claims"], waiting["warning"])
+
+    # A stranger on the same invite, later, is approved: the device's request
+    # had its turn and was left alone.
+    stranger = await cluster.node("stranger")
+    await stranger.accept_invite(invite["url"])
+    await converged([a, b, c, stranger], gid)
+    assert b.epoch(gid) == epoch + 1
+    assert not device.has_group(gid)
+
+    await b.approve(waiting["request_id"])
+    await converged([a, b, c, stranger, device], gid)
+
+    named = await cluster.node("named", identity_of=holder)
+    own = await holder.create_invite(gid, replica=True, instance=named.device_key)
+    await named.accept_invite(own["url"])
+    await converged([a, b, c, stranger, device, named], gid)
+
+
 async def test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite(
     cluster: Cluster, group: GroupFixture
 ) -> None:

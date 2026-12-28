@@ -2754,6 +2754,45 @@ mod tests {
         }
     }
 
+    /// An Add that lands late although its request went back to the human, who
+    /// hasn't answered: no Welcome goes out and the joiner is removed again. (An
+    /// Add that merges ends its joiner's open requests; this fixture's commit
+    /// has no joiner.)
+    #[tokio::test]
+    async fn an_add_that_lands_after_its_request_went_back_to_the_human_is_undone() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (seq, env) = refused_add(&node, &mut peer, &group).await;
+        write(&node, "UPDATE approvals SET status = 'pending'");
+        own_copy(&node, &group, &env).await;
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Failed("not_built".into())));
+        assert_eq!(sent, Vec::<Value>::new());
+        assert_eq!(approval_and_removals(&node).1, [r#"["jo-1"]"#]);
+    }
+
+    /// The human's approval of a request that was approved unasked before takes
+    /// the refused Add over, too: the mark isn't part of what is asked for.
+    #[tokio::test]
+    async fn the_humans_approval_takes_over_a_refused_add_made_unasked() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (first, env) = refused_add(&node, &mut peer, &group).await;
+        write(
+            &node,
+            &format!(
+                "UPDATE outbox SET payload = json_set(payload, '$.{}', json('true')) \
+                 WHERE seq = {first}",
+                outbox::UNASKED
+            ),
+        );
+        write(&node, "UPDATE approvals SET status = 'approving'");
+        let intent = json!({"type": "add", "request_id": "r1"}).to_string();
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert_eq!(sent[0]["env"], env);
+        assert_eq!(approval_and_removals(&node).0, "approved");
+    }
+
     /// The same Add asked for again takes the refused one's commit over, its
     /// Welcome included: another Welcome wouldn't open the group.
     #[tokio::test]

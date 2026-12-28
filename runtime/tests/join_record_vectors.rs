@@ -243,6 +243,11 @@ impl ApproveHost for Host<'_> {
         Ok(self.c("room").as_i64())
     }
 
+    /// Not in the vectors: the Python doesn't ask.
+    fn role_held(&self, _: &dyn Tx, _: &str, _: &str) -> Result<Option<&'static str>, GroupError> {
+        Ok(None)
+    }
+
     fn used_by(&self, _: &dyn Tx, _: Option<&str>) -> Result<Vec<Introduced>, StorageError> {
         unreachable!("the approval is the stand-in's")
     }

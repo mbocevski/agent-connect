@@ -215,7 +215,7 @@ async def comes_back(cluster: Cluster, by: Node, gone: Node, gid: str) -> Node:
     await gone.wait(lambda: status(gone, gid) == "removed")
     back = await cluster.node(identity_of=gone)
     await cluster.invite(by, back, gid, approve=False)
-    await back.wait(lambda: back.has_group(gid))
+    await cluster.admitted(by, back, gid)  # its human is asked while the role is there
     return back
 
 

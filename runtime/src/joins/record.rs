@@ -13,7 +13,10 @@ use agentconnect_core::encoding::b64;
 
 use super::receive::{Verified, flood_event};
 use super::{JOIN_IDENTITY_FULL, MAX_PENDING_PER_IDENTITY};
-use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_fields, pinned_to_key};
+use crate::approvals::{
+    APPROVAL_TIMEOUT_SECS, ApproveHost, asked_by, own_identity_fields, pinned_to_key,
+    role_holder_fields,
+};
 use crate::device_key::Pin;
 use crate::evaluation::Decision;
 use crate::groups::{GroupError, may_remove};
@@ -254,7 +257,8 @@ pub trait RecordHost: ApproveHost {
         request_id: &str,
     ) -> Result<(), GroupError>;
 
-    /// Approve the request (`_approve_join`, `approvals::approve_join`).
+    /// Approve the request without asking the human
+    /// (`approvals::approve_join`).
     ///
     /// # Errors
     ///
@@ -402,7 +406,14 @@ fn body<H: RecordHost + ?Sized>(
     // the human decides, unless they made the invite for its key (`early_drop`
     // refused any other).
     let own = verified.identity == host.me();
-    let ruled = if listed || own {
+    // So would one of the group's owner or of an admin have the role at once:
+    // the human decides (SPEC 6.2 step 4).
+    let holds = if own {
+        None
+    } else {
+        host.role_held(tx, group_id, &verified.identity)?
+    };
+    let ruled = if listed || own || holds.is_some() {
         None
     } else {
         rule_decision(host, tx, invite, verified)?
@@ -441,24 +452,26 @@ fn body<H: RecordHost + ?Sized>(
         ]),
     )?;
     let waiting = host.pending(tx, invite_id, Some(&verified.identity), since)?;
-    let mut told = vec![
-        ("request_id".into(), text(request_id)),
-        ("identity".into(), text(&verified.identity)),
-        ("instance_id".into(), text(&verified.instance_id)),
-        ("mailbox_id".into(), text(&verified.mailbox_id)),
-        ("display_name".into(), text(&verified.display_name)),
-        ("display_name_verified".into(), Json::Bool(false)),
-        ("identity_requests".into(), int(waiting)),
-    ];
+    let mut told = asked_by(
+        request_id,
+        &verified.identity,
+        Some(&verified.instance_id),
+        &verified.mailbox_id,
+        &verified.display_name,
+        waiting,
+    );
     if own {
         let key = Some(&verified.sig_key);
         told.extend(own_identity_fields(key, pinned_to_key(invite)));
+    } else if let Some(role) = holds {
+        told.extend(role_holder_fields(role, Some(&verified.sig_key)));
     }
     host.emit(tx, Some(group_id), "pending_approval", Json::Object(told))?;
     if !rule_approves(host, tx, r, ruled, capped)?
         && host.auto_approve()
         && !listed
         && (!own || pinned_to_key(invite))
+        && holds.is_none()
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only
     {

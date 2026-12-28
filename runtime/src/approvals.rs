@@ -47,7 +47,7 @@ use crate::device_key::{self, Pin, device_key};
 use crate::envelope::inbox_sender;
 use crate::errors::{ApiError, status_for};
 use crate::evaluation::still_approves;
-use crate::groups::GroupError;
+use crate::groups::{GroupError, role_of};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::invites::{self, Approval, InviteRow};
@@ -75,6 +75,23 @@ pub trait ApproveHost {
     ///
     /// The group service's.
     fn room(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, GroupError>;
+
+    /// The role above a member's that the group's policy gives `identity`, if
+    /// any: only the human lets in a new device of theirs (SPEC 6.2 step 4).
+    /// As the store has the policy, unless the host asks the core as well,
+    /// which has a merged commit's first.
+    ///
+    /// # Errors
+    ///
+    /// The store's or the core's.
+    fn role_held(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<&'static str>, GroupError> {
+        Ok(role_held(tx, group_id, identity)?)
+    }
 
     /// The introduction a decision used, for its re-check
     /// (`introductions.used_by`).
@@ -213,7 +230,7 @@ pub fn approve(
         return Err(refuse("bad_request", "purpose is for knocks only"));
     }
     step(tx, |tx| {
-        let approval = match approved(h, tx, request_id) {
+        let approval = match approved(h, tx, request_id, false) {
             Ok(approval) => approval,
             Err(refused @ GroupError::Refused(_)) => return Ok(Err(refused)),
             Err(e @ (GroupError::Failed(_) | GroupError::Corrupt(_) | GroupError::Locked)) => {
@@ -257,6 +274,9 @@ pub fn reject(tx: &mut dyn Tx, request_id: &str, _human: &Human<'_>) -> Result<J
 /// and refused; a full group, or one that lists the joiner already, refuses
 /// and leaves it pending.
 ///
+/// For a setting's or a standing rule's approval: the queued Add says that the
+/// human wasn't asked, for [`role_needs_human`].
+///
 /// # Errors
 ///
 /// `not_found`, `expired`, `invite_not_open`, `already_member`,
@@ -270,14 +290,15 @@ pub(crate) fn approve_join(
     tx: &mut dyn Tx,
     request_id: &str,
 ) -> Result<(), GroupError> {
-    approved(h, tx, request_id).map(drop)
+    approved(h, tx, request_id, true).map(drop)
 }
 
-/// `approve_join`, and the approval it approved.
+/// `approve_join`, and the approval it approved; `unasked` if no human did.
 fn approved(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
     request_id: &str,
+    unasked: bool,
 ) -> Result<Approval, GroupError> {
     step(tx, |tx| {
         let approval = match invites::approval(&*tx, request_id)? {
@@ -336,7 +357,12 @@ fn approved(
             ("type".into(), Json::String("add".into())),
             ("request_id".into(), Json::String(request_id.into())),
         ]);
-        let payload = Json::Object(vec![("intent".into(), intent)]);
+        let mut payload = vec![("intent".into(), intent)];
+        if unasked {
+            // Beside the intent: the same Add asked for again has an equal one.
+            payload.push((outbox::UNASKED.into(), Json::Bool(true)));
+        }
+        let payload = Json::Object(payload);
         outbox::enqueue(tx, "commit", Some(&approval.group_id), &payload, now)?;
         h.wake_outbox();
         Ok(Ok(approval))
@@ -390,6 +416,131 @@ pub fn own_identity_fields(sig_key: Option<&[u8; 32]>, named: bool) -> Vec<(Stri
         ]);
     }
     fields
+}
+
+/// [`ApproveHost::role_held`] by the store's copy of the policy. The policy
+/// decides, not the member list: an admin who is away still is one.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn role_held(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<Option<&'static str>, StorageError> {
+    let group = store::groups::get(tx, group_id)?;
+    let role = group.map(|g| role_of(&Json::from(&g.policy), identity));
+    Ok(role.filter(|role| *role != "member"))
+}
+
+/// The fields that tell the human of a request under the identity of the
+/// group's owner or of an admin, as `role` says: its device key, what it
+/// claims and what to do.
+pub(crate) fn role_holder_fields(role: &str, sig_key: Option<&[u8; 32]>) -> Vec<(String, Json)> {
+    let whose = if role == "owner" {
+        "the group's owner"
+    } else {
+        "an admin of the group"
+    };
+    let warning = format!(
+        "This would be another device of {whose}, with everything that the {role} may do in the \
+         group. Approve it only if the {role} told you, in a way you trust, that they are adding \
+         this device, and only if its device key is the one that `agentconnect status` prints on \
+         it. If you can't ask them, reject it."
+    );
+    vec![
+        (
+            "device_key".into(),
+            sig_key.map_or(Json::Null, |key| Json::String(device_key(key))),
+        ),
+        ("claims".into(), Json::String(format!("group_{role}"))),
+        ("warning".into(), Json::String(warning)),
+    ]
+}
+
+/// Who asks to join, as `pending_approval` tells the human: `waiting` is how
+/// many requests on the invite claim this identity.
+pub(crate) fn asked_by(
+    request_id: &str,
+    identity: &str,
+    instance_id: Option<&str>,
+    mailbox_id: &str,
+    display_name: &str,
+    waiting: i64,
+) -> Vec<(String, Json)> {
+    let text = |s: &str| Json::String(s.into());
+    vec![
+        ("request_id".into(), text(request_id)),
+        ("identity".into(), text(identity)),
+        ("instance_id".into(), instance_id.map_or(Json::Null, text)),
+        ("mailbox_id".into(), text(mailbox_id)),
+        ("display_name".into(), text(display_name)),
+        ("display_name_verified".into(), Json::Bool(false)),
+        ("identity_requests".into(), Json::Number(waiting.into())),
+    ]
+}
+
+/// Before the Add of a join that nobody was asked about is built: its
+/// identity may have become the group's owner or an admin since. Then the
+/// request goes back to the human, the reserved use of the invite with it, a
+/// rule's connection ended and its queued Add failed, all together. The answer
+/// is the `pending_approval` that the caller tells the human in the same
+/// transaction, before it refuses the Add as [`needs_human`]. A join that the
+/// human approved stands (`None`), and so does one on an invite that they
+/// pinned to the device's key ([`pinned_to_key`]).
+///
+/// # Errors
+///
+/// A failure.
+pub(crate) fn role_needs_human(
+    h: &dyn ApproveHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    approval: &Approval,
+) -> Result<Option<Json>, GroupError> {
+    step(tx, |tx| {
+        let (request_id, identity) = (&approval.request_id, &approval.identity);
+        if !outbox::added_unasked(&*tx, request_id)? {
+            return Ok(Ok(None));
+        }
+        let Some(role) = h.role_held(&*tx, group_id, identity).map_err(Failed)? else {
+            return Ok(Ok(None));
+        };
+        let invite = invites::invite(&*tx, &approval.invite_id)?;
+        if invite.as_ref().is_some_and(pinned_to_key) {
+            return Ok(Ok(None));
+        }
+        invites::set_approval_status(tx, request_id, "pending")?;
+        let auto = store::trust::autos(&*tx, group_id)?.remove(identity.as_str());
+        if auto.is_some_and(|a| &a.request_id == request_id && a.ended_at.is_none()) {
+            store::trust::end_auto(tx, group_id, identity, h.now())?;
+        }
+        outbox::fail_queued_add(tx, request_id)?;
+        tracing::info!("join_needs_human");
+        let since = h.now().saturating_sub(APPROVAL_TIMEOUT_SECS);
+        let waiting = invites::pending_approvals_of(&*tx, &approval.invite_id, identity, since)?;
+        let mut told = asked_by(
+            request_id,
+            identity,
+            approval.instance_id.as_deref(),
+            &approval.mailbox_id,
+            &approval.display_name,
+            waiting,
+        );
+        let key = stored_key(&approval.request);
+        told.extend(role_holder_fields(role, key.as_ref()));
+        Ok(Ok(Some(Json::Object(told))))
+    })
+}
+
+/// The refusal of an Add whose request went back to the human
+/// ([`role_needs_human`]).
+pub(crate) fn needs_human() -> GroupError {
+    refuse(
+        "needs_human",
+        "a new device of the group's owner or an admin needs a person's approval",
+    )
 }
 
 /// End the open join requests to the group from the instances with these
@@ -652,7 +803,8 @@ pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageErro
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
 /// else may hold one of its KeyPackages (docs/groups.md). With a warning if
-/// it claims `me`, this runtime's identity ([`own_identity_fields`]).
+/// it claims `me`, this runtime's identity ([`own_identity_fields`]), or that
+/// of the group's owner or an admin.
 ///
 /// # Errors
 ///
@@ -673,7 +825,15 @@ pub fn join_approvals(
             let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);
             let claims = invites::pending_approvals_of(&*tx, &a.invite_id, &a.identity, since)?;
             let own = a.identity == me;
-            let key = if own { stored_key(&a.request) } else { None };
+            let holds = if own {
+                None
+            } else {
+                h.role_held(&*tx, &a.group_id, &a.identity)
+                    .map_err(Failed)?
+            };
+            let key = (own || holds.is_some())
+                .then(|| stored_key(&a.request))
+                .flatten();
             let mut fields = vec![
                 ("request_id".into(), Json::String(a.request_id)),
                 ("group_id".into(), Json::String(a.group_id)),
@@ -694,6 +854,8 @@ pub fn join_approvals(
                 let invite = invites::invite(&*tx, &a.invite_id)?;
                 let named = invite.as_ref().is_some_and(pinned_to_key);
                 fields.extend(own_identity_fields(key.as_ref(), named));
+            } else if let Some(role) = holds {
+                fields.extend(role_holder_fields(role, key.as_ref()));
             }
             out.push(Json::Object(fields));
         }
@@ -717,7 +879,7 @@ pub mod testing {
         tx: &mut dyn Tx,
         request_id: &str,
     ) -> Result<(), GroupError> {
-        super::approve_join(h, tx, request_id)
+        super::approved(h, tx, request_id, false).map(drop)
     }
 
     /// `rule_still_approves`.

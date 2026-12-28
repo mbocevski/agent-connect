@@ -574,8 +574,9 @@ NOTES: dict[str, str] = {
         "user in the separate-OS-user mode): then the list holds only the agent's own held "
         "sends, whatever waits for the human. `messages` are the messages the safety policy "
         "holds: `direction` is `in` (from `sender`) or `out` (your agent's). `claims` and "
-        "`warning` are there for a join by a device that claims to be you: `own_identity`, "
-        "and what to check."
+        "`warning` are there for a join by a device that claims to be you (`own_identity`), "
+        "or to belong to the group's owner (`group_owner`) or an admin (`group_admin`), and "
+        "say what to check."
     ),
     "approvals approve": "`status` is `approving`.",
     "approvals approve (knock)": (

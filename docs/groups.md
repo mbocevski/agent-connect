@@ -282,6 +282,18 @@ device that prints no device key runs an older version: update it first. If you
 aren't adding a device, reject the request: someone may have a copy of your
 identity key.
 
+A request from a new device of the group's owner or of an admin always waits
+for you too, even while that owner or admin is away: once in, the device would
+have the role at once. The warning says whose device it would be, and `claims`
+is `group_owner` or `group_admin`. Approve it only if that person told you, in
+a way you trust, that they are adding the device, and give the device key they
+read to you with `--device-key`. If an identity becomes an admin after
+`auto_approve` or a standing rule approved its request, but before it was added,
+the request comes back to `agentconnect approvals`, with a second
+`pending_approval` event that has the warning. A set-up that adds devices
+of an owner or an admin with nobody there needs a pinned [replica
+invite](#replicas), made on one of their own devices.
+
 To add replicas of your agent, don't use ordinary invites, which ask you each
 time. With `auto_approve` on, only a request on a pinned [replica
 invite](#replicas) needs no question: make one for each replica with
@@ -631,8 +643,9 @@ two steps, both for the human:
    instance, set the host up anew with `identity import`, and pin a new replica
    invite to the key that it prints. That doesn't take your identity key away
    from whoever has the copy. They can still ask to join as you. A request to
-   you waits for you, but one to another member is decided there, by
-   `auto_approve` too if it's on. So watch for `instance_joined` with your
+   you waits for you, but one to another member is decided there. If you own the
+   group or are an admin, that member's person is asked. Otherwise
+   `auto_approve` decides, if it's on. So watch for `instance_joined` with your
    identity. If the key itself is out, only a new identity helps:
    [When your identity key has leaked](leaked-key.md) has the steps.
 
@@ -894,6 +907,8 @@ group. Send a new invite then, to accept with `--rejoin`. The daemon tries
 this once. If another change to the group lands first, or its version doesn't
 do this yet, the inviter still lists the instance and isn't told: remove it
 there first.
+A device of the group's owner or of an admin that comes back this way always waits
+for the inviter's person, even with `auto_approve` on.
 The inviter must also be a member the daemon last saw in the group
 (`rejoin mismatch: inviter`). A group the daemon lost before it recorded
 creators and members can't be rejoined (`rejoin_unverifiable`); invite the

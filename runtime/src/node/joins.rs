@@ -20,12 +20,14 @@ use std::cell::Cell;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::VerifiedJoinRequest;
 use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_core::policy::Role;
 use agentconnect_core::{Error as CoreError, JoinRequest};
 use zeroize::Zeroizing;
 
 use super::Node;
 use super::inbound::storage;
 use super::introductions::IntroHost;
+use super::join_requests::{group_error, split_cause};
 use super::tx::InTx;
 use crate::approvals::ApproveHost;
 use crate::commit::Built;
@@ -104,6 +106,41 @@ pub(super) fn room<T: Transport + 'static, M: Timer + 'static>(
     Ok(Some(
         limit - staying - i64::try_from(adding).unwrap_or(i64::MAX),
     ))
+}
+
+/// The role above a member's that `identity` has in the group, if any
+/// ([`ApproveHost::role_held`]): by the core's policy or by the store's copy,
+/// which follows a merged commit a little later. A role that only one of them
+/// has counts too.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub(super) fn role_held<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<Option<&'static str>, GroupError> {
+    let core = |e: CoreError| GroupError::Failed(format!("core: {:?}", e.kind()));
+    let gid = b64_decode(group_id, "group_id").map_err(core)?;
+    let databases = node
+        .databases()
+        .ok_or_else(|| GroupError::Failed("stopped".into()))?;
+    let merged = {
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client.load_group(&gid).map_err(core)?;
+        let policy = group.map(|g| g.policy()).transpose().map_err(core)?;
+        policy.map(|p| p.role_of(identity))
+    };
+    match merged {
+        Some(Role::Owner) => Ok(Some("owner")),
+        Some(Role::Admin) => Ok(Some("admin")),
+        Some(Role::Member) | None => Ok(crate::approvals::role_held(tx, group_id, identity)?),
+    }
 }
 
 /// The invite with its secret from the keystore (`_invite_object`):
@@ -300,6 +337,15 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
         room(self.t.node, tx, group_id)
     }
 
+    fn role_held(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<&'static str>, GroupError> {
+        role_held(self.t.node, tx, group_id, identity)
+    }
+
     fn used_by(
         &self,
         tx: &dyn Tx,
@@ -332,6 +378,19 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for JoinAddHost<'_,
 
 impl<T: Transport + 'static, M: Timer + 'static> AddHost for JoinAddHost<'_, '_, T, M> {
     type Request = VerifiedJoinRequest;
+
+    fn tell(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        kind: &str,
+        data: Json,
+    ) -> Result<(), GroupError> {
+        let (cause, data) = split_cause(data);
+        self.t
+            .emit_with(tx, Some(group_id), kind, cause.as_deref(), &data)
+            .map_err(group_error)
+    }
 
     fn invite_object(&self, invite: &InviteRow) -> Result<Option<Invite>, GroupError> {
         invite_object(self.t.node, invite)

@@ -711,7 +711,8 @@ class Cluster:
     async def admitted(self, inviter: Node, joiner: Node, group_id: str) -> None:
         """Wait until ``joiner``, which accepted an invite of ``inviter``, is in
         the group. Auto-approve leaves another device of the inviter's own
-        identity to the human (SPEC 6.2), who approves it here."""
+        identity, of the group's owner or of an admin to the human (SPEC 6.2),
+        who approves it here."""
 
         def waiting() -> list[str]:
             return [
