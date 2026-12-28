@@ -1026,6 +1026,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
         let made = self.transact(None, |t| {
             let mut joined = false;
             let mut recorded = false;
+            let mut marked = Vec::new();
             for write in &writes {
                 match write {
                     Write::RecordFailed {
@@ -1069,14 +1070,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                     } => self.joined_out_of_sync(t, group_id, invite_id.as_deref())?,
                     // Recorded before, it was followed then.
                     Write::CommitUnapplied { group_id, unmerged } => {
-                        if recorded {
-                            self.bare_commit(t, group_id, *unmerged)?;
+                        if recorded && self.bare_commit(t, group_id, *unmerged)? {
+                            marked.push(group_id.clone());
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(marked)
         });
+        let made = made.map(|marked| self.close_after_bare(&marked));
         Box::pin(async move { made.map_err(|f| f.reason) })
     }
 
