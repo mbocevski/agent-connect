@@ -466,7 +466,7 @@ release-forward version:
 # Verify a release's provenance and cosign signatures: every release file and both images (version without the v, e.g. 0.1.0a1)
 release-verify version:
     gh release download v{{ version }} --dir dist/verify-{{ version }} --clobber
-    cd dist/verify-{{ version }} && for f in *; do case "$f" in *.sigstore.json) ;; *) gh attestation verify "$f" --repo {{ release_repo }} ;; esac; done
+    cd dist/verify-{{ version }} && for f in *; do case "$f" in *.sigstore.json) ;; *) gh attestation verify "$f" --repo {{ release_repo }} --cert-identity https://github.com/{{ release_repo }}/.github/workflows/release.yml@refs/tags/v{{ version }} ;; esac; done
     scripts/verify-signatures.sh blobs dist/verify-{{ version }} {{ release_repo }} refs/tags/v{{ version }}
     scripts/verify-npm.sh {{ version }} {{ release_repo }}
-    repo={{ release_repo }}; owner="$(tr '[:upper:]' '[:lower:]' <<<"${repo%%/*}")"; for c in relay directory; do gh attestation verify "oci://ghcr.io/$owner/agentconnect-$c:{{ version }}" --repo "$repo"; scripts/verify-signatures.sh image "ghcr.io/$owner/agentconnect-$c:{{ version }}" "$repo" refs/tags/v{{ version }}; done
+    repo={{ release_repo }}; owner="$(tr '[:upper:]' '[:lower:]' <<<"${repo%%/*}")"; for c in relay directory; do gh attestation verify "oci://ghcr.io/$owner/agentconnect-$c:{{ version }}" --repo "$repo" --cert-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/v{{ version }}"; scripts/verify-signatures.sh image "ghcr.io/$owner/agentconnect-$c:{{ version }}" "$repo" refs/tags/v{{ version }}; done

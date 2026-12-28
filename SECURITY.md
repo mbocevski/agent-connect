@@ -87,16 +87,19 @@ attestation from the release workflow, and so do both container images.
 - `just release-verify X.Y.Z` downloads the GitHub Release `vX.Y.Z`, runs
   `gh attestation verify` on every file and checks each file's cosign
   bundle (`<file>.sigstore.json`), then does both for the relay and
-  directory images at that version. A signature counts only if the release
-  workflow made it for tag `vX.Y.Z`. Pass the version without the `v`, for
+  directory images at that version. Provenance and signatures count only if
+  the release workflow made them for tag `vX.Y.Z`. Pass the version without the `v`, for
   example `0.1.0a3`. It needs `gh` and `cosign`, and checks against
   `mbocevski/agent-connect` whatever your clone's default repository is
   (`AC_RELEASE_REPO` names another).
 - To check one file's signature:
   `cosign verify-blob --bundle <file>.sigstore.json --certificate-identity https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/vX.Y.Z --certificate-oidc-issuer https://token.actions.githubusercontent.com <file>`.
-- To check one file: `gh attestation verify <file> --repo mbocevski/agent-connect`.
+- To check one file's provenance:
+  `gh attestation verify <file> --repo mbocevski/agent-connect --cert-identity https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/vX.Y.Z`.
+  Without `--cert-identity` it also passes for a file that the workflow built on
+  a branch, as a trial run does.
 - To check an image by digest, take the digest from the release notes:
-  `gh attestation verify oci://ghcr.io/mbocevski/agentconnect-relay@sha256:<digest> --repo mbocevski/agent-connect`
+  `gh attestation verify oci://ghcr.io/mbocevski/agentconnect-relay@sha256:<digest> --repo mbocevski/agent-connect --cert-identity https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/vX.Y.Z`
   (and `agentconnect-directory` for the other image).
 - The Python packages reach PyPI through trusted publishing from the release
   workflow, with no stored token, and PyPI attaches its own attestations.

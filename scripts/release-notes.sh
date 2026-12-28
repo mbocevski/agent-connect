@@ -39,7 +39,7 @@ for name in relay directory; do
 done
 if [[ "$found" == 1 ]]; then
   printf '\nBoth are `linux/amd64` and `linux/arm64` indexes, signed with cosign and\n'
-  printf 'attested: `gh attestation verify oci://<image>@<digest> --repo <owner>/<repo>`.\n'
+  printf 'attested: `gh attestation verify oci://<image>@<digest> --repo mbocevski/agent-connect --cert-identity https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/v%s`.\n' "$version"
 else
   printf 'None: this is a dry run, which pushes no images.\n'
 fi
