@@ -18,6 +18,8 @@ struct Fake {
     cursors: Cursors,
     /// What `flags` answers.
     stored_flags: Option<Json>,
+    /// What `hold_if_gone` answers.
+    checked: Checked,
 }
 
 fn delivery(seq: i64) -> Json {
@@ -47,6 +49,7 @@ impl Fake {
             taken: Mutex::new(Vec::new()),
             cursors: Cursors::default(),
             stored_flags: None,
+            checked: Checked::Passes,
         }
     }
 }
@@ -130,8 +133,8 @@ impl Host for Fake {
     ) -> Result<(), Failure> {
         ok(())
     }
-    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
-        ok(false)
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<Checked, Failure> {
+        ok(self.checked)
     }
     fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
         ok(())
@@ -323,4 +326,18 @@ fn a_row_without_a_group_isnt_dropped_and_odd_flags_fail() {
     assert!(!drop_if_ending(&fake, &row, &stored).unwrap());
     fake.stored_flags = Some(Json::Array(Vec::new()));
     assert!(flags(&fake, STALLED_KEY).is_err());
+}
+
+/// A message of which nobody can tell yet whether it may go out ends the
+/// worker, as a gate does: it isn't handed over, and nothing waits on the
+/// clock.
+#[tokio::test]
+async fn a_message_that_waits_ends_the_worker() {
+    let mut fake = Fake::new(2, &[]);
+    fake.checked = Checked::Waits;
+    deliver_group(&fake, "g", "a", &mut backoff())
+        .await
+        .unwrap();
+    assert!(fake.taken.lock().unwrap().is_empty());
+    assert!(fake.sleeps.lock().unwrap().is_empty());
 }

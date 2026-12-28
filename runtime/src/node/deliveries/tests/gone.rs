@@ -378,10 +378,10 @@ async fn a_message_of_a_device_that_is_there_is_checked_alone() {
     let unread = "UPDATE inbox SET delivery = ? WHERE msg_id = 'm-2'";
     let kept = query(&node, "SELECT delivery FROM inbox WHERE msg_id = 'm-2'").remove(0);
     write(&node, unread, &[text("not json")]);
-    assert!(!checked("m-1").unwrap());
+    assert_eq!(checked("m-1").unwrap(), Checked::Passes);
     write(&node, unread, &kept);
-    assert!(checked("m-2").unwrap());
-    assert!(!checked("m-2").unwrap(), "it doesn't wait any more");
+    assert_eq!(checked("m-2").unwrap(), Checked::Held);
+    assert_eq!(checked("m-2").unwrap(), Checked::Passes, "it is held");
     assert_eq!(state(&node, "m-1"), "pending");
 }
 
@@ -447,10 +447,97 @@ async fn only_the_message_asked_about_is_looked_at() {
     set("state = 'done'", "m-settled");
     set("delivery = NULL", "m-empty");
     set("delivery = json_remove(delivery, '$.inner.kind')", "m-odd");
-    assert!(!checked("m-settled"));
-    assert!(!checked("m-empty"));
+    assert_eq!(checked("m-settled"), Checked::Passes);
+    assert_eq!(checked("m-empty"), Checked::Passes);
     assert_eq!(state(&node, "m-odd"), "pending", "it wasn't asked about");
-    assert!(checked("m-odd"));
+    assert_eq!(checked("m-odd"), Checked::Held);
     assert_eq!(state(&node, "m-odd"), "dropped");
     assert_eq!(events(&node, "message_held"), NONE);
+}
+
+/// What the delivery is told about the message `msg_id`, once it is past the
+/// gate.
+fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
+    let host = Host::<NativeTransport, ManualTimer>::new(
+        Arc::downgrade(node),
+        Adapters::with_config(&[]),
+        ClockRef(Arc::clone(&node.clock)),
+        node.me(),
+        Arc::default(),
+    );
+    let rows = deliver::Host::pending(&host, group, 10, None, 0).unwrap();
+    let row = rows.iter().find(|r| r.msg_id == msg_id).unwrap();
+    deliver::Host::hold_if_gone(&host, group, row).unwrap()
+}
+
+/// The core has no policy for the group any more, and the store didn't say yet
+/// that it has ended: the message sent before is neither held nor handed out.
+/// Once the end is stored, it goes out in a group that asked for nothing, and
+/// nothing but the end wakes the delivery for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_waits_until_the_groups_end_is_stored() {
+    // No group of the core's.
+    const ENDING: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    for removed in [true, false] {
+        let (_dir, node, group, _timer) = opened();
+        write(
+            &node,
+            "UPDATE groups SET group_id = ? WHERE group_id = ?",
+            &[text(ENDING), text(&group)],
+        );
+        waits(&node, ENDING, &device(PEER, "mb-peer"), "m-before", "{}");
+        let a = Recorder::new("a", Mode::Ack);
+        start(&node, &[&a], &["a"]);
+        settle().await;
+        assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Waits);
+        assert_eq!(state(&node, "m-before"), "pending");
+        assert_eq!(a.calls.load(Ordering::SeqCst), 0, "no policy, no delivery");
+
+        if removed {
+            let env = serde_json::json!({
+                "v": 0, "kind": "commit", "group_id": ENDING, "epoch": 1,
+                "msg_id": "m-removal", "sender": "mb-peer", "ct": "AA",
+            });
+            let event = serde_json::json!({
+                "type": "removed", "left": [],
+                "committer": {"identity": PEER, "instance_id": "00", "mailbox_id": "mb-peer"},
+            });
+            crate::receive::finish(&*node, &env, &event, false, "receive")
+                .await
+                .unwrap();
+        } else {
+            node.transact(None, |t| {
+                let host = crate::node::groups::GroupsHost::new(t);
+                let left = crate::groups::end_leave(&host, ENDING, 1);
+                crate::node::apply::run_to_end(left).unwrap().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
+        settle().await;
+        assert_eq!(a.msg_ids(), ["m-before"], "removed: {removed}");
+        assert_eq!(events(&node, "message_held"), NONE);
+    }
+}
+
+/// In a group that asked for verified members, a message that is past the gate
+/// when the group ends isn't held: the human couldn't release it. It waits
+/// with the group's others.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_held_that_nobody_can_release() {
+    let (_dir, node, group, _timer) = verified_group();
+    waits(&node, &group, &device(PEER, "mb-gone"), "m-gone", "{}");
+    write(
+        &node,
+        "UPDATE groups SET status = 'removed', policy = '{\"require_verified\": true}'",
+        &[],
+    );
+    assert_eq!(past_the_gate(&node, &group, "m-gone"), Checked::Waits);
+    // The end is stored after the group was read as active.
+    let seq = number(&node, "SELECT seq FROM inbox WHERE msg_id = 'm-gone'");
+    let checked = node.transact(None, |t| crate::node::holds::hold_gone(t, &group, seq));
+    assert_eq!(checked.unwrap(), Checked::Waits);
+    assert_eq!(state(&node, "m-gone"), "pending");
+    assert_eq!(events(&node, "message_held"), NONE);
+    assert_eq!(number(&node, "SELECT COUNT(*) FROM held"), 0);
 }

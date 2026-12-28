@@ -323,14 +323,15 @@ pub trait Host: Sync {
 
     /// Hold `row` for the human, with every other message of the group that
     /// waits for the agent and whose sender's device is gone, in a group that
-    /// asks for verified members (SPEC §10.4). Whether `row` was one of them:
-    /// nobody can compare codes with such a device any more, and it would
-    /// block what is behind it. One that the human released is none.
+    /// asks for verified members (SPEC §10.4). What `row` came to: if it was
+    /// one of them it is held, as nobody can compare codes with such a device
+    /// any more, and it would block what is behind it. One that the human
+    /// released is none.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<bool, Failure>;
+    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<Checked, Failure>;
 
     /// Whether the group's deliveries wait (`_gated`, SPEC §10.4).
     ///
@@ -435,6 +436,18 @@ pub trait Host: Sync {
 
     /// Wait out `delay` (`_sleep`).
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()>;
+}
+
+/// What [`Host::hold_if_gone`] says of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checked {
+    /// Nothing keeps it from the adapter.
+    Passes,
+    /// It doesn't wait for the adapter any more: the human decides.
+    Held,
+    /// Nobody can tell yet: the group is ending, or its policy can't be read.
+    /// It waits as behind a gate ([`Host::gated`]).
+    Waits,
 }
 
 /// The running workers, one per (group, adapter), as [`start`] sees them:
@@ -1105,7 +1118,8 @@ pub async fn start(
 
 /// What one batch of a worker's pass came to.
 enum Batch {
-    /// The group was gated, or the adapter taken out of it: the worker ends.
+    /// The group was gated, or the adapter taken out of it: the worker ends,
+    /// and the next wake looks again.
     Gone,
     /// The adapter asked for a retry: wait out the backoff.
     Retry,
@@ -1172,10 +1186,14 @@ async fn batch(
         if drop_if_ending(host, &row, &stored)? {
             continue;
         }
-        if host.hold_if_gone(group, &row)? {
-            // Fewer are pending now: what the relay waits for may go.
-            release(host, group).await?;
-            continue;
+        match host.hold_if_gone(group, &row)? {
+            Checked::Passes => {}
+            Checked::Held => {
+                // Fewer are pending now: what the relay waits for may go.
+                release(host, group).await?;
+                continue;
+            }
+            Checked::Waits => return Ok(Batch::Gone),
         }
         let delivery = framed(host, &stored, &row.sender, adapter)?;
         let Some(view) = host.view(&delivery.group_id)? else {
