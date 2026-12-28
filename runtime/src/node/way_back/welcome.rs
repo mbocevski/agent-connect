@@ -176,12 +176,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // Recorded after this, a change of the old membership would end
             // the new one.
             let replaced = joiner.replaced_by_join(gid, &envelope::journal_key(sender, msg_id))?;
-            let name = t.stored(|tx| {
+            t.stored(|tx| {
                 for (sender, id) in &replaced {
                     inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
                 }
-                admissions::keep_confirmed(tx, group_id)?;
-                own_name(tx, group_id, &me)
+                admissions::keep_confirmed(tx, group_id)
             })?;
             join.returned(group_id, &meta)?;
             t.stored(|tx| {
@@ -189,9 +188,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 outdate(tx, &others, epoch)
             })?;
             join.refresh(group_id)?;
-            let name = name.unwrap_or_else(|| self.display_name.clone());
             t.stored(|tx| {
-                membership::set_display_name(tx, group_id, &me, &name)?;
+                if !is_named(tx, group_id, &me)? {
+                    membership::set_display_name(tx, group_id, &me, &self.display_name)?;
+                }
                 inbox::record(tx, sender, msg_id, Some(group_id), "done", now, None, None)?;
                 crate::node::outage::note_rejoin(tx, group_id, epoch)
             })?;
@@ -240,15 +240,11 @@ fn renew_key<T: Transport + 'static, M: Timer + 'static>(
     queued.map_err(|e| host.failure(group_id, e))
 }
 
-/// The name this instance has in the group, if it was given one.
-fn own_name(tx: &dyn Tx, group_id: &str, me: &str) -> Result<Option<String>, StorageError> {
-    let sql = "SELECT display_name FROM members WHERE group_id = ? AND identity = ?";
+/// Whether this instance has a name in the group.
+fn is_named(tx: &dyn Tx, group_id: &str, me: &str) -> Result<bool, StorageError> {
+    let sql = "SELECT 1 FROM members WHERE group_id = ? AND identity = ? AND display_name != ''";
     let of = [group_id, me].map(|s| SqlValue::Text(s.to_owned()));
-    let rows = tx.query(sql, &of)?;
-    Ok(rows.into_iter().flatten().find_map(|name| match name {
-        SqlValue::Text(name) if !name.is_empty() => Some(name),
-        _ => None,
-    }))
+    Ok(!tx.query(sql, &of)?.is_empty())
 }
 
 fn hit(e: &crate::platform::FailpointError) -> Failure {

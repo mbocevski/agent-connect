@@ -255,6 +255,17 @@ pub(super) fn after_commit_on<T: Transport + 'static, M: Timer + 'static>(
     stopped(done, host.seam())
 }
 
+/// [`crate::succession::after_return`], over the return's transaction.
+pub(super) fn after_return_on<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    old_owner: Option<&str>,
+) -> Result<(), Stop> {
+    let host = SuccessionNode::new(t);
+    let done = crate::succession::after_return(&host, group_id, old_owner);
+    stopped(done, host.seam())
+}
+
 /// What the succession answered, unless a seam was hit: then that port,
 /// whatever the answer.
 fn stopped(done: Result<(), StorageError>, seam: Option<&'static str>) -> Result<(), Stop> {

@@ -41,24 +41,6 @@ pub const GROUP_KEYS: [&str; 22] = [
     "changes-unseen",
 ];
 
-/// Those of [`GROUP_KEYS`] that a return by re-sync keeps, as it does the
-/// table [`SAFETY`]: what the human decided, or is still asked. A return comes
-/// by itself, at a time that a member or the relay can choose, so it undoes
-/// none of that.
-const KEPT_ON_RETURN: [&str; 8] = [
-    "close_pending",
-    "trigger_msg",
-    "trigger_hop",
-    "trigger_from",
-    "loop_paused",
-    "leaving",
-    "leaving_since",
-    "leave_blocked",
-];
-
-/// The table of a group's safety settings.
-const SAFETY: &str = "group_safety";
-
 /// The `kv` key, with the group and the identity, of the last message (its
 /// `inbox.seq`) that a member had sent before it returned to the group, if one
 /// still waited here then.
@@ -93,7 +75,7 @@ const GROUP_TABLES: [&str; 20] = [
     "members",
     "admissions",
     "agent_cards",
-    SAFETY,
+    "group_safety",
     "task_decisions",
     "listed_peers",
     "floor_state",
@@ -111,6 +93,45 @@ const GROUP_TABLES: [&str; 20] = [
     // Signed votes naming the voter and both owners.
     "succession_votes",
     "resyncs",
+];
+
+/// What a return by re-sync drops of a group (ADR-014, "What a return
+/// drops"): the tables whose rows are of the epoch or the leaf that this
+/// instance had, or of messages that it missed. Every other row stays. A
+/// return comes by itself, at a time that a member or the relay can choose, so
+/// it must undo nothing that the human decided and nothing that limits the
+/// agent.
+pub(crate) const TABLES_DROPPED_ON_RETURN: [&str; 7] = [
+    // Kept as the last confirmed ones; everybody is compared with anew.
+    "admissions",
+    // Who may speak: said in messages that may have been missed.
+    "floor_state",
+    "floor_writes",
+    // Short-code runs, which end with the epoch.
+    "sas_answered",
+    "sas_sent",
+    "sas_held",
+    // The request that was answered.
+    "resyncs",
+];
+
+/// Those of [`GROUP_KEYS`] that a return drops, as [`TABLES_DROPPED_ON_RETURN`].
+pub(crate) const KEYS_DROPPED_ON_RETURN: [&str; 9] = [
+    // Who followed this instance's last commit, and how that went.
+    "fork-watch",
+    "no-winner",
+    "own-commit-confirmed",
+    // Who has sent nothing yet: they may have, meanwhile.
+    "silent-joiner",
+    // When the key of the leaf is due: the leaf is new.
+    "key-renewal",
+    // A step of what the Welcome replaced.
+    UNFINISHED_STEP,
+    // When this instance commits a succession, and that it did: those commits
+    // fail. The votes stay, and are checked again.
+    "succession/due",
+    "succession/queued",
+    "succession/failed",
 ];
 
 /// A value bound as Python's `sqlite3` binds the Python value this JSON
@@ -320,36 +341,11 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
 pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         super::admissions::drop_confirmed(tx, group_id)?;
-        delete_but(tx, group_id, &[], &[])
-    })
-}
-
-/// [`delete_data`] for a return by re-sync. What the human decided stays: the
-/// safety settings, a loop-guard pause, a leave under way, and an owner's close
-/// that waits for their answer. So does who let whom in before it
-/// ([`super::admissions::keep_confirmed`]), as it says whose word confirms the
-/// group.
-///
-/// # Errors
-///
-/// [`StorageError::Backend`].
-pub fn delete_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-    delete_but(tx, group_id, &[SAFETY], &KEPT_ON_RETURN)
-}
-
-/// [`delete_data`] without the rows of `tables` and the keys `keys`.
-fn delete_but(
-    tx: &mut dyn Tx,
-    group_id: &str,
-    tables: &[&str],
-    keys: &[&str],
-) -> Result<(), StorageError> {
-    super::savepoint(tx, |tx| {
         tx.execute(
             "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
             &[t(group_id)],
         )?;
-        for table in GROUP_TABLES.iter().filter(|t| !tables.contains(t)) {
+        for table in GROUP_TABLES {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE group_id = ?"),
                 &[t(group_id)],
@@ -390,8 +386,7 @@ fn delete_but(
             &[t(group_id)],
         )?;
         tx.execute("DELETE FROM joins WHERE group_id = ?", &[t(group_id)])?;
-        let gone = GROUP_KEYS.iter().filter(|k| !keys.contains(k)).copied();
-        delete_keys(tx, group_id, &gone.collect::<Vec<_>>())
+        delete_keys(tx, group_id, &GROUP_KEYS)
     })
 }
 
@@ -521,6 +516,45 @@ fn returned(tx: &mut dyn Tx, group_id: &str, joined: &[String]) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// This instance is back in the group by re-sync: what is of its old state
+/// goes (`TABLES_DROPPED_ON_RETURN`, `KEYS_DROPPED_ON_RETURN`), and nobody
+/// counts as verified. The join requests that wait on a closed invite have
+/// ended with it: approving one could only be refused. An approved one has
+/// failed, as its Add does; else it would stand in the way of the joiner's
+/// next. The members stay until they are read again
+/// ([`set_members`]), which finds who joined and who is gone.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn drop_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| {
+        for table in TABLES_DROPPED_ON_RETURN {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE group_id = ?"),
+                &[t(group_id)],
+            )?;
+        }
+        delete_keys(tx, group_id, &KEYS_DROPPED_ON_RETURN)?;
+        tx.execute(
+            "UPDATE approvals SET status = 'failed', request = '' \
+             WHERE group_id = ? AND status = 'approving'",
+            &[t(group_id)],
+        )?;
+        tx.execute(
+            "UPDATE approvals SET status = 'rejected', request = '' \
+             WHERE group_id = ?1 AND status = 'pending' AND invite_id IN \
+             (SELECT invite_id FROM invites WHERE group_id = ?1 AND status = 'revoking')",
+            &[t(group_id)],
+        )?;
+        tx.execute(
+            "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?",
+            &[t(group_id)],
+        )
+        .map(drop)
+    })
 }
 
 /// Replace the group's member set with `members`, `(identity, role,

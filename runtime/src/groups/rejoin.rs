@@ -12,6 +12,7 @@ use super::roles::{Known, role_holders};
 use super::{FollowupHost, GroupError, PolicyHost, close_invites, object};
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
+use crate::store::MemberRow;
 use crate::store::membership::MEMBERS_UNTOLD;
 use crate::store::outbox::OutboxRow;
 
@@ -53,13 +54,13 @@ pub trait RejoinHost: FollowupHost {
     /// The store's.
     fn forget_introductions(&self, group_id: &str) -> Result<(), GroupError>;
 
-    /// Forget the group's data for a return by re-sync
-    /// ([`crate::store::membership::delete_for_return`]).
+    /// What a return by re-sync drops goes
+    /// ([`crate::store::membership::drop_for_return`]).
     ///
     /// # Errors
     ///
     /// The store's.
-    fn delete_for_return(&self, group_id: &str) -> Result<(), GroupError>;
+    fn drop_for_return(&self, group_id: &str) -> Result<(), GroupError>;
 
     /// Row `seq` stays queued, with `payload`.
     ///
@@ -67,6 +68,33 @@ pub trait RejoinHost: FollowupHost {
     ///
     /// The store's.
     fn requeue(&self, seq: i64, payload: &Json) -> Result<(), GroupError>;
+
+    /// Row `seq` failed, and nobody is told: what it was to do is queued anew.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn replace_later(&self, seq: i64) -> Result<(), GroupError>;
+
+    /// The kept votes are checked again
+    /// ([`crate::succession::after_return`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's, or an event's.
+    fn succession_after_return(
+        &self,
+        group_id: &str,
+        old_owner: Option<&str>,
+    ) -> Result<(), GroupError>;
+
+    /// The connections that are ending go on to
+    /// ([`crate::rules::connections::end_after_return`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn end_connections_again(&self, group_id: &str) -> Result<(), GroupError>;
 
     /// The identity that sent the Welcome this instance joined through
     /// (`Client.welcome_sender`), if the core knows it.
@@ -133,36 +161,6 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     name: &str,
     purpose: &str,
 ) -> Result<Before, GroupError> {
-    replaced(host, group_id, (name, purpose), false).await
-}
-
-/// This instance is back in `group_id` by re-sync (ADR-014): as [`rejoined`],
-/// but the messages that wait to be sent stay queued, to be sealed for the
-/// group as it is now. One of a short-code run fails: the run is over.
-///
-/// A rejoin is the human's: they accept an invite. This comes by itself, so
-/// what they decided stays as well: the safety settings and the counts for them,
-/// a loop-guard pause, whether the group is hidden from the agent, an owner's
-/// close that waits for them, and a leave under way ([`leave_again`]).
-///
-/// # Errors
-///
-/// As [`rejoined`].
-pub async fn returned<H: RejoinHost + ?Sized>(
-    host: &H,
-    group_id: &str,
-    name: &str,
-    purpose: &str,
-) -> Result<Before, GroupError> {
-    replaced(host, group_id, (name, purpose), true).await
-}
-
-async fn replaced<H: RejoinHost + ?Sized>(
-    host: &H,
-    group_id: &str,
-    (name, purpose): (&str, &str),
-    returned: bool,
-) -> Result<Before, GroupError> {
     let owner = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
     let mut members = identities(host, group_id)?;
     let mut known = Known::from_rows(&PolicyHost::members(host, group_id)?);
@@ -192,19 +190,11 @@ async fn replaced<H: RejoinHost + ?Sized>(
         host.emit(group_id, "sas_mismatch", None, data).await?;
     }
     host.drop_group_holds(group_id).await?;
-    if returned {
-        host.delete_for_return(group_id)?;
-    } else {
-        host.delete_group_data(group_id)?;
-    }
+    host.delete_group_data(group_id)?;
     host.forget_introductions(group_id)?;
     host.kv_delete(&roster_key)?;
-    if !returned {
-        for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
-            host.kv_delete(&format!("{key}/{group_id}"))?;
-        }
-        host.update_group(group_id, &[("hidden", Json::Bool(false))])?;
-        host.forget_safety_later(group_id);
+    for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
+        host.kv_delete(&format!("{key}/{group_id}"))?;
     }
     close_invites(host, group_id, false)?;
     let epoch = host.epoch(group_id)?;
@@ -220,18 +210,16 @@ async fn replaced<H: RejoinHost + ?Sized>(
             ("epoch", Json::Number(epoch.into())),
             ("last_own_commit_at", Json::Number(host.now().into())),
             ("msgs_since_commit", Json::Number(0.into())),
+            ("hidden", Json::Bool(false)),
         ],
     )?;
     for row in host.outbox()? {
         if row.group_id.as_deref() == Some(group_id) {
-            if returned && let Some(payload) = crate::send::to_seal_again(&row) {
-                host.requeue(row.seq, &payload)?;
-                continue;
-            }
             host.row_failed(&row, "rejoined").await?;
         }
     }
     host.sas_state_ended(group_id)?;
+    host.forget_safety_later(group_id);
     Ok(Before {
         owner,
         members,
@@ -239,10 +227,119 @@ async fn replaced<H: RejoinHost + ?Sized>(
     })
 }
 
-/// After [`returned`], once the group is read again from the core: a leave of
-/// the human's that was under way goes on in the group as it is now. The time
-/// it is given counts from here, as nobody could commit it before. Whether
-/// there is one.
+/// This instance is back in `group_id` by re-sync (ADR-014), named `name` with
+/// `purpose` by the core's metadata, and the group is read again from the core.
+///
+/// A rejoin is the human's: they accept an invite. This comes by itself, so
+/// all that the runtime keeps of the group stays but a short list
+/// ([`crate::store::membership::drop_for_return`]). Verification is reset, and
+/// the open invites close: whoever takes one would join a group that nobody
+/// confirmed yet. The messages that wait to be sent are sealed for the group as
+/// it is now; one of a short-code run fails, as the run is over. Queued changes
+/// of the group fail, decided on a view that is out of date, but for the
+/// removals of connections that are ending. Members who are gone are gone as
+/// after any commit: a connection a rule made with one has ended.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn returned<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    name: &str,
+    purpose: &str,
+) -> Result<(), GroupError> {
+    let before = PolicyHost::members(host, group_id)?;
+    let owner = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
+    close_invites(host, group_id, false)?;
+    host.drop_for_return(group_id)?;
+    host.update_group(
+        group_id,
+        &[
+            ("name", Json::String(name.into())),
+            ("purpose", Json::String(purpose.into())),
+            ("out_of_sync", Json::Bool(false)),
+            ("out_of_sync_reason", Json::Null),
+            ("last_own_commit_at", Json::Number(host.now().into())),
+            ("msgs_since_commit", Json::Number(0.into())),
+        ],
+    )?;
+    host.sas_state_ended(group_id)?;
+    // Who is ending, before those who are gone have ended.
+    let ending = super::ending(host, group_id)?;
+    super::refresh(host, group_id)?;
+    let gone = gone_since(&before, &PolicyHost::members(host, group_id)?);
+    let events = host.instances_gone(group_id, &gone)?;
+    host.notify_soon(events);
+    let still = super::ending(host, group_id)?;
+    for row in host.outbox()? {
+        if row.group_id.as_deref() != Some(group_id) {
+            continue;
+        }
+        if let Some(payload) = crate::send::to_seal_again(&row) {
+            host.requeue(row.seq, &payload)?;
+            continue;
+        }
+        match row.payload.get("intent") {
+            Some(i) if removal_of(i, "remove", &still) => {
+                let intent = Json::Object(vec![("intent".into(), i.clone())]);
+                host.requeue(row.seq, &intent)?;
+            }
+            // Named by instances, which may have changed, or who is gone.
+            Some(i)
+                if ["remove", "remove_instances"]
+                    .iter()
+                    .any(|k| removal_of(i, k, &ending)) =>
+            {
+                host.replace_later(row.seq)?;
+            }
+            _ => host.row_failed(&row, "rejoined").await?,
+        }
+    }
+    host.succession_after_return(group_id, owner.as_deref())?;
+    host.end_connections_again(group_id)
+}
+
+/// Whether `intent` is the removal `kind` of one of `identities`.
+fn removal_of(intent: &Json, kind: &str, identities: &[String]) -> bool {
+    let is_of = |id: &Json| matches!(id, Json::String(id) if identities.contains(id));
+    super::is(intent.get("type"), kind) && intent.get("identity").is_some_and(is_of)
+}
+
+/// The instances of `before` that aren't in `now`, as a commit's summary names
+/// the ones it removed.
+fn gone_since(before: &[MemberRow], now: &[MemberRow]) -> Vec<Json> {
+    let all = |members: &[MemberRow]| -> Vec<(String, String, String)> {
+        members
+            .iter()
+            .flat_map(|m| {
+                m.instances.iter().map(|i| {
+                    (
+                        m.identity.clone(),
+                        super::instance_text(i, "instance_id"),
+                        super::instance_text(i, "mailbox_id"),
+                    )
+                })
+            })
+            .collect()
+    };
+    let now = all(now);
+    all(before)
+        .into_iter()
+        .filter(|i| !now.contains(i))
+        .map(|(identity, instance_id, mailbox_id)| {
+            object(vec![
+                ("identity", Json::String(identity)),
+                ("instance_id_hex", Json::String(instance_id)),
+                ("mailbox_id", Json::String(mailbox_id)),
+            ])
+        })
+        .collect()
+}
+
+/// After [`returned`]: a leave of the human's that was under way goes on in the
+/// group as it is now. The time it is given counts from here, as nobody could
+/// commit it before. Whether there is one.
 ///
 /// # Errors
 ///

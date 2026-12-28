@@ -218,7 +218,7 @@ pub(super) struct NodeJoinTx<'b, 'a, T: Transport + 'static, M: Timer + 'static>
 
 impl<T: Transport + 'static, M: Timer + 'static> NodeJoinTx<'_, '_, T, M> {
     /// [`rejoin::returned`], in this transaction.
-    pub(super) fn returned(&self, group_id: &str, meta: &GroupMeta) -> Result<Before, Failure> {
+    pub(super) fn returned(&self, group_id: &str, meta: &GroupMeta) -> Result<(), Failure> {
         self.groups(group_id, |host| {
             run_to_end(rejoin::returned(host, group_id, &meta.name, &meta.purpose))
         })
