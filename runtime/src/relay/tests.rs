@@ -834,6 +834,7 @@ async fn a_request_that_ends_leaves_a_later_one_on_the_same_msg_id_alone() {
     link.link().pending.insert(
         "m".into(),
         Waiter {
+            mark: Duration::ZERO,
             request: u64::MAX,
             answer: later,
         },
@@ -2343,6 +2344,150 @@ async fn a_long_message_on_a_slow_line_arrives_on_a_page_in_the_end() {
     assert!(!link.connected(), "the longer wait stayed");
 }
 
+/// Looks after its ping until the link gives this connection up.
+async fn patience(w: &World, link: &Link) -> u32 {
+    let mut waited = 0;
+    while link.connected() {
+        looks(w, 1).await;
+        waited += 1;
+        assert!(waited < 200, "never given up");
+    }
+    waited
+}
+
+/// What `messages` large ones take at [`SLOWEST_UPLOAD`], in looks.
+fn takes(messages: usize) -> u32 {
+    u32::try_from((messages * LARGE).div_ceil(5 * (4 << 10))).unwrap()
+}
+
+/// A page's long upload hides the ping behind it, so the connection is kept
+/// until all of it has arrived at the slowest. The line that died meanwhile is
+/// given up then, and one without an upload as soon as ever. What is sent after
+/// the ping doesn't hide it.
+#[tokio::test]
+async fn a_page_waits_for_its_upload_before_it_gives_the_connection_up() {
+    for (before, after) in [(0, 0), (0, 2), (1, 0), (3, 1)] {
+        let w = world("relay-page-upload");
+        let (link, mut incoming, _frames) = on_a_page(&w);
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        let ids = ["a", "b", "c", "d"];
+        let sent: Vec<_> = (0..before)
+            .map(|n| requested(&link, ids[n], LARGE))
+            .collect();
+        settle().await;
+        looks(&w, PING_AFTER).await;
+        assert!(peer.pings.try_recv().is_ok(), "no ping");
+        let more: Vec<_> = (before..before + after)
+            .map(|n| requested(&link, ids[n], LARGE))
+            .collect();
+        settle().await;
+        let waited = PING_AFTER + patience(&w, &link).await;
+        let usual = PING_AFTER + 2 * GONE_AFTER;
+        let expected = takes(before).max(usual);
+        assert!(
+            (expected..=expected + 1).contains(&waited),
+            "{before} before the ping, {after} after: {waited}, not {expected}"
+        );
+        for request in sent.into_iter().chain(more) {
+            assert!(request.await.unwrap().is_err());
+        }
+    }
+}
+
+/// An answered message has arrived, and so has what was sent before it: a line
+/// that dies later is given up as soon as ever.
+#[tokio::test]
+async fn an_answered_upload_gives_a_dead_line_no_time() {
+    for page in [true, false] {
+        let w = world("relay-page-uploaded");
+        let (link, mut incoming, _frames) = if page { on_a_page(&w) } else { pinging(&w, 1) };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        for msg_id in ["a", "b"] {
+            let sent = requested(&link, msg_id, LARGE);
+            assert_eq!(next(&mut peer).await["msg_id"], msg_id);
+            settle().await;
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            assert!(sent.await.unwrap().is_ok());
+        }
+        let gone = if page { 2 * GONE_AFTER } else { GONE_AFTER };
+        looks(&w, PING_AFTER + gone + 1).await;
+        assert!(!link.connected(), "page {page}");
+    }
+}
+
+/// An answer says nothing about what was handed over after its message, also
+/// when an earlier answer came sooner than expected.
+#[tokio::test]
+async fn answers_of_overlapping_uploads_dont_count_for_a_later_one() {
+    let w = world("relay-page-overlap");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+    link.wait_connected().await;
+    let accepted = |msg_id: &str| say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+    let first = requested(&link, "a", LARGE);
+    settle().await;
+    let second = requested(&link, "b", LARGE);
+    settle().await;
+    accepted("a");
+    assert!(first.await.unwrap().is_ok());
+    let third = requested(&link, "c", LARGE);
+    settle().await;
+    accepted("b");
+    assert!(second.await.unwrap().is_ok());
+    looks(&w, PING_AFTER + 1).await;
+    assert!(peer.pings.try_recv().is_ok(), "no ping");
+    let waited = PING_AFTER + 1 + patience(&w, &link).await;
+    assert!((takes(1)..=takes(1) + 1).contains(&waited), "{waited}");
+    assert!(third.await.unwrap().is_err());
+}
+
+/// How long a request waits is the node's own doing: neither the acks of all
+/// that a relay delivers, nor large messages that it has, as its answer to a
+/// ping shows, give a later request more time.
+#[tokio::test]
+async fn what_a_relay_has_or_makes_the_node_send_stretches_no_request() {
+    for (page, acks, large) in [
+        (true, 10_000, false),
+        (false, 10_000, false),
+        (true, 0, true),
+        (false, 0, true),
+    ] {
+        let w = world("relay-stretch");
+        let (link, mut incoming, _frames) = if page {
+            on_a_page(&w)
+        } else {
+            pinging(&w, FRAME_QUEUE)
+        };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        let before = large.then(|| requested(&link, "large", LARGE));
+        for _ in 0..acks {
+            link.post(&json!({"t": "ack", "msg_id": "m".repeat(22)}))
+                .unwrap();
+        }
+        settle().await;
+        if let Some(before) = before {
+            looks(&w, PING_AFTER).await;
+            assert!(peer.pings.try_recv().is_ok(), "no ping");
+            answers_ping(&peer, page);
+            looks(&w, DEADLINE - PING_AFTER).await;
+            assert!(before.await.unwrap().is_err(), "the relay has it");
+        }
+        let small = requested(&link, "small", 10);
+        let mut waited = 0;
+        while !small.is_finished() {
+            looks(&w, 1).await;
+            say(&peer, &json!({"t": "something"}));
+            peer.traffic.add_received(1);
+            waited += 1;
+            assert!(waited < 100, "never given up");
+        }
+        assert_eq!(waited, DEADLINE, "page {page}, {acks} acks, large {large}");
+    }
+}
+
 /// However often nothing answers, the wait ends: it is doubled so many times
 /// and no more.
 #[tokio::test]
@@ -2447,6 +2592,176 @@ async fn a_page_asks_a_relay_that_doesnt_know_ping_only_now_and_then() {
     assert_eq!((link.connected(), link.connections()), (true, 1));
     looks(&w, PING_AFTER_UNNAMED + 2 * GONE_AFTER).await;
     assert!(!link.connected());
+}
+
+/// `request` for a message of `bytes` bytes, `msg_id`, on a task of its own.
+fn requested(
+    link: &Arc<Link>,
+    msg_id: &'static str,
+    bytes: usize,
+) -> tokio::task::JoinHandle<Result<Value, RelayError>> {
+    let link = Arc::clone(link);
+    tokio::spawn(async move {
+        let frame = json!({"t": "send", "msg_id": msg_id, "env": "x".repeat(bytes)});
+        link.request(&frame, msg_id, || {}).await
+    })
+}
+
+/// A message of the longest text a member may send, sealed.
+const LARGE: usize = 370_000;
+const NO_REPLY: &str = "no reply from relay";
+const DEADLINE: u32 = 6; // looks: REQUEST_TIMEOUT
+
+/// The relay's sign of life after the ping: the pong, or on a page the frame.
+fn answers_ping(peer: &Peer, page: bool) {
+    if page {
+        say(peer, &json!({"t": "pong"}));
+    } else {
+        peer.traffic.answered_up_to(peer.traffic.pings());
+        peer.traffic.add_received(2);
+    }
+}
+
+/// A message still going up a slow line isn't given up, so it isn't sent
+/// again, and neither is a small one behind it: the relay answers the ping
+/// that follows them only once it has them.
+#[tokio::test]
+async fn what_is_still_going_up_is_not_given_up() {
+    for page in [false, true] {
+        let w = world("relay-going-up");
+        let (link, mut incoming, _frames) = if page { on_a_page(&w) } else { pinging(&w, 1) };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        // The answer to a ping sent before them says nothing about them.
+        looks(&w, PING_AFTER).await;
+        peer.pings.try_recv().expect("no ping");
+        answers_ping(&peer, page);
+        settle().await;
+        let large = requested(&link, "large", LARGE);
+        settle().await;
+        let small = requested(&link, "small", 10);
+        // Gives a page's connection no reason to end: that is another rule.
+        for _ in 0..REQUEST_TIMEOUT.as_secs() * 7 / 2 / LOOK_EVERY.as_secs() {
+            looks(&w, 1).await;
+            peer.traffic.add_received(1); // the relay's own pings
+            assert!(!large.is_finished() && !small.is_finished(), "page {page}");
+        }
+        assert!(peer.pings.try_recv().is_ok(), "never asked");
+        for msg_id in ["large", "small"] {
+            assert_eq!(next(&mut peer).await["msg_id"], msg_id);
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        }
+        answers_ping(&peer, page);
+        assert_eq!(large.await.unwrap().unwrap()["msg_id"], "large");
+        assert_eq!(small.await.unwrap().unwrap()["msg_id"], "small");
+        assert!(peer.from_runtime.try_recv().is_err(), "sent again");
+        assert_eq!(link.connections(), 1);
+    }
+}
+
+/// A relay that has the message, as its answer to the ping shows, and says
+/// nothing about it is given up after the usual time and one round trip.
+#[tokio::test]
+async fn a_relay_that_has_the_message_and_doesnt_answer_is_given_up() {
+    for page in [false, true] {
+        let w = world("relay-mute");
+        let (link, mut incoming, _frames) = if page { on_a_page(&w) } else { pinging(&w, 1) };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        let large = requested(&link, "large", LARGE);
+        settle().await;
+        w.timer.advance(REQUEST_TIMEOUT);
+        settle().await;
+        assert!(!large.is_finished());
+        assert!(peer.pings.try_recv().is_ok(), "never asked");
+        // From here on no time passes: the answer itself ends it.
+        answers_ping(&peer, page);
+        assert_eq!(
+            large.await.unwrap(),
+            Err(RelayError::NotConnected(NO_REPLY.into()))
+        );
+        assert!(link.connected());
+    }
+}
+
+/// A relay that never answers the ping either, but goes on sending, is given
+/// up as well: after the time that the message takes at the slowest upload a
+/// relay has to accept. A small message on an idle line has only the usual
+/// time.
+#[tokio::test]
+async fn a_relay_that_withholds_every_answer_is_given_up() {
+    let w = world("relay-withholds");
+    let (link, mut incoming, _frames) = pinging(&w, 1);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for (msg_id, bytes, at_most) in [
+        ("small", 10, 0),
+        ("large", LARGE, LARGE / (4 << 10) / 5 + 1),
+    ] {
+        let request = requested(&link, msg_id, bytes);
+        let mut waited = 0;
+        while !request.is_finished() {
+            looks(&w, 1).await;
+            peer.traffic.add_received(1);
+            waited += 1;
+            assert!(waited < 100, "never given up");
+        }
+        let allowed = DEADLINE + u32::try_from(at_most).unwrap();
+        assert!((DEADLINE..=allowed).contains(&waited), "{msg_id}: {waited}");
+    }
+}
+
+/// A relay that doesn't know the frame `ping` counts each one as an error, so a
+/// page doesn't ask it, and gives a message the usual time. A native node's
+/// ping is a part of every WebSocket, whatever the relay names.
+#[tokio::test]
+async fn a_relay_that_doesnt_name_ping_is_asked_by_a_native_node_only() {
+    for page in [false, true] {
+        let w = world("relay-doesnt-name-ping");
+        let (link, mut incoming, _frames) = if page { on_a_page(&w) } else { pinging(&w, 1) };
+        let mut peer = accept(&w, &mut incoming).await;
+        link.wait_connected().await;
+        let large = requested(&link, "large", LARGE);
+        for _ in 0..DEADLINE {
+            looks(&w, 1).await;
+            peer.traffic.add_received(1); // no silence to ask about
+        }
+        assert_eq!(large.is_finished(), page);
+        assert_eq!(peer.pings.try_recv().is_ok(), !page, "page {page}");
+    }
+}
+
+/// While the engine is full nothing is read, so no answer can come, and the
+/// engine may be waiting for this request: it ends in the usual time, however
+/// long the message is.
+#[tokio::test]
+async fn a_full_engine_gives_a_long_message_no_more_time() {
+    let w = world("relay-full-long");
+    let (link, mut incoming, _frames) = pinging(&w, 1);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..3 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    settle().await;
+    let large = requested(&link, "large", LARGE);
+    looks(&w, DEADLINE).await;
+    assert!(large.is_finished());
+}
+
+/// A message under way fails as soon as its connection ends.
+#[tokio::test]
+async fn what_is_going_up_fails_with_its_connection() {
+    let w = world("relay-going-down");
+    let (link, mut incoming, _frames) = pinging(&w, 1);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let large = requested(&link, "large", LARGE);
+    looks(&w, DEADLINE + 1).await;
+    assert!(!large.is_finished());
+    drop(peer);
+    settle().await;
+    assert!(large.is_finished());
 }
 
 /// While the engine is full the link reads nothing, so it can't tell silence:
@@ -2619,6 +2934,38 @@ async fn a_slow_write_is_kept_while_it_moves_and_dropped_when_it_doesnt() {
     assert_eq!(next(&mut peer).await["msg_id"], "m2");
     say(&peer, &json!({"t": "accepted", "msg_id": "m2"}));
     assert!(again.await.unwrap().is_ok());
+}
+
+/// A request whose frame the network is still taking isn't given up either,
+/// and an engine that is full meanwhile is no reason to: nothing is read during
+/// a write anyway.
+#[tokio::test]
+async fn a_request_is_kept_while_its_frame_is_being_written() {
+    let w = world("relay-slow-request");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let done = Arc::new(tokio::sync::Notify::new());
+    let transport = SlowTransport(transport.with_pings(), Arc::clone(&done));
+    let (link, mut frames) = running_on(&w, transport, 1);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    say(&peer, &json!({"t": "deliver", "seq": 1}));
+    settle().await;
+    let asking = Arc::clone(&link);
+    let request = tokio::spawn(async move {
+        let frame = json!({"t": "send", "msg_id": "m", "env": "x".repeat(LARGE)});
+        asking.request(&frame, "m", || ()).await
+    });
+    for _ in 0..DEADLINE * 2 {
+        looks(&w, 1).await;
+        peer.traffic.add_written(1);
+        assert!(!request.is_finished());
+    }
+    assert!(frames.recv().await.is_some());
+    done.notify_one();
+    assert_eq!(next(&mut peer).await["msg_id"], "m");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m"}));
+    assert!(request.await.unwrap().is_ok());
 }
 
 /// A laptop's clocks: the wall clock goes on while the machine sleeps, the
