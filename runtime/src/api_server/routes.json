@@ -258,7 +258,7 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/invites",
     "handler": "_create_invite",
-    "summary": "Create an invite. `ttl_secs` (1 to 604800, 7 days) defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (a device key, `device:v0:…`, with `replica` only) pins it to the device whose `identity import` printed it: requests signed with any other key are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human; `or_introduced: true` with it lets the `introductions` rule approve them too, for an identity a listed peer introduced. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)).",
+    "summary": "Create an invite. `ttl_secs` (1 to 604800, 7 days) defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (a device key, `device:v0:…`, with `replica` only) pins it to the device whose `identity import` printed it: requests signed with any other key are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human; `or_introduced: true` with it lets the `introductions` rule approve them too, for an identity a listed peer introduced. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)). A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "ttl_secs?": "int",
       "max_uses?": "int",
@@ -506,7 +506,7 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/messages",
     "handler": "_send",
-    "summary": "Send a message. Give `text` (sent as an A2A v1.0 `Message` with a `messageId`, `contextId`, `role` and one text part), or a full `body` object. `to` defaults to `[\"*\"]` (everyone) and `kind` to `a2a.message`. `reply_to` lists the `msg_id`s answered (SPEC 10.3). `addressee` names exactly who is triggered (SPEC 9.3); task replies go to `[\"*\"]` with the requester as `addressee`. For a task status or artifact update, `reply_to` names the request the task answers (the message that started it, or the follow-up being answered): only then does the requester take it as its task, triggered when the task asks for input or auth or ends, its progress as context (SPEC 9.3). Left out, the runtime names the request this task's first update named, else the last message from the `addressee` that triggered this instance. With no `addressee` either, it replies to the last message that triggered this instance, for the hop count only: it names no `reply_to`, so no member takes the update as answering its request, this instance doesn't make that message's sender the task's requester (who alone can cancel it, SPEC 7.2), and it has the send rates. `instance` (an instance id, 16 lowercase hex) narrows that to one instance (SPEC 9.4), such as the replica that asked: it becomes `body.metadata.instance`, replacing any there, and goes on `a2a.message`, `a2a.task_status`, `a2a.task_artifact` and `a2a.task_cancel` only (`400 bad_request` otherwise, and for a malformed id, also one in `body.metadata.instance`). An id that isn't in the group is sent anyway and triggers nobody; every instance still receives the message ([groups.md](groups.md#addressing-one-instance)). The agent token sends as the agent and the human token as the human; kinds reserved to humans (such as `control.resume`) need the human token (SPEC 7.3). `status` is `queued`, or `held` when the group's `require_approval` holds the agent's message for the human (see [safety.md](safety.md#approvals)). `stale` is true when the group is stale and the message waits until it is fresh again ([groups.md](groups.md#freshness)).",
+    "summary": "Send a message. Give `text` (sent as an A2A v1.0 `Message` with a `messageId`, `contextId`, `role` and one text part), or a full `body` object. `to` defaults to `[\"*\"]` (everyone) and `kind` to `a2a.message`. `reply_to` lists the `msg_id`s answered (SPEC 10.3). `addressee` names exactly who is triggered (SPEC 9.3); task replies go to `[\"*\"]` with the requester as `addressee`. For a task status or artifact update, `reply_to` names the request the task answers (the message that started it, or the follow-up being answered): only then does the requester take it as its task, triggered when the task asks for input or auth or ends, its progress as context (SPEC 9.3). Left out, the runtime names the request this task's first update named, else the last message from the `addressee` that triggered this instance. With no `addressee` either, it replies to the last message that triggered this instance, for the hop count only: it names no `reply_to`, so no member takes the update as answering its request, this instance doesn't make that message's sender the task's requester (who alone can cancel it, SPEC 7.2), and it has the send rates. `instance` (an instance id, 16 lowercase hex) narrows that to one instance (SPEC 9.4), such as the replica that asked: it becomes `body.metadata.instance`, replacing any there, and goes on `a2a.message`, `a2a.task_status`, `a2a.task_artifact` and `a2a.task_cancel` only (`400 bad_request` otherwise, and for a malformed id, also one in `body.metadata.instance`). An id that isn't in the group is sent anyway and triggers nobody; every instance still receives the message ([groups.md](groups.md#addressing-one-instance)). The agent token sends as the agent and the human token as the human; kinds reserved to humans (such as `control.resume`) need the human token (SPEC 7.3). `status` is `queued`, or `held` when the group's `require_approval` holds the agent's message for the human (see [safety.md](safety.md#approvals)). `stale` is true when the group is stale and the message waits until it is fresh again ([groups.md](groups.md#freshness)). A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "text?": "str",
       "body?": "object",
@@ -1097,7 +1097,7 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/members/{identity}/remove",
     "handler": "_remove",
-    "summary": "Remove a member, every instance of it (an MLS commit; the group policy decides whether this instance may). For a member the safety policy reported with `repeated_violations`; the daemon never removes anyone on its own. With `instances` (instance ids, 16 hex characters), only those instances go, such as a dead replica; this way you may also remove your own identity's other instances, but never this one (leave instead). `let_in` lists the devices in the group that those let in, directly or through others: look at each and remove those nobody knows. Those of the same identity, let in without anybody else in between, aren't verified any more once the removal lands; the others keep the state they have. The result is a `member_removed` or `instance_removed` event, or `commit_failed`.",
+    "summary": "Remove a member, every instance of it (an MLS commit; the group policy decides whether this instance may). For a member the safety policy reported with `repeated_violations`; the daemon never removes anyone on its own. With `instances` (instance ids, 16 hex characters), only those instances go, such as a dead replica; this way you may also remove your own identity's other instances, but never this one (leave instead). `let_in` lists the devices in the group that those let in, directly or through others: look at each and remove those nobody knows. Those of the same identity, let in without anybody else in between, aren't verified any more once the removal lands; the others keep the state they have. The result is a `member_removed` or `instance_removed` event, or `commit_failed`. A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "instances?": [
         "str"
@@ -1164,12 +1164,15 @@
     "method": "GET",
     "path": "/v0/groups/{gid}/safety",
     "handler": "_safety",
-    "summary": "The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`.",
+    "summary": "The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`. `no_effect`, if it is there, names senders whose limits apply to nobody, because no identity can read like that: an earlier version stored them. Clear them with `null`.",
     "request": null,
     "response": {
       "group_id": "str",
       "settings": "object",
-      "overrides": "object"
+      "overrides": "object",
+      "no_effect?": [
+        "str"
+      ]
     },
     "query": "",
     "human": false,
@@ -1179,7 +1182,7 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/safety",
     "handler": "_set_safety",
-    "summary": "Change the group's safety policy. `set` maps setting names to values; `null` clears the group's override. With `sender`, the changes apply to that member only (limits only). See [safety.md](safety.md#settings).",
+    "summary": "Change the group's safety policy. `set` maps setting names to values; `null` clears the group's override. With `sender`, the changes apply to that member only (limits only). It must be a whole identity (`ac:v0:…`), `400 bad_request` otherwise; `unknown_here` names it if no member of this group has it, and the limits then wait for whoever joins with it. See [safety.md](safety.md#settings). A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "set": "object",
       "sender?": "str"
@@ -1187,7 +1190,13 @@
     "response": {
       "group_id": "str",
       "settings": "object",
-      "overrides": "object"
+      "overrides": "object",
+      "no_effect?": [
+        "str"
+      ],
+      "unknown_here?": [
+        "str"
+      ]
     },
     "query": "",
     "human": true,
@@ -1302,7 +1311,7 @@
     "method": "GET",
     "path": "/v0/trust/rules",
     "handler": "_rules",
-    "summary": "The standing rules (ADR-007), with their kinds, caps and fields. Human only, reads too: a rule says whose identity or which domain gets through.",
+    "summary": "The standing rules (ADR-007), with their kinds, caps and fields. Human only, reads too: a rule says whose identity or which domain gets through. `no_effect`, if it is there, names those of a rule's identities that nobody can have: an earlier version stored them, and they match nobody.",
     "request": null,
     "response": {
       "rules": [
@@ -1324,7 +1333,10 @@
           "purpose": {
             "$opt": "str"
           },
-          "fields": "object"
+          "fields": "object",
+          "no_effect?": [
+            "str"
+          ]
         }
       ]
     },
@@ -1356,7 +1368,10 @@
       "purpose": {
         "$opt": "str"
       },
-      "fields": "object"
+      "fields": "object",
+      "no_effect?": [
+        "str"
+      ]
     },
     "query": "",
     "human": true,
@@ -1366,7 +1381,7 @@
     "method": "POST",
     "path": "/v0/trust/rules/preview",
     "handler": "_rule_preview",
-    "summary": "What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `moves` are the connections other rules made that the `pinned` rule takes over, with when each ends now and the lifetime it gets, and whether its group becomes visible to the main agent (`reveals_group`). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).",
+    "summary": "What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. An identity that the change adds must be a whole one that a key can have (`400 bad_request`). `unknown_here` names the identities and fingerprints it adds that nobody here has: no member of a group, and nobody who asked to be let in. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `moves` are the connections other rules made that the `pinned` rule takes over, with when each ends now and the lifetime it gets, and whether its group becomes visible to the main agent (`reveals_group`). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).",
     "request": {
       "action": "str",
       "name": "str",
@@ -1403,6 +1418,9 @@
           },
           "reveals_group": "bool"
         }
+      ],
+      "unknown_here?": [
+        "str"
       ]
     },
     "query": "",
@@ -1444,7 +1462,10 @@
       "purpose": {
         "$opt": "str"
       },
-      "fields": "object"
+      "fields": "object",
+      "unknown_here?": [
+        "str"
+      ]
     },
     "query": "",
     "human": true,
@@ -1680,7 +1701,7 @@
     "method": "POST",
     "path": "/v0/trust/connections/revoke",
     "handler": "_trust_revoke",
-    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.",
+    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member. A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "group_id": "str",
       "identity?": "str",
@@ -1711,7 +1732,7 @@
     "method": "POST",
     "path": "/v0/trust/connections/revoke-introduced",
     "handler": "_trust_revoke_introduced",
-    "summary": "End every live connection that `introducer`'s introductions made (ADR-007 Decision 5), as a revoke ends one, and void its pending introductions. `expect` is the groups the human was shown (the connections whose `introducer` it is): `409 stale_preview` if they changed since. Revoking an introducer's own connection leaves these; its answer lists them under `introduced`.",
+    "summary": "End every live connection that `introducer`'s introductions made (ADR-007 Decision 5), as a revoke ends one, and void its pending introductions. `introducer` must be a whole identity (`400 bad_request`). `expect` is the groups the human was shown (the connections whose `introducer` it is): `409 stale_preview` if they changed since. Revoking an introducer's own connection leaves these; its answer lists them under `introduced`.",
     "request": {
       "introducer": "str",
       "expect": [

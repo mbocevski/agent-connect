@@ -1,0 +1,7 @@
+{
+  "description": "What the local API answers a body with a field the route doesn't know, on the five routes that refuse one (create an invite, send a message, remove a member, set the safety settings, revoke a connection a rule made), on a copy of testdata/data-dir with no relay, after the file's setup rows, and what the group's settings are afterwards. runtime/tests/api_routes_vectors.rs replays them through the router and writes the answer of a case that is new or changed (TESTING.md).",
+  "suites": [
+    "rust"
+  ],
+  "written_by": "runtime/tests/api_routes_vectors.rs"
+}

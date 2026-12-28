@@ -1,17 +1,20 @@
 //! The standing rules' routes (ADR-007), as `ApiServer` serves them from
 //! `RuleService`: the human's only.
 
+use serde_json::Value;
+
 use crate::errors::ApiError;
 use crate::introductions::{self, Asker};
 use crate::listing::manager::ListingError;
 use crate::listing::plan::withdrawable;
-use crate::platform::{Timer, Transport};
+use crate::platform::{Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::rules::{self, DisableOptions, connections, revoke};
+use crate::rules::{self, DisableOptions, RulesHost as _, connections, revoke};
 use crate::sas::run as sas;
 use crate::store::listings;
 use crate::store::trust as store;
 use crate::tokens::Human;
+use crate::trust::require_identity;
 
 use super::super::Node;
 use super::super::introductions::IntroHost;
@@ -20,6 +23,7 @@ use super::super::tx::InTx;
 use super::Caller;
 use super::Stop;
 use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
+use super::named;
 use crate::emit::Recording as _;
 use crate::floor::register as floor;
 use crate::platform::StorageError;
@@ -61,11 +65,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// }
     /// ```
     pub fn trust_rules(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
-        let rules = self.api_tx(|tx| store::rules(tx))?;
-        Ok(Json::Object(vec![(
-            "rules".into(),
-            Json::Array(rules.into_iter().map(|r| rules::rule_json(&r)).collect()),
-        )]))
+        let rules = self.api_tx(|tx| {
+            store::rules(tx)?
+                .iter()
+                .map(|r| shown(tx, r))
+                .collect::<Result<Vec<Json>, _>>()
+        })?;
+        Ok(Json::Object(vec![("rules".into(), Json::Array(rules))]))
     }
 
     /// `GET /v0/trust/rules/{name}` (`RuleService.get`).
@@ -86,10 +92,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// }
     /// ```
     pub fn trust_rule(&self, _human: &Human<'_>, name: &str) -> Result<Json, ApiError> {
-        self.api_tx(|tx| store::rule(tx, name))?
-            .map(|r| rules::rule_json(&r))
+        self.api_tx(|tx| store::rule(tx, name)?.map(|r| shown(tx, &r)).transpose())?
             .ok_or_else(|| ApiError::new(404, "not_found", "no such rule"))
     }
+}
+
+/// A rule as the routes answer it, with the identities in it that match nobody.
+fn shown(tx: &dyn Tx, rule: &store::RuleRow) -> Result<Json, StorageError> {
+    let mut answer = rules::rule_json(rule);
+    named::mark_rule(tx, &mut answer)?;
+    Ok(answer)
 }
 
 /// Wakes the listing worker when it goes: a stored withdrawal this call
@@ -115,7 +127,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The rule service's refusal, `501 not_ported`, or `500 internal`.
     pub fn trust_rule_preview(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
-        self.rules_route(|r| rules::preview(r, human, body))
+        self.rule_change(body, |r| rules::preview(r, human, body))
     }
 
     /// `POST /v0/trust/rules` (`RuleService.commit`).
@@ -124,7 +136,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The rule service's refusal, `501 not_ported`, or `500 internal`.
     pub fn trust_rule_commit(&self, human: &Human<'_>, body: &Json) -> Result<Json, ApiError> {
-        self.rules_route(|r| rules::commit(r, human, body))
+        self.rule_change(body, |r| rules::commit(r, human, body))
     }
 
     /// `DELETE /v0/trust/rules/{name}` (`RuleService.remove`).
@@ -294,8 +306,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<Json, ApiError> {
         self.route(|t| {
             let host = ApiHost::new(t);
-            let answer =
-                revoke::revoke_introduced(human, &host, introducer, expect).map_err(Stop::from);
+            let answer = revoke::introduced_by(human, &host, introducer)
+                .map_err(Stop::from)
+                .and_then(|live| {
+                    // Whoever introduced somebody here is an identity.
+                    if live.is_empty() {
+                        require_identity(introducer, "introducer").map_err(Stop::Refused)?;
+                    }
+                    revoke::revoke_introduced(human, &host, introducer, expect).map_err(Stop::from)
+                });
             (answer, host.seam())
         })
     }
@@ -349,6 +368,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let host = IntroHost::new(t);
             let answer = introductions::introduce(&host, asker, group_id, identity, confirm_stale)
                 .map_err(Stop::from);
+            (answer, host.seam())
+        })
+    }
+
+    /// [`Self::rules_route`] for a change to a rule: whom it names is checked,
+    /// and the answer says who of them nobody here has ([`named::check_rule`]).
+    fn rule_change(
+        &self,
+        body: &Json,
+        f: impl FnOnce(&mut RulesNode<'_, '_, '_, T, M>) -> Result<Json, rules::Error>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let mut r = RulesNode::new(&host);
+            let answer = (|| {
+                let name = match body.get("name") {
+                    Some(Json::String(name)) => name.as_str(),
+                    _ => "",
+                };
+                let before = store::rule(&*r.tx(), name)?
+                    .map_or(Value::Null, |rule| Value::from(&rule.fields));
+                let mut answer = f(&mut r).map_err(Stop::from)?;
+                let after = body.get("fields").map_or(Value::Null, Value::from);
+                named::check_rule(&*r.tx(), &before, &after, &mut answer)?;
+                Ok(answer)
+            })();
             (answer, host.seam())
         })
     }
@@ -744,7 +789,6 @@ mod tests {
     use super::*;
     use crate::node::test_support::{Native, node, node_on};
     use crate::platform::{FakeClock, ManualTimer, NativeTransport, Storage as _};
-    use crate::rules::RulesHost as _;
     use crate::sas::run::{Error as RunFailure, RunError};
     use crate::succession::SuccessionError;
     use crate::tokens::HumanDigest;

@@ -13,8 +13,6 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{Caller, internal, not_ported};
-use agentconnect_core::identity::parse_identity;
-
 use crate::errors::ApiError;
 use crate::json_object;
 use crate::knocks::LookupError;
@@ -25,7 +23,7 @@ use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
 use crate::store::knockers;
 use crate::tokens::Human;
-use crate::trust::identity_fingerprint;
+use crate::trust::{identity_fingerprint, require_identity};
 
 /// The port the knock routes wait for while the node's knocker isn't
 /// started.
@@ -388,9 +386,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `400 bad_request` for what isn't an identity, `404 not_found` for one that
     /// is neither blocked nor remembered, or `500 internal`.
     pub fn unblock(&self, _human: &Human<'_>, identity: &str) -> Result<Json, ApiError> {
-        if parse_identity(identity).is_err() {
-            return Err(ApiError::new(400, "bad_request", knockers::NOT_AN_IDENTITY));
-        }
+        require_identity(identity, "identity")?;
         if self.api_tx(|tx| knockers::unblock(tx, identity))? {
             Ok(json_object! {"identity": identity})
         } else {

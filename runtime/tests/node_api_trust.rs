@@ -239,6 +239,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
     // The run the node started: the vectors write `<run>` for its id, a
     // random draw in either runtime.
     let mut run_id: Option<String> = None;
+    let mut unknown = 0;
     for (i, step) in v["steps"].as_array().unwrap().iter().enumerate() {
         // The SAS steps carry answers alone: the tables are the Python's
         // just before them.
@@ -377,7 +378,14 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
             other => panic!("an operation: {other}"),
         };
         let got = match got {
-            Ok(answer) => json!({"result": Value::from(&answer)}),
+            Ok(answer) => {
+                let mut answer = Value::from(&answer);
+                // Newer than the recording.
+                if let Some(answer) = answer.as_object_mut() {
+                    unknown += usize::from(answer.remove("unknown_here").is_some());
+                }
+                json!({"result": answer})
+            }
             Err(e) => json!({"error": refusal(&e)}),
         };
         if step["op"] == "sas_start"
@@ -430,6 +438,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
         }
     }
     assert!(checked_tables, "the SAS steps come last");
+    assert!(unknown > 0, "an answer names who nobody here has");
     let end = store_tables(&node);
     assert_eq!(
         seen_event_ids.len(),

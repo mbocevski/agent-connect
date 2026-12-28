@@ -203,12 +203,22 @@ APPROVAL: dict[str, Any] = {
     "warning?": "str",
 }
 HELD_DECISION: dict[str, Any] = {"hold_id": "str", "group_id": "str", "status": "str"}
-SAFETY: dict[str, Any] = {"group_id": "str", "settings": "object", "overrides": "object"}
+SAFETY: dict[str, Any] = {
+    "group_id": "str",
+    "settings": "object",
+    "overrides": "object",
+    "no_effect?": ["str"],
+}
 
 # Label (the command, plus a qualifier where one command has several
 # outcomes) to the shape of its stdout with ``--json``.
 #: One pin of the `pinned` rule (ADR-007 Decision 4): an identity or a fingerprint.
-PIN: dict[str, Any] = {"identity?": "str", "fingerprint?": "str", "label": Opt("str")}
+PIN: dict[str, Any] = {
+    "identity?": "str",
+    "fingerprint?": "str",
+    "label": Opt("str"),
+    "no_effect?": "bool",
+}
 #: A connection `trust pin` moved from another rule.
 MOVE: dict[str, Any] = {
     "group_id": "str",
@@ -233,6 +243,8 @@ RULE: dict[str, Any] = {
     "profile": "str",
     "purpose": Opt("str"),
     "fields": "object",
+    "no_effect?": ["str"],
+    "unknown_here?": ["str"],
 }
 
 #: A connection a standing rule made (``trust connections``; ADR-007 Decision 8).
@@ -396,7 +408,7 @@ SCHEMAS: dict[str, Any] = {
     "approvals reject": {"request_id": "str", "status": "str"},
     "approvals reject (held message)": HELD_DECISION,
     "safety show": SAFETY,
-    "safety set": SAFETY,
+    "safety set": {**SAFETY, "unknown_here?": ["str"]},
     "remove": {
         "group_id": "str",
         "identity": "str",
@@ -616,7 +628,8 @@ NOTES: dict[str, str] = {
     "approvals reject (held message)": "`status` is `rejected`.",
     "safety show": (
         "`settings` is what applies (its `senders` holds per-member limits); "
-        "`overrides` is what this group sets over the `[policy]` defaults."
+        "`overrides` is what this group sets over the `[policy]` defaults. `no_effect` names "
+        "senders whose limits apply to nobody, because no identity can read like that."
     ),
     "remove": (
         "`status` is `removing`: the commit is queued. `instances` is there with `--instance`. "

@@ -17,6 +17,7 @@ from agentconnect.apiclient import ApiClientError
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.sas_emoji import SAS_EMOJI
 from agentconnect.shapes import conforms
+from agentconnect_harness.routes import check_fields
 
 runner = CliRunner()
 GID = "G" * 43
@@ -122,6 +123,7 @@ class FakeApi:
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         key = f"{method} {path}"
         self.calls.append((self.human, key, body))
+        check_fields(method, path, body)
         value = self.routes[key]
         if isinstance(value, list):  # successive answers
             value = value.pop(0) if len(value) > 1 else value[0]
@@ -3638,6 +3640,64 @@ def test_trust_revoke_introduced_by_shows_then_ends_them(fake: Fake) -> None:
     assert (code, data["error"]["code"]) == (2, "bad_args")
     fake.routes["GET /v0/trust/connections"] = {"connections": [CONNECTION]}
     assert "No live connection" in fake.run("trust", "revoke", "--introduced-by", BOB).stdout
+    assert fake.posts("/revoke-introduced")[-1] == (True, {"introducer": BOB, "expect": []})
+
+
+def test_revoking_what_is_no_identity_fails(fake: Fake) -> None:
+    refused = ApiClientError(400, "bad_request", "introducer must be a whole identity")
+    fake.routes |= {
+        "GET /v0/trust/connections": {"connections": [CONNECTION]},
+        "POST /v0/trust/connections/revoke-introduced": refused,
+    }
+    out = fake.run("trust", "revoke", "--introduced-by", "bob")
+    assert out.exit_code != 0
+    assert "whole identity" in out.output
+    assert "No live connection" not in out.output
+
+
+def test_names_that_nobody_has_are_shown(fake: Fake) -> None:
+    entries = [{"identity": "ac:v0:old", "label": None}, {"identity": BOB, "label": None}]
+    rule = {**PINNED_RULE, "fields": {"entries": entries}, "no_effect": ["ac:v0:old"]}
+    fake.routes |= {
+        "GET /v0/trust/rules": {"rules": [rule]},
+        "GET /v0/trust/rules/pinned": rule,
+        "POST /v0/trust/rules/preview": {
+            "action": "change",
+            "name": "pinned",
+            "before": PINNED_RULE,
+            "after": PINNED_RULE,
+            "widens": True,
+            "moves": [],
+            "hash": "h1",
+            "notes": [],
+            "unknown_here": [CAROL],
+        },
+        "POST /v0/trust/rules": {**PINNED_RULE, "unknown_here": [CAROL]},
+        f"POST /v0/groups/{GID}/safety": {
+            "group_id": GID,
+            "settings": {"senders": {"bob": {"sender_per_minute": 1}, CAROL: {}}},
+            "overrides": {},
+            "no_effect": ["bob"],
+            "unknown_here": [CAROL],
+        },
+    }
+    listed = fake.run("trust", "list").stdout.splitlines()
+    assert ["NO EFFECT" in line for line in listed] == [True, False]
+    code, data = fake.json("trust", "list")
+    assert (code, conforms(data, SCHEMAS["trust list"])) == (0, True)
+    assert [p.get("no_effect", False) for p in data["pins"]] == [True, False]
+    assert "NO EFFECT" in fake.run("trust", "rule", "list").stdout
+    out = fake.run("trust", "pin", CAROL, "--yes").stdout
+    assert f"Nobody here has {CAROL}" in out
+    code, data = fake.json("trust", "pin", CAROL, "--yes")
+    assert (code, data["rule"]["unknown_here"]) == (0, [CAROL])
+    assert conforms(data, SCHEMAS["trust pin"])
+    args = ("safety", "set", GID[:6], "sender_per_minute=1", "--sender", CAROL)
+    out = fake.run(*args).stdout
+    assert "for bob:  NO EFFECT" in out
+    assert f"No member of this group has the identity {CAROL}" in out
+    code, data = fake.json(*args)
+    assert (code, conforms(data, SCHEMAS["safety set"])) == (0, True)
 
 
 def test_introduction_cli_edges(fake: Fake) -> None:
@@ -3665,6 +3725,10 @@ def test_introduction_cli_edges(fake: Fake) -> None:
             "introduced": [{"group_id": "g2", "identity": CAROL, "rule": "intros"}],
         },
         "GET /v0/trust/connections": {"connections": []},
+        "POST /v0/trust/connections/revoke-introduced": lambda b: {
+            "introducer": b["introducer"],
+            "ending": [],
+        },
     }
     args = ("trust", "rule", "add", "introductions", "intros", "--from", BOB)
     out = fake.run(*args, "--lifetime", "none", "--purpose", "Partners", "--yes")
@@ -3682,7 +3746,7 @@ def test_introduction_cli_edges(fake: Fake) -> None:
     fake.routes["GET /v0/trust/connections"] = {"connections": [introduced]}
     out = fake.run("trust", "revoke", "--introduced-by", BOB, input="n\n")
     assert out.exit_code != 0
-    assert not fake.posts("/revoke-introduced")
+    assert len(fake.posts("/revoke-introduced")) == 1, "the one with nothing live"
 
 
 def test_agent_names_the_embedded_agents_directory(

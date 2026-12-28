@@ -12,6 +12,7 @@
 
 use std::sync::OnceLock;
 
+use crate::errors::ApiError;
 use crate::pyjson::{self, Json};
 
 /// The table.
@@ -72,6 +73,18 @@ const FIELDS: [&str; 9] = [
     "query",
     "human",
     "restricted",
+];
+
+/// What serves the routes whose body may hold only the fields their entry
+/// lists. On these a misspelt field that was read as absent would act on more
+/// than was asked: a whole member and not one instance of it, a whole group
+/// and not one sender. The other routes ignore a field they don't know.
+pub const EXACT: [&str; 5] = [
+    "_create_invite",
+    "_remove",
+    "_send",
+    "_set_safety",
+    "_trust_revoke",
 ];
 
 fn text(v: &Json, key: &str) -> Result<String, String> {
@@ -205,7 +218,80 @@ fn param_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-')
 }
 
+/// How many of a body's unknown fields are compared with the route's own.
+const MAX_COMPARED: usize = 16;
+
+/// Whether `sent` reads like `field` misspelled: at most 2 characters added,
+/// left out or exchanged, and fewer than half of `field`'s. A name of another
+/// length by more than that isn't looked at, however long it is.
+fn resembles(sent: &str, field: &str) -> bool {
+    let (sent, field) = (sent.as_bytes(), field.as_bytes());
+    if sent.len().abs_diff(field.len()) > 2 {
+        return false;
+    }
+    // One row of the edit distance's table at a time.
+    let mut row: Vec<usize> = (0..=field.len()).collect();
+    for (i, a) in sent.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in field.iter().enumerate() {
+            let exchanged = diagonal + usize::from(a != b);
+            diagonal = row[j + 1];
+            row[j + 1] = exchanged.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    let edits = row[field.len()];
+    edits <= 2 && edits * 2 < field.len()
+}
+
 impl Entry {
+    /// The fields its body may hold.
+    #[must_use]
+    pub fn fields(&self) -> Vec<&str> {
+        match &self.request {
+            Json::Object(shape) => shape.iter().map(|(k, _)| k.trim_end_matches('?')).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `body` holds only fields the route knows, where that counts
+    /// ([`EXACT`]).
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` that lists the route's fields and names the one that
+    /// an unknown field resembles. It never repeats what was sent: a value
+    /// can stand where a field's name belongs, and callers log what a refusal
+    /// says.
+    pub fn check_fields(&self, body: &Json) -> Result<(), ApiError> {
+        let Json::Object(members) = body else {
+            return Ok(());
+        };
+        if !EXACT.contains(&self.handler.as_str()) {
+            return Ok(());
+        }
+        let known = self.fields();
+        let sent = |field: &str| members.iter().any(|(k, _)| k == field);
+        let mut unknown = members
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| !known.contains(k))
+            .take(MAX_COMPARED)
+            .peekable();
+        if unknown.peek().is_none() {
+            return Ok(());
+        }
+        let meant = unknown.find_map(|k| known.iter().find(|f| !sent(f) && resembles(k, f)));
+        let takes = known.join(", ");
+        let message = match meant {
+            Some(field) => {
+                format!("unknown field; did you mean \"{field}\"? This route takes: {takes}")
+            }
+            None => format!("unknown field; this route takes: {takes}"),
+        };
+        Err(ApiError::new(400, "bad_request", &message))
+    }
+
     /// `path`'s parameters, if it is this route's path.
     #[must_use]
     pub fn matches(&self, path: &str) -> Option<Vec<(String, String)>> {
@@ -443,6 +529,32 @@ mod tests {
             !shown.contains("request") && !shown.contains("response"),
             "{shown}"
         );
+    }
+
+    /// A field is misspelled by at most 2 characters and fewer than half of
+    /// it; a very long name is told apart by its length.
+    #[test]
+    fn a_misspelled_field_resembles_the_one_it_is_near() {
+        for (sent, field) in [
+            ("instance", "instances"),
+            ("tlt_secs", "ttl_secs"),
+            ("sendr", "sender"),
+            ("Sender", "sender"),
+            ("txt", "text"),
+        ] {
+            assert!(resembles(sent, field), "{sent} {field}");
+        }
+        let long = "instances".repeat(100_000);
+        for (sent, field) in [
+            ("", "to"),
+            ("too", "to"),
+            ("xt", "text"),
+            ("insta", "instances"),
+            ("bstcnaes", "instances"),
+            (long.as_str(), "instances"),
+        ] {
+            assert!(!resembles(sent, field), "{} {field}", sent.len());
+        }
     }
 
     /// A path's parts as the table writes them, and what a path the table

@@ -334,12 +334,12 @@ def test_a_request_is_refused_for_its_shape(
 
 
 async def test_no_refusal_echoes_a_value_from_the_request(running: Running) -> None:
-    secret = "pw-" + "x" * 8
-    for handler, params, body, _ in SHAPES:
-        refused = {k: secret if isinstance(v, int | str) else v for k, v in body.items()}
-        refused[secret] = secret
-        _, answer = running.call(handler, running.human, params, json.dumps(refused).encode())
-        assert secret not in json.dumps(answer), handler
+    for secret in ("pw-" + "x" * 8, "x" * 11):
+        for handler, params, body, _ in SHAPES:
+            refused = {k: secret if isinstance(v, int | str) else v for k, v in body.items()}
+            refused[secret] = secret
+            _, answer = running.call(handler, running.human, params, json.dumps(refused).encode())
+            assert secret not in json.dumps(answer), handler
 
 
 async def test_a_call_from_inside_the_runtime_is_refused(running: Running) -> None:

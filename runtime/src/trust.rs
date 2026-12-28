@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agentconnect_core::encoding::{b64_decode, hex};
-use agentconnect_core::identity::fingerprint;
+use agentconnect_core::identity::{fingerprint, parse_identity};
 use agentconnect_core::listing::owner_file_url;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -192,13 +192,34 @@ fn bad(message: impl Into<String>) -> ApiError {
 // -- matching what the Python's patterns match ---------------------------------
 
 /// `ac:v0:` and 43 base64url characters (`IDENTITY`).
-fn identity_shaped(s: &str) -> bool {
+pub(crate) fn identity_shaped(s: &str) -> bool {
     s.strip_prefix("ac:v0:").is_some_and(|key| {
         key.len() == 43
             && key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     })
+}
+
+/// Refuse what can't be anybody's identity, before something is stored or
+/// answered under it: a key alone, a fingerprint, a typo that makes no key.
+/// `field` says what it was given as.
+///
+/// # Errors
+///
+/// `400 bad_request`.
+pub fn require_identity(name: &str, field: &str) -> Result<(), ApiError> {
+    if parse_identity(name).is_ok() {
+        return Ok(());
+    }
+    Err(bad(if identity_shaped(name) {
+        format!("{field} isn't an identity: no key reads like this one, so it is mistyped")
+    } else {
+        format!(
+            "{field} must be a whole identity (ac:v0: and 43 characters), not a fingerprint or \
+             a key alone"
+        )
+    }))
 }
 
 /// An identity's fingerprint (`_fingerprint`): its key, canonical base64url,

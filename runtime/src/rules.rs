@@ -930,6 +930,9 @@ fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error
         store::trust::delete_rule(h.tx(), name)?;
         store::trust::delete_uses(h.tx(), name)?;
     }
+    if let Some(before) = change.before {
+        void_unlisted(h.tx(), before)?;
+    }
     if change.withdraw {
         // First, so that what it ends isn't ended again below.
         let reason = if change.after.is_none() {
@@ -969,6 +972,35 @@ fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error
         ),
     )?;
     Ok(())
+}
+
+/// Void the unused introductions of each introducer that the rule listed and
+/// no enabled rule lists any more (SPEC §6.6).
+fn void_unlisted(tx: &mut dyn Tx, before: &Value) -> Result<(), StorageError> {
+    if before["kind"] != INTRODUCTIONS.name {
+        return Ok(());
+    }
+    let listed = store::trust::rules(tx)?
+        .iter()
+        .filter(|r| r.enabled && r.kind == INTRODUCTIONS.name)
+        .flat_map(|r| introducers(&Value::from(&r.fields)))
+        .collect::<Vec<_>>();
+    for introducer in introducers(&before["fields"]) {
+        if !listed.contains(&introducer) {
+            let which = store::introductions::Void {
+                introducer: Some(&introducer),
+                ..Default::default()
+            };
+            store::introductions::void(tx, which)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whom an introductions rule's fields list.
+fn introducers(fields: &Value) -> Vec<String> {
+    let from = fields["from"].as_array().into_iter().flatten();
+    from.filter_map(|i| i.as_str().map(str::to_owned)).collect()
 }
 
 /// End the rule's approvals not carried out yet (ADR-007 Decision 8): a

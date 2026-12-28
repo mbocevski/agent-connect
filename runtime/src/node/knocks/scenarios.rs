@@ -518,6 +518,81 @@ async fn an_introduction_by_an_unconfirmed_instance_decides_nothing() {
     assert_eq!(w.knocks("rule")[1..], ["intros"]);
 }
 
+/// A verified peer of a rule that lists introducers, and who it introduced and
+/// who hasn't knocked yet: the peer's identity, the rule's fields, the knocker.
+fn an_unused_introduction(w: &World) -> (String, Value, Knocker) {
+    let carol = w.knocker("carol");
+    let introducer = w.knocker("peer").identity;
+    let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
+    let instance = peer_instances(w, &introducer, &blob, true);
+    let fields = json!({"from": [introducer], "require_verified": true, "accept_agent": false});
+    w.rule("intros", "introductions", 10, &fields);
+    introduced(w, &introducer, &instance, &carol.identity, &blob);
+    (introducer, fields, carol)
+}
+
+/// A revoke of an introducer also voids what it introduced and wasn't used.
+#[tokio::test]
+async fn a_revoked_introducers_unused_introduction_approves_nobody() {
+    for (revoked, status) in [(false, "approving"), (true, "pending")] {
+        let w = world(&["alice"]);
+        let (introducer, _, carol) = an_unused_introduction(&w);
+        if revoked {
+            let proof = human();
+            let by = proof.admit("human token").unwrap();
+            w.node
+                .trust_revoke_introduced(&by, &introducer, &[])
+                .unwrap();
+        }
+        w.knock(&w.doors[0], &carol, None).await;
+        assert_eq!(w.knocks("status"), [status]);
+    }
+}
+
+/// SPEC §6.6: an introduction is void once no enabled rule lists the introducer.
+#[tokio::test]
+async fn an_unlisted_introducers_unused_introduction_stays_void() {
+    for (change, status) in [
+        ("none", "approving"),
+        ("disable", "pending"),
+        ("remove", "pending"),
+        ("unlist", "pending"),
+        ("disable, listed by another", "approving"),
+    ] {
+        let w = world(&["alice"]);
+        let (_, fields, carol) = an_unused_introduction(&w);
+        let proof = human();
+        let by = proof.admit("human token").unwrap();
+        if change.ends_with("another") {
+            w.rule("others", "introductions", 10, &fields);
+        }
+        if change.starts_with("disable") {
+            let options = crate::rules::DisableOptions::default();
+            w.node
+                .trust_rule_disable(&by, "intros", options)
+                .await
+                .unwrap();
+        } else if change == "remove" {
+            w.node.trust_rule_remove(&by, "intros").unwrap();
+        } else if change == "unlist" {
+            let mut other = fields.clone();
+            other["from"] = json!([w.knocker("dave").identity]);
+            // As stored before, with the introducer: a change that only narrows.
+            let mut both = fields.clone();
+            both["from"] = json!([fields["from"][0], other["from"][0]]);
+            w.rule("intros", "introductions", 10, &both);
+            let mut body = json!({"action": "change", "name": "intros", "fields": other});
+            let shown = w.node.trust_rule_preview(&by, &Json::from(&body)).unwrap();
+            body["hash"] = Value::from(&shown)["hash"].clone();
+            w.node.trust_rule_commit(&by, &Json::from(&body)).unwrap();
+        }
+        // The rule as it was.
+        w.rule("intros", "introductions", 10, &fields);
+        w.knock(&w.doors[0], &carol, None).await;
+        assert_eq!(w.knocks("status"), [status], "{change}");
+    }
+}
+
 /// A knock waiting for its owner domain's fetch is decided by an
 /// introduction that arrived meanwhile, ahead of the domain rule.
 #[tokio::test]
