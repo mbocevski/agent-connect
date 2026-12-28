@@ -355,6 +355,14 @@ impl KeptKeys {
         }
     }
 
+    /// Drops what is noted of instances that aren't among `members`: they don't
+    /// count any more, whatever becomes of the keys.
+    pub fn forget_gone(&mut self, members: &[MemberInfo]) {
+        for marks in [&mut self.heard, &mut self.joined] {
+            marks.retain(|mark| members.iter().any(|m| mark.is_of(m)));
+        }
+    }
+
     /// The instance came back in `epoch`: that is the first one of its view
     /// without any of these leaves. Who was heard or joined before may have
     /// done so on another branch, with the same numbers.
@@ -646,6 +654,23 @@ mod tests {
         kept.hear(&members[2], 9);
         kept.erase_followed(&members[0], &members, 2);
         assert_eq!(kept.keys.len(), 0);
+    }
+
+    #[test]
+    fn who_is_gone_is_forgotten_and_the_keys_stay() {
+        let all = [member(0, "a"), member(1, "b"), member(2, "c")];
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 3, Some(0));
+        for m in &all[1..] {
+            kept.join(m, 3);
+            kept.hear(m, 4);
+        }
+        kept.forget_gone(&all[..2]);
+        for marks in [&kept.heard, &kept.joined] {
+            assert_eq!(marks.len(), 1);
+            assert!(marks[0].is_of(&all[1]));
+        }
+        assert_eq!(kept.keys.len(), 1);
     }
 
     #[test]

@@ -3119,7 +3119,7 @@ impl Group {
     /// Erases the kept keys the group is seen not to need, or all of them if
     /// this instance is no longer a member, and stores the rest. With them go
     /// the requests that nobody can answer any more. In an unconfirmed group
-    /// nothing goes: whoever is heard there proves nothing.
+    /// no key goes: whoever is heard there proves nothing.
     /// `added` are those the commit that made this epoch added.
     fn settle_leaf_keys<S: Store>(
         &self,
@@ -3142,7 +3142,9 @@ impl Group {
                 kept.join(m, self.epoch());
             }
         }
-        if !kept.is_empty() && !unconfirmed {
+        if unconfirmed {
+            kept.forget_gone(&members);
+        } else if !kept.is_empty() {
             let k = self
                 .policy()?
                 .freshness
