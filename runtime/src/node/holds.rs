@@ -42,12 +42,19 @@ const COUNT_EVERY_SECS: i64 = 60;
 /// The held messages' host over one of the node's transactions.
 pub(super) struct NodeHolds<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'b InTx<'a, T, M>,
+    /// Why, in the audit rows of what it drops.
+    reason: &'static str,
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M> {
     /// Over `t`.
     pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
-        Self { t }
+        Self { t, reason: "" }
+    }
+
+    /// Over `t`, with `reason` in the audit rows.
+    pub(super) fn because(t: &'b InTx<'a, T, M>, reason: &'static str) -> Self {
+        Self { t, reason }
     }
 
     fn stored<R>(
@@ -172,7 +179,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
         self.stored(|tx| tasks::set_task_state(tx, group_id, sender, task_id, "rejected", now))
     }
 
-    /// `_audit_hold`: a metadata-only row, with no reason.
+    /// `_audit_hold`: a metadata-only row, with this host's reason if any.
     fn audit(&self, item: &Held, decision: &str) -> Result<(), Failure> {
         let row = AuditRow {
             group_id: &item.group_id,
@@ -183,7 +190,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
             kind: &item.kind,
             size: item.size,
             decision,
-            reason: "",
+            reason: self.reason,
         };
         let keep = self.t.node.kept.audit;
         self.stored(|tx| audit_add(tx, &row, keep))
@@ -663,6 +670,36 @@ pub(super) fn group_ends<T: Transport + 'static, M: Timer + 'static>(
     }
     if crate::gated::requires_verified(&group, || None) {
         hold_rows(t, group_id, &left)?;
+    }
+    Ok(())
+}
+
+/// Each of `adapters` has taken the message of row `seq`, which was in hand
+/// when it became a held one: the agent has it, so there is nothing left to
+/// decide. Nothing for any other row.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn taken<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    seq: i64,
+    adapters: &[&str],
+) -> Result<(), Failure> {
+    if t.stored(|tx| inbox::row_state(tx, seq))?.as_deref() != Some("held") {
+        return Ok(());
+    }
+    for adapter in adapters {
+        if !t.stored(|tx| inbox::delivered_to(tx, seq, adapter))? {
+            return Ok(());
+        }
+    }
+    let host = NodeHolds::because(t, "delivered");
+    for item in host.held_items()? {
+        if item.inbox_seq == Some(seq) && held::is_gone(&item.hold_id) {
+            t.stored(|tx| inbox::set_state(tx, seq, "done"))?;
+            held::drop_hold(&host, &item, "cancelled", "")?;
+        }
     }
     Ok(())
 }

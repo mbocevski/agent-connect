@@ -1169,6 +1169,25 @@ pub fn drop_group_holds<H: HeldRoutes + ?Sized>(
     Ok(events)
 }
 
+/// Codes differ in `group_id`: none of its received messages that wait for the
+/// human can be approved any more. The events to notify.
+///
+/// # Errors
+///
+/// The store's failure; the transaction rolls back.
+pub fn drop_received<H: HeldRoutes + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Vec<Json>, Failure> {
+    let mut events = Vec::new();
+    for item in host.held_items()? {
+        if item.group_id == group_id && item.direction == "in" {
+            events.extend(drop_hold(host, &item, "dropped", "")?);
+        }
+    }
+    Ok(events)
+}
+
 /// A knob of `settings` that is a whole number.
 fn knob(settings: &Settings, name: &str) -> i64 {
     settings.get(name).and_then(Value::as_i64).unwrap_or(0)

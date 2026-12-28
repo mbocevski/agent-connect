@@ -347,7 +347,13 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
 
     fn mark_delivered(&self, seq: i64, adapter: &str, names: &[String]) -> Result<bool, Failure> {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.tx(|tx| inbox::mark_delivered(tx, seq, adapter, &names))
+        self.node()?.transact(None, |t| {
+            let done = t.stored(|tx| inbox::mark_delivered(tx, seq, adapter, &names))?;
+            if !done {
+                super::holds::taken(t, seq, &names)?;
+            }
+            Ok(done)
+        })
     }
 
     fn flags(&self, key: &str) -> Result<Option<Json>, Failure> {

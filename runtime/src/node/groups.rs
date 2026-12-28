@@ -647,7 +647,12 @@ fn refusal(e: &agentconnect_core::Error) -> CoreRefusal {
 /// lock, and the start of its leave, in the route's transaction.
 impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_, '_, T, M> {
     fn drop_waiting(&self, group_id: &str) -> Result<(), GroupError> {
-        self.stored(|tx| super::deliveries::drop_waiting(self.t, tx, group_id, "sas_mismatch"))
+        const REASON: &str = "sas_mismatch";
+        self.stored(|tx| super::deliveries::drop_waiting(self.t, tx, group_id, REASON))?;
+        let host = super::holds::NodeHolds::because(self.t, REASON);
+        crate::held::drop_received(&host, group_id)
+            .map(drop)
+            .map_err(fresh_error)
     }
 
     fn joined_again(&self, group_id: &str) -> bool {

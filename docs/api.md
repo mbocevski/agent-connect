@@ -1634,7 +1634,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/sas/mismatch`
 
-Report that the short codes differ, or take the mismatch action of a run that never paired or of a stop after two warnings. Always accepted: the daemon leaves the group (SPEC 11.5). `run` names the run, when there is one.
+Report that the short codes differ, or take the mismatch action of a run that never paired or of a stop after two warnings. Always accepted: the daemon leaves the group (SPEC 11.5). In a group that has ended, it drops what still waits for your agent or for you. `run` names the run, when there is one.
 
 Needs the **human token**.
 

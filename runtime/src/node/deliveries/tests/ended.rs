@@ -280,3 +280,90 @@ async fn what_waits_in_a_group_that_ended_earlier_is_held() {
     wake(&node).await;
     assert_eq!(a.msg_ids(), ["m-1"]);
 }
+
+/// Codes that differ: nothing from the group can be approved from then on,
+/// neither what was held before nor what waited, also once the group is
+/// active again.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_approved_after_codes_that_differ() {
+    for asks in [true, false] {
+        let (_dir, node, group, _timer) = if asks { asks_for_verified() } else { opened() };
+        let hold = held(&node, &group, "m-1");
+        waits(&node, &group, &device(PEER, STAYS), "m-2", "{}");
+        let digest = crate::tokens::HumanDigest::for_tests("t");
+        let human = digest.admit("t").unwrap();
+        // The report is recorded before a hand-over is waited for.
+        tokio::select! {
+            told = node.sas_mismatch(&human, &group, None) => { told.unwrap(); }
+            () = settle() => {}
+        }
+        assert_eq!(listed(&node), serde_json::json!([]), "asks: {asks}");
+        let audited = "SELECT decision FROM audit WHERE msg_id = 'm-1' AND reason = 'sas_mismatch'";
+        assert_eq!(query(&node, audited), [[SqlValue::Text("dropped".into())]]);
+        for back in [false, true] {
+            if back {
+                write(
+                    &node,
+                    "UPDATE groups SET status = 'active', policy = '{}'",
+                    &[],
+                );
+            }
+            assert_eq!(refused(&node, &hold), "not_found", "back: {back}");
+            assert_eq!(state(&node, "m-1"), "dropped");
+            assert_eq!(state(&node, "m-2"), "dropped");
+        }
+    }
+}
+
+/// A message that the adapter had in hand as the group ended: once it has
+/// taken it, the human isn't asked about it any more. One that waited behind
+/// it stays theirs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_in_hand_as_the_group_ends_isnt_asked_about() {
+    let (_dir, node, group, _timer) = asks_for_verified();
+    waits(&node, &group, &device(PEER, STAYS), "m-1", "{}");
+    waits(&node, &group, &device(PEER, STAYS), "m-2", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    a.go.send_replace(false);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-1"], "in hand");
+    end(&node, &group, true).await;
+    let hold = hold_of(&node, "m-1");
+    a.go.send_replace(true);
+    settle().await;
+    wake(&node).await;
+    assert_eq!(state(&node, "m-1"), "done");
+    assert_eq!(refused(&node, &hold), "not_found");
+    let shown = listed(&node);
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+    assert_eq!(shown[0]["msg_id"], "m-2");
+    assert_eq!(a.msg_ids(), ["m-1"]);
+}
+
+/// Codes that differ, said once the group has ended: what still waits goes
+/// then, held or queued, and nothing starts to leave it.
+#[tokio::test(flavor = "current_thread")]
+async fn codes_that_differ_after_the_groups_end_drop_what_waits() {
+    for removed in [true, false] {
+        let (_dir, node, group, _timer) = opened();
+        let hold = held(&node, &group, "m-1");
+        waits(&node, &group, &device(PEER, STAYS), "m-2", "{}");
+        end(&node, &group, removed).await;
+        assert_eq!(state(&node, "m-1"), "held", "removed: {removed}");
+        assert_eq!(state(&node, "m-2"), "pending");
+        let status = query(&node, "SELECT status FROM groups");
+        let digest = crate::tokens::HumanDigest::for_tests("t");
+        let human = digest.admit("t").unwrap();
+        for _twice in 0..2 {
+            let told = node.sas_mismatch(&human, &group, None).await.unwrap();
+            assert_eq!(serde_json::Value::from(&told)["status"], "left");
+            assert_eq!(state(&node, "m-1"), "dropped");
+            assert_eq!(state(&node, "m-2"), "dropped");
+            assert_eq!(refused(&node, &hold), "not_found");
+            assert_eq!(query(&node, "SELECT status FROM groups"), status);
+        }
+        let unknown = node.sas_mismatch(&human, "bm8tc3VjaC1ncm91cA", None).await;
+        assert_eq!(unknown.unwrap_err().code, "not_found");
+    }
+}

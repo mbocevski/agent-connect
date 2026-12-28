@@ -3365,6 +3365,7 @@ The same holds when the receiver itself leaves the group or is removed while
 still waits for deliveries to open is held for its human in the same way, and
 what was held for approval stays held, for no longer than before. A message
 that the human didn't release MUST NOT be delivered because the group ended.
+After a SAS mismatch (§11.5) nothing can be released: what was held is dropped.
 
 ### 10.3 Loop guard
 

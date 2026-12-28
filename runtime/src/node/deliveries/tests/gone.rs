@@ -392,8 +392,8 @@ async fn a_message_of_a_device_that_is_there_is_checked_alone() {
 }
 
 /// One adapter has the message in hand when another finds that its device
-/// is gone. The first one's answer counts, and a release doesn't hand the
-/// message to it again.
+/// is gone. The first one's answer counts: once each of them has the message,
+/// the human isn't asked about it any more. The next one is theirs to release.
 #[tokio::test(flavor = "current_thread")]
 async fn an_adapter_that_had_the_message_in_hand_gets_it_once() {
     let (_dir, node, group, _timer) = verified_group();
@@ -412,11 +412,15 @@ async fn an_adapter_that_had_the_message_in_hand_gets_it_once() {
     assert_eq!(state(&node, "m-1"), "held");
     a.go.send_replace(true);
     settle().await;
-    let held = events(&node, "message_held");
-    assert_eq!(held.len(), 2);
-    for h in &held {
-        approve(&node, h["hold_id"].as_str().unwrap());
-    }
+    assert_eq!(events(&node, "message_held").len(), 2);
+    assert_eq!(state(&node, "m-1"), "done");
+    let waiting = "SELECT hold_id FROM held WHERE status = 'pending' AND msg_id = 'm-2'";
+    let rows = query(&node, waiting);
+    let [SqlValue::Text(hold)] = &rows[0][..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(a.msg_ids(), ["m-1"]);
+    approve(&node, hold);
     wake(&node).await;
     assert_eq!(a.msg_ids(), ["m-1", "m-2"]);
     assert_eq!(b.msg_ids(), ["m-1", "m-2"]);

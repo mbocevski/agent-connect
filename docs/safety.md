@@ -811,8 +811,7 @@ More are dropped, and `held_dropped` (`count`, `reason`) says how many.
 ### When the group ends
 
 When the daemon leaves a group or is removed from it, you still decide on the
-messages that wait for you, whoever ended it. An agent can't get rid of a held
-message by leaving.
+messages that wait for you, whoever ended it.
 
 - **A message that is held** stays held, until the time it had.
 - **A message that waited for the group to be verified** (`require_verified`)
@@ -830,6 +829,11 @@ message by leaving.
   the group.
 - **If you join the group again,** the messages stay held, and the group's rules
   as they are then decide what your agent gets.
+
+After you report that short codes differ, before the end or after it, nothing
+from the group can be approved: its held messages are dropped, and so is what
+your agent hasn't taken yet
+([groups.md](groups.md#after-a-short-code-mismatch)).
 
 In a group that asked for neither, a message that your agent hasn't taken yet
 goes to it as before.
