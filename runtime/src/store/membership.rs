@@ -65,6 +65,10 @@ pub struct Unconfirmed {
     /// The messages that were opened before this return and still wait here, by
     /// sender and `msg_id`: they say nothing for the group it is in now.
     pub older: BTreeSet<(String, String)>,
+    /// The identities whose short codes matched since, on a device that this
+    /// instance didn't try to remove.
+    #[serde(default)]
+    pub compared: BTreeSet<String>,
 }
 
 /// Whether the group isn't confirmed yet ([`set_unconfirmed`]).

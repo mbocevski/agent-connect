@@ -382,10 +382,9 @@ fn the_person_accounts_for_everybody_who_was_there() {
         // Nobody is out who is here, and nobody new counts.
         [&["ann"], &["bob", "cat"], &[], &["cat"], &["bob"]],
         [&["eve"], &[], &[], &[], &["ann", "bob", "cat"]],
-        // Who is to be removed is accounted for, and vouches for nobody else;
-        // not if it is only one of their devices.
+        // Who is to be removed is accounted for.
         [&["ann"], &[], &["cat", "bob", "bob-2"], &[], &[]],
-        [&["bob"], &[], &["bob"], &[], &["ann", "cat"]],
+        [&[], &[], &["bob", "bob-2"], &[], &["ann", "cat"]],
     ];
     for [compared, out, barred, absent, open] in cases {
         let mut c = back(&["me", "me-2", "ann", "bob", "bob-2", "cat"]);
@@ -406,4 +405,22 @@ fn the_person_accounts_for_everybody_who_was_there() {
     // In a group of two, the one who answered is enough.
     let c = back(&["me", "ann"]);
     assert!(c.view().unaccounted(&ids(&["ann"]), &ids(&[])).is_empty());
+}
+
+/// Codes compared on a device that this instance tried to remove say nothing,
+/// nor on one that such a one let in, or may have.
+#[test]
+fn no_code_of_a_barred_device_counts() {
+    let mut c = back(&["me", "me-2", "ann", "bob", "bob-2", "bob-3", "cat"]);
+    c.bars("bob");
+    c.let_in("bob-2", "ann");
+    c.let_in("bob-3", "bob");
+    c.members.push(member("bob-4"));
+    c.members.push(member("eve"));
+    let vouches = |d: &str| c.view().vouches(&member(d));
+    assert_eq!(["ann", "bob-2", "cat", "eve"].map(vouches), [true; 4]);
+    assert_eq!(
+        ["me", "me-2", "bob", "bob-3", "bob-4"].map(vouches),
+        [false; 5]
+    );
 }

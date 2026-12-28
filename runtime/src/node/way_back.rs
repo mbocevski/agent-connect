@@ -406,7 +406,7 @@ fn make(client: &Client<SqliteStore>, group_id: &str) -> agentconnect_core::Resu
     })
 }
 
-mod confirm;
+pub(super) mod confirm;
 mod welcome;
 
 pub(super) use confirm::{heard, settle as settle_unconfirmed};

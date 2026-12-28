@@ -20,6 +20,7 @@ use super::super::Node;
 use super::super::introductions::IntroHost;
 use super::super::listing::ListingPort;
 use super::super::tx::InTx;
+use super::super::way_back;
 use super::Caller;
 use super::Stop;
 use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
@@ -713,7 +714,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 if let (false, Some(instance)) = (verified, instance) {
                     let of = (identity, instance);
                     let found = t
-                        .stored(|tx| crate::store::admissions::distrust(tx, group_id, &mailbox, of))
+                        .stored(|tx| {
+                            way_back::confirm::not_compared(tx, group_id, identity)?;
+                            crate::store::admissions::distrust(tx, group_id, &mailbox, of)
+                        })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such device of this member"));
@@ -721,12 +725,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 } else if verified {
                     let run =
                         run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
+                    let mut with = None;
                     self.sas_on_route(t, group_id, |h, runs| {
-                        sas::confirm(human, h, runs, group_id, run, identity).map(|()| Json::Null)
+                        sas::confirm(human, h, runs, group_id, run, identity)?;
+                        with = Some(sas::compared(human, h, runs, group_id, run)?);
+                        Ok(Json::Null)
                     })?;
+                    if let Some(with) = with {
+                        way_back::confirm::compared(t, group_id, (identity, &with.instance))
+                            .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    }
                 } else {
                     let found = t
-                        .stored(|tx| crate::store::admissions::mismatch(tx, group_id, identity))
+                        .stored(|tx| {
+                            way_back::confirm::not_compared(tx, group_id, identity)?;
+                            crate::store::admissions::mismatch(tx, group_id, identity)
+                        })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such member"));

@@ -100,6 +100,15 @@ impl Return<'_> {
         self.admitted.let_in_by(&instance(member), &barred) != LetIn::No
     }
 
+    /// Whether a comparison of short codes with `member` says something for the
+    /// group: a person has that device in their hand, so it needn't have been
+    /// there before. Not one that this instance tried to remove, or that such a
+    /// one may have let in.
+    #[must_use]
+    pub fn vouches(&self, member: &MemberInfo) -> bool {
+        member.identity != self.me && !self.is_barred(member)
+    }
+
     /// How many identities have to be heard: by the stricter of the policy that
     /// was last confirmed and the one this instance had itself, which may have
     /// changes that nobody else saw.
@@ -175,7 +184,7 @@ impl Return<'_> {
     /// themselves; nobody: they may. It goes by who was there before, never by
     /// who is in the group now, since whoever let this instance back in chose
     /// that. `compared`: the identities whose short codes matched since this
-    /// return. `out`: those of whom the human says that they told them, outside
+    /// return, on a device that [`Self::vouches`]. `out`: those of whom the human says that they told them, outside
     /// the group, that they left it; that isn't taken for somebody who is here.
     /// A member with every device to be removed is accounted for by that.
     #[must_use]
@@ -190,22 +199,17 @@ impl Return<'_> {
             if *identity == self.me {
                 continue;
             }
-            let theirs = || {
-                let roster = self.last.roster.iter();
-                roster.filter(|k| k.member.identity == *identity)
-            };
             if compared.contains(identity) {
-                // Somebody else than who answered sees the same group: enough,
-                // unless they are to be removed.
-                let answered = *identity == self.last.answered_by.identity;
-                if !answered && !theirs().any(|k| k.barred) {
+                if *identity != self.last.answered_by.identity {
+                    // Somebody else than who answered sees the same group.
                     return BTreeSet::new();
                 }
                 continue;
             }
+            let mut theirs = (self.last.roster.iter()).filter(|k| k.member.identity == *identity);
             let here = self.members.iter().any(|m| m.identity == *identity);
             let left = out.contains(identity) && !here;
-            if !left && !theirs().all(|k| k.barred) {
+            if !left && !theirs.all(|k| k.barred) {
                 open.insert(identity.clone());
             }
         }

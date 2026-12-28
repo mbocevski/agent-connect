@@ -86,6 +86,44 @@ async fn a_code_from_before_the_return_is_refused() {
     assert!(w.texts(verified).contains(&cat));
 }
 
+/// Codes that matched after the return are kept for the person who confirms the
+/// group, until they take it back or the node returns again. Not those of a
+/// device that they had tried to remove.
+#[tokio::test]
+async fn matching_codes_are_kept_with_the_return() {
+    const COMPARED: &str =
+        "SELECT json_extract(value, '$.compared') FROM kv WHERE key LIKE 'unconfirmed/%'";
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    for barred in [false, true] {
+        let mut w = trip();
+        let cat = w.cat.client.instance().identity().to_owned();
+        if barred {
+            w.ruled_cat();
+            w.revokes(&cat, false);
+        }
+        w.missed();
+        w.returns();
+        let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+        let verify = |ok, run| {
+            let said = w
+                .node
+                .verify_member(&human, &w.group, &cat, ok, (run, None));
+            said.unwrap();
+        };
+        verify(true, Some(run.as_str()));
+        let kept = if barred {
+            "[]".to_owned()
+        } else {
+            format!("[\"{cat}\"]")
+        };
+        assert_eq!(w.texts(COMPARED), [kept], "barred: {barred}");
+        assert!(!w.is_confirmed(), "the person confirms it, not a code");
+        verify(false, None);
+        assert_eq!(w.texts(COMPARED), ["[]"]);
+    }
+}
+
 /// Once two people who were there before were heard, the group is confirmed. One
 /// alone isn't enough, however often.
 #[tokio::test]

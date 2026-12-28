@@ -58,6 +58,54 @@ pub(in crate::node) fn heard<T: Transport + 'static, M: Timer + 'static>(
     settle(t, group_id)
 }
 
+/// The person compared short codes with `identity`'s `instance` (hex), and they
+/// matched, after this return. It counts when the person confirms the group
+/// ([`Return::unaccounted`]).
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn compared<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    (identity, instance): (&str, &str),
+) -> Result<(), Failure> {
+    let Some(mut kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
+        return Ok(());
+    };
+    let Some(seen) = look(t, group_id)? else {
+        return settle(t, group_id);
+    };
+    let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
+    let me = t.node.me();
+    let back = seen.back(&me, &admitted);
+    let mut theirs = seen.members.iter();
+    let with = theirs.find(|m| m.identity == identity && m.instance_id_hex() == instance);
+    if with.is_some_and(|m| back.vouches(m)) && kept.compared.insert(identity.to_owned()) {
+        t.stored(|tx| membership::set_unconfirmed(tx, group_id, &kept))?;
+    }
+    Ok(())
+}
+
+/// The person takes back that the codes of `identity` matched.
+///
+/// # Errors
+///
+/// The store's.
+pub(in crate::node) fn not_compared(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<(), StorageError> {
+    let Some(mut kept) = membership::unconfirmed(tx, group_id)? else {
+        return Ok(());
+    };
+    if kept.compared.remove(identity) {
+        membership::set_unconfirmed(tx, group_id, &kept)?;
+    }
+    Ok(())
+}
+
 /// Confirms the group if enough speaks for it now.
 ///
 /// # Errors
