@@ -202,7 +202,9 @@ async def test_a_queue_that_never_ends_holds_the_run_for_a_minute(
     await a.wait(lambda: queue.ended)
     await advance(APP_HOLD_SECS / 2)
     assert not queue.sent
-    await advance(APP_HOLD_SECS / 2 + 1)
+    # The hold counts from the first time the node looks at what it holds,
+    # which may be after the clock has moved: move it until the hold is over.
+    await advance_until(advance, 5, lambda: bool(queue.sent))
     await both_done(gid, (a, run_a), (b, run_b))
 
 
