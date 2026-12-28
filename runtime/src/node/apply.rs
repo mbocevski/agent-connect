@@ -490,6 +490,20 @@ enum DaemonOnly {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
+    /// Whether the group is active, read in the transaction.
+    fn group_active(&self) -> Result<bool, Failure> {
+        let group = self
+            .t
+            .stored(|tx| crate::store::groups::get(tx, self.group_id))?;
+        Ok(group.is_some_and(|g| g.status == "active"))
+    }
+
+    /// The message recorded dropped, and nothing else of it.
+    fn dropped(&self) -> Result<String, Failure> {
+        self.record("dropped", None, None)?;
+        Ok("dropped".into())
+    }
+
     /// The group's safety settings, read in the transaction.
     fn settings(&self) -> Result<Settings, Failure> {
         let tx = self.t.lend();
@@ -786,7 +800,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.apply("receive", &env, false, body)
     }
 
-    /// A message's effects (`_effects`) in one transaction (`_apply`).
+    /// A message's effects (`_effects`) in one transaction (`_apply`). The
+    /// group may have ended since the caller looked, on another thread: then
+    /// the message is recorded dropped, as [`Node::apply_dropped`] does.
     pub(super) fn apply_effects(
         &self,
         path: &str,
@@ -796,20 +812,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<String, Failure> {
         let size = super::event::plaintext(event).len();
         self.apply(path, env, from_relay, |applying| {
-            run_to_end(effects::effects(applying, env, event, size))
+            match applying.group_active() {
+                Ok(true) => run_to_end(effects::effects(applying, env, event, size)),
+                Ok(false) => Some(applying.dropped()),
+                Err(failure) => Some(Err(failure)),
+            }
         })
     }
 
     /// A message whose group is no longer active: recorded dropped, in its
     /// own transaction (`_finish`'s `dropped`).
     pub(super) fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure> {
-        self.apply(path, env, false, |applying| {
-            Some(
-                applying
-                    .record("dropped", None, None)
-                    .map(|()| "dropped".to_owned()),
-            )
-        })
+        self.apply(path, env, false, |applying| Some(applying.dropped()))
     }
 }
 

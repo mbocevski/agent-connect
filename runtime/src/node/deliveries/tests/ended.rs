@@ -367,3 +367,81 @@ async fn codes_that_differ_after_the_groups_end_drop_what_waits() {
         assert_eq!(unknown.unwrap_err().code, "not_found");
     }
 }
+
+/// A message of the peer's that the core has opened, as its envelope and its
+/// event.
+fn arrives(group: &str, msg_id: &str) -> (serde_json::Value, serde_json::Value) {
+    let instance = "00000000000000aa";
+    let inner = serde_json::json!({
+        "v": 0, "seq": 1, "sender": PEER, "instance_id": instance, "to": ["*"],
+        "hop": 0, "origin": "human", "kind": "a2a.message",
+        "body": {"message": {"messageId": msg_id, "role": "ROLE_USER", "parts": [{"text": "hi"}]}},
+    });
+    let env = serde_json::json!({
+        "v": 0, "kind": "application", "group_id": group, "epoch": 0,
+        "msg_id": msg_id, "sender": "mb-peer", "ct": "AA",
+    });
+    let event = serde_json::json!({
+        "type": "application", "epoch": 0,
+        "plaintext": agentconnect_core::encoding::b64(inner.to_string().as_bytes()),
+        "sender": {"identity": PEER, "instance_id_hex": instance, "mailbox_id": "mb-peer"},
+    });
+    (env, event)
+}
+
+/// The human reports that short codes differ. The leave it starts isn't
+/// waited for.
+async fn codes_differ(node: &Arc<Native>, group: &str) {
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    tokio::select! {
+        told = node.sas_mismatch(&human, group, None) => { told.unwrap(); }
+        () = settle() => {}
+    }
+}
+
+/// A message that couldn't be saved is tried again. Once the group has ended
+/// meanwhile, nobody gets it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_saved_only_after_the_groups_end_is_dropped() {
+    for ends in ["codes differ", "removed", "left"] {
+        let (_dir, node, group, _timer) = opened();
+        let (env, event) = arrives(&group, "m-late");
+        write(
+            &node,
+            "CREATE TRIGGER full BEFORE INSERT ON inbox BEGIN SELECT RAISE(ABORT, 'full'); END",
+            &[],
+        );
+        crate::receive::finish(&*node, &env, &event, false, "receive")
+            .await
+            .unwrap_err();
+        write(&node, "DROP TRIGGER full", &[]);
+        assert_eq!(number(&node, "SELECT count(*) FROM inbox"), 0);
+        match ends {
+            "codes differ" => codes_differ(&node, &group).await,
+            ends => end(&node, &group, ends == "removed").await,
+        }
+        crate::receive::finish(&*node, &env, &event, false, "receive")
+            .await
+            .unwrap();
+        assert_eq!(state(&node, "m-late"), "dropped", "{ends}");
+    }
+}
+
+/// The group ends on another thread after the message's step found it active:
+/// the step sees it in its own transaction, and nobody gets the message.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_whose_group_ends_as_it_is_saved_is_dropped() {
+    for ends in ["codes differ", "removed", "left"] {
+        let (_dir, node, group, _timer) = opened();
+        let (env, event) = arrives(&group, "m-late");
+        match ends {
+            "codes differ" => codes_differ(&node, &group).await,
+            ends => end(&node, &group, ends == "removed").await,
+        }
+        let applied = node.apply_effects("receive", &env, &event, true);
+        assert_eq!(applied.unwrap(), "dropped", "{ends}");
+        assert_eq!(state(&node, "m-late"), "dropped", "{ends}");
+        assert_eq!(listed(&node).as_array().unwrap().len(), 0, "{ends}");
+    }
+}
