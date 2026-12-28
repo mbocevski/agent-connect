@@ -144,8 +144,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         invite_id: Option<&str>,
     ) -> Result<(), Failure> {
+        let mut back = false;
         if let Some(group) = t.stored(|tx| groups::get(tx, group_id))? {
-            let back = self.core_came_back(group_id)?;
+            // Only a join has an invite.
+            back = invite_id.is_none() && self.core_came_back(group_id)?;
             if group.status != "active" {
                 if back {
                     return Ok(());
@@ -198,7 +200,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             )]);
             t.emit(Some(group_id), "out_of_sync", None, &data)?;
         }
-        t.stored(|tx| store::kv::set(tx, &format!("{MEMBERS_UNTOLD}/{group_id}"), "1"))?;
+        if !back {
+            // After a return they are still the ones that the human knows.
+            t.stored(|tx| store::kv::set(tx, &format!("{MEMBERS_UNTOLD}/{group_id}"), "1"))?;
+        }
         let others = t.stored(|tx| welcome::other_rejoins(tx, group_id, invite_id))?;
         if !others.is_empty() {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;

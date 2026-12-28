@@ -464,6 +464,8 @@ async fn a_return_that_fails_leaves_the_group_unconfirmed() {
         let unconfirmed = "SELECT COUNT(*) FROM kv WHERE key LIKE 'unconfirmed/%'";
         assert_eq!(w.texts(unconfirmed), ["1"], "{what}");
         assert_eq!(kept(&w), before, "{what}");
+        let untold = "SELECT key FROM kv WHERE key LIKE 'members_untold/%'";
+        assert_eq!(w.texts(untold), Vec::<String>::new(), "{what}");
         assert_eq!(of("admissions_confirmed", &w), known, "{what}");
         let verified = format!("SELECT SUM(verified) FROM members WHERE group_id = '{id}'");
         assert_eq!(w.texts(&verified), ["0"], "{what}");
@@ -479,6 +481,49 @@ async fn a_return_that_fails_leaves_the_group_unconfirmed() {
         assert_eq!(w.texts(unconfirmed), ["0"], "{what}");
         assert!(w.held(), "{what}");
         assert_eq!(w.abandons(&cat), Ok(()), "{what}");
+    }
+}
+
+/// Not even the failure can be recorded: the entry stays, and nothing takes the
+/// group for a confirmed one meanwhile. Once the store works again, the failure
+/// is recorded.
+#[tokio::test]
+async fn a_failed_return_that_cant_be_recorded_is_tried_again() {
+    let unconfirmed = "SELECT COUNT(*) FROM kv WHERE key LIKE 'unconfirmed/%'";
+    for revoked_before in [true, false] {
+        let mut w = trip();
+        let (cat, welcome) = w.answered_without_cat();
+        if revoked_before {
+            w.revokes(&cat, false);
+        }
+        let points = w.node.failpoints_for_tests();
+        points.arm("welcome.in_tx", Action::Error, 1).unwrap();
+        w.node.route_env(&welcome).await.unwrap_err();
+        write(
+            &w.node,
+            "CREATE TRIGGER no_mark BEFORE INSERT ON kv WHEN NEW.key LIKE 'unconfirmed/%' \
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        );
+        let entry = w.node.journal_pending().unwrap().remove(0);
+        assert!(!crate::journal::fail_entry_bare(&w.node, &entry).await);
+        assert_eq!(w.node.journal_pending().unwrap().len(), 1);
+        let group = w.texts("SELECT status || ' ' || out_of_sync_reason FROM groups");
+        assert_eq!(group, ["active queue_overflow"]);
+        assert_eq!(w.texts(unconfirmed), ["0"]);
+        if !revoked_before {
+            w.revokes(&cat, false);
+        }
+        assert!(w.held(), "revoked before: {revoked_before}");
+
+        write(&w.node, "DROP TRIGGER no_mark");
+        w.node.replay_journal().await.unwrap();
+        assert_eq!(w.node.journal_pending().unwrap().len(), 0);
+        assert_eq!(w.texts(unconfirmed), ["1"]);
+        assert!(w.held(), "revoked before: {revoked_before}");
+        w.back_in_the_real_group();
+        assert_eq!(w.texts(unconfirmed), ["0"]);
+        assert!(w.held(), "revoked before: {revoked_before}");
+        assert_eq!(w.texts(QUEUED).len(), 1);
     }
 }
 
