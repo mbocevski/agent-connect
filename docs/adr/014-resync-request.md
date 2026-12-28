@@ -777,6 +777,11 @@ Some of what stays is looked at again, as after any commit:
 - **A connection that a rule made** goes on with its time limit. One that was
   revoked stays held, and its removal is queued again. One whose peer is gone has
   ended, and the human is told.
+  **Not while the group is unconfirmed:** a member may be missing there only
+  because the group is a false copy. Until the group is confirmed, nothing that the
+  human decided ends for good, and the removal waits like the agent's messages.
+  This has to hold before any release lets an instance come back; the runtime
+  doesn't do it yet.
 - **Introductions** by a member who is gone are void.
 - **Votes for a new owner** stay while they count. The human is told of one of
   theirs that no longer does, unless the group has another owner by now.
