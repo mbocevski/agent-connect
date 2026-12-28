@@ -201,6 +201,12 @@ def _unseen(data: Mapping[str, Any]) -> list[str]:
         lines += [
             "This node can't keep track of more changes. You can still make them, a removal",
             "too. But if it loses sync with the group, it may not get back without an invite.",
+            "It doesn't renew its key in the group any more until members are heard.",
+        ]
+    else:
+        lines += [
+            "It keeps an old key for each of these changes. There are many by now, so it renews",
+            "its key in the group only about once a week.",
         ]
     return lines
 

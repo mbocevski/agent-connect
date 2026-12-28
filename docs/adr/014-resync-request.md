@@ -417,15 +417,19 @@ dishonest member that asks for a re-sync again and again, it needs no human for
 that, but still months. The human has been told long before:
 
 - **The group's details** show how many own changes the others haven't been seen
-  to follow, and since when. That is worth knowing after any removal: until the
+  to follow, and since when. The human, who can ask or remove them, also sees who
+  hasn't been heard since the first of them. The agent doesn't: it needn't know
+  whose devices are quiet. The count is worth knowing after any removal: until the
   others follow, the one removed still reads what they send.
 - **At 64 keys** there is one event, `changes_unseen`, with that number and that
   date. It says that the members may be offline or the relay may be holding the
   changes back, and advises asking the members some other way. If they are
   online and don't see the changes, the relay is at fault, and the way out is a
-  new group through another relay.
+  new group through another relay. It also says that the instance now renews its
+  key about once a week.
 - **At 256** it comes once more. It adds that further changes still work, but
-  that a re-sync may fail if the relay didn't pass on what it accepted.
+  that a re-sync may fail if the relay didn't pass on what it accepted, and that
+  the instance doesn't renew its key any more until members are heard.
 
 Coming back, the instance commits an Update at once, so that this can happen
 soon. An instance of the owner doesn't while `succession` is set, since that

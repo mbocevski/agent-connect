@@ -3029,7 +3029,11 @@ impl Group {
     ///
     /// A storage error.
     pub fn changes_unseen<S: Store>(&self, client: &Client<S>) -> Result<Option<ChangesUnseen>> {
-        Ok(self.kept_leaf_keys(client)?.and_then(|k| k.unseen()))
+        let Some(kept) = self.kept_leaf_keys(client)? else {
+            return Ok(None);
+        };
+        let me = self.member_info(self.mls.own_leaf_index())?;
+        Ok(kept.unseen(&me, &self.members()?))
     }
 
     /// Opens an HPKE box sealed to one of the leaves of

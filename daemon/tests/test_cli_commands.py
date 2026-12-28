@@ -155,7 +155,11 @@ class Fake:
         monkeypatch.setattr(cli_support, "pause", self.pauses.append)
 
     def run(self, *args: str, input: str | None = None) -> Any:
-        return runner.invoke(cli.app, list(args), input=input)
+        """The command's result. A crash is the test's failure, not an exit code."""
+        result = runner.invoke(cli.app, list(args), input=input)
+        if result.exception is not None and not isinstance(result.exception, SystemExit):
+            raise result.exception
+        return result
 
     def json(self, *args: str, input: str | None = None) -> Any:
         result = self.run(*args, "--json", input=input)
@@ -1817,25 +1821,56 @@ def test_events_say_what_unseen_changes_may_mean_and_what_to_do(fake: Fake) -> N
     assert "This node can't tell which" in text
     assert "If you removed someone, they may still be able to read" in text
     assert "Ask the others another way" in text
+    assert "renews its key in the group only about once a week" in text
     assert "can't keep track" not in text
     full, _ = shown_event(fake, "changes_unseen", {**data, "at_limit": True})
-    assert full[1 : len(lines)] == lines[1:]
-    assert "can't keep track of more changes" in full[len(lines)]
+    at_limit = " ".join(line.strip() for line in full[1:])
+    assert "start a new group through another relay" in at_limit
+    assert "can't keep track of more changes" in at_limit
+    assert "doesn't renew its key in the group any more until members are heard" in at_limit
+    assert "once a week" not in at_limit
 
 
 def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
     sas_routes(fake)
     shown = fake.routes[f"GET /v0/groups/{GID}"]
     assert "Unseen" not in fake.run("groups", "show", GID).stdout
-    unseen = {"changes": 2, "since": 1_800_000_000}
+    silent = [{"identity": BOB, "instance_id": "0a"}]
+    unseen = {"changes": 2, "since": 1_800_000_000, "not_heard": silent}
     fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
-    text = " ".join(fake.run("groups", "show", GID).stdout.split())
+    text = " ".join(fake.run("groups", "show", GID, "--human").stdout.split())
     assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC, counting the key" in text
+    assert fake.calls[-1][0] is True  # the human token
     assert "They may have had nothing to send since" in text
     assert "someone you removed may still be able to read" in text
-    out = fake.json("groups", "show", GID)[1]
+    assert f"Not heard since then: {BOB} instance 0a" in text
+    out = fake.json("groups", "show", GID, "--human")[1]
     assert out["changes_unseen"] == unseen
     assert conforms(out, SCHEMAS["groups show"])
+    # After a return nobody may be left to name, and the changes still count.
+    fake.routes[f"GET /v0/groups/{GID}"] = {
+        **shown,
+        "changes_unseen": {**unseen, "not_heard": []},
+    }
+    text = fake.run("groups", "show", GID, "--human").stdout
+    assert "Unseen" in text
+    assert "Not heard" not in text
+
+
+def test_groups_show_names_the_silent_only_to_the_human(fake: Fake) -> None:
+    sas_routes(fake)
+    shown = fake.routes[f"GET /v0/groups/{GID}"]
+    # What the daemon answers with the agent's token.
+    unseen = {"changes": 2, "since": 1_800_000_000}
+    fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
+    result = fake.run("groups", "show", GID)
+    assert result.exit_code == 0
+    text = " ".join(result.stdout.split())
+    assert "Unseen 2 change(s)" in text
+    assert "Pending approvals" in text  # and what comes after it
+    assert "Not heard" not in text
+    assert f"`agentconnect groups show {GID} --human` names who hasn't been heard" in text
+    assert conforms(fake.json("groups", "show", GID)[1], SCHEMAS["groups show"])
 
 
 def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
