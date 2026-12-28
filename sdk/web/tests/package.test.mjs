@@ -35,6 +35,7 @@ const FILES = [
   "dist/index.js",
   "dist/routes.gen.d.ts",
   "dist/routes.gen.js",
+  "dist/runtime/calls.js",
   "dist/runtime/supervisor.js",
   "dist/runtime/worker.js",
   "dist/wasm/agentconnect_runtime_wasm.js",
@@ -69,18 +70,19 @@ test("an application can import the package and its worker, nothing else", () =>
   assert.ok(!JSON.stringify(manifest.exports).includes("wasm"));
 });
 
-// The names that an application gets from each of the two.
-const NAMES = { "dist/index.js": [], "dist/worker.js": [] };
+test("the package exports the listed names and no others", async () => {
+  assert.deepEqual(Object.keys(await import(`${root}/dist/index.js`)).sort(), ["AgentConnectError", "openMember"]);
+});
 
-for (const [file, names] of Object.entries(NAMES)) {
-  test(`${file} exports the listed names and no others`, async () => {
-    assert.deepEqual(Object.keys(await import(`${root}/${file}`)).sort(), names);
-  });
-}
+// It can't be loaded here: it starts at once, and only in a worker.
+test("its worker exports nothing", () => {
+  assert.match(text("dist/worker.d.ts"), /^export \{\};\s*$/);
+});
 
-test("the types that an application sees show nothing of the bindings", () => {
+// The types of the runtime's scripts and of its routes aren't in the package.
+test("the types that an application sees need no other file", () => {
   for (const file of ["dist/index.d.ts", "dist/worker.d.ts"]) {
-    assert.doesNotMatch(text(file), /["'][^"']*\/wasm\//, file);
+    assert.doesNotMatch(text(file), /\bimport\b|\bfrom\s*["']/, file);
   }
 });
 

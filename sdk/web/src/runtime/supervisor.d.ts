@@ -19,8 +19,8 @@ export type State =
   | { state: "running"; why: "no_codes"; help: string }
   | { state: "starting" }
   | { state: "starting"; why: "slow"; help: string }
-  | { state: "restarting"; why: Why; inMs: number }
-  | { state: "gave_up"; why: Why; help: string };
+  | { state: "restarting"; why: Exclude<Why, "slow">; inMs: number }
+  | { state: "gave_up"; why: Exclude<Why, "slow">; help: string };
 
 export type Call = (name: string, ...args: unknown[]) => Promise<unknown>;
 
@@ -57,5 +57,5 @@ export class Supervisor {
   });
   call(name: string, ...args: unknown[]): Promise<unknown>;
   restart(): void;
-  stop(): void;
+  stop(): Promise<void>;
 }
