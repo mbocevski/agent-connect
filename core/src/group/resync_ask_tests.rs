@@ -169,6 +169,33 @@ fn whoever_joins_an_unconfirmed_group_says_nothing_about_the_others() {
     assert_eq!(w.kept(2), 0);
 }
 
+/// Who comes and goes meanwhile leaves nothing behind in the record of the
+/// leaf keys, which each commit writes again.
+#[test]
+fn a_device_that_came_and_went_is_forgotten_in_an_unconfirmed_group() {
+    let mut w = group_of("came-and-went", 3);
+    fall_behind(&mut w, 2);
+    let_in(&mut w, 2, 0, "k");
+    // Who adds and removes them stays, and stays noted.
+    w.hear(2, 0);
+    let size = |w: &World| {
+        let kept = records::kept_leaf_keys(w.cs[2].store(), w.gs[2].group_id());
+        kept.unwrap().to_bytes().unwrap().len()
+    };
+    let before = size(&w);
+    for n in 0..2 {
+        let out = w.add_unseen(&format!("visitor-{n}"));
+        w.gs[2].process(&w.cs[2], &out.commit).unwrap();
+        assert!(size(&w) > before, "noted while it is there");
+        let members = w.gs[0].members().unwrap();
+        let new = members.iter().max_by_key(|m| m.leaf_index).unwrap();
+        let out = w.gs[0].remove(&w.cs[0], &new.identity).unwrap();
+        w.accept_alone(0, &out);
+        w.gs[2].process(&w.cs[2], &out.commit).unwrap();
+        assert_eq!(size(&w), before);
+    }
+}
+
 fn first(w: &World, i: usize) -> Option<u64> {
     keys::first(w.cs[i].store(), w.gs[i].group_id()).unwrap()
 }
