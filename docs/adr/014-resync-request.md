@@ -423,9 +423,11 @@ that, but still months. The human has been told long before:
   date. It says that the members may be offline or the relay may be holding the
   changes back, and advises asking the members some other way. If they are
   online and don't see the changes, the relay is at fault, and the way out is a
-  new group through another relay.
+  new group through another relay. It also says that the instance now renews its
+  key about once a week.
 - **At 256** it comes once more. It adds that further changes still work, but
-  that a re-sync may fail if the relay didn't pass on what it accepted.
+  that a re-sync may fail if the relay didn't pass on what it accepted, and that
+  the instance doesn't renew its key any more until members are heard.
 
 Coming back, the instance commits an Update at once, so that this can happen
 soon. An instance of the owner doesn't while `succession` is set, since that

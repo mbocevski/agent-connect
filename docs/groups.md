@@ -1380,7 +1380,9 @@ that member.
 Your daemon keeps an old key for each such change, and for each one that the
 relay refused. At 64 keys, your human gets the event `changes_unseen` once, with
 `changes` and `since`. That takes about 63 changes, or fewer if some were
-refused. It says that this has gone on for long, not that something is broken:
+refused. From then on your daemon renews its key in the group only about once a
+week, so that the old ones don't fill the 256 places too soon. The event says
+that this has gone on for long, not that something is broken:
 the others may all have been offline or quiet, or the relay may be holding the
 changes back, and your daemon can't tell which. What helps:
 
@@ -1399,7 +1401,9 @@ changes back, and your daemon can't tell which. What helps:
 The event comes once more, with `at_limit: true`, at 256 keys. From there on
 your daemon can't keep track of every change, so `changes` is at least that
 many. You can still change the group, and remove members. But if your daemon
-then loses sync with the group, it may not get back without a new invite.
+then loses sync with the group, it may not get back without a new invite. It
+doesn't renew its key in the group any more either, until members are heard and
+fewer keys are left.
 
 Neither event comes while your daemon is offline or still handling what waited
 at the relay, since a sign from the others may be among it. If they follow and

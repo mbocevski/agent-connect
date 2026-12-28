@@ -1817,10 +1817,14 @@ def test_events_say_what_unseen_changes_may_mean_and_what_to_do(fake: Fake) -> N
     assert "This node can't tell which" in text
     assert "If you removed someone, they may still be able to read" in text
     assert "Ask the others another way" in text
+    assert "renews its key in the group only about once a week" in text
     assert "can't keep track" not in text
     full, _ = shown_event(fake, "changes_unseen", {**data, "at_limit": True})
-    assert full[1 : len(lines)] == lines[1:]
-    assert "can't keep track of more changes" in full[len(lines)]
+    at_limit = " ".join(line.strip() for line in full[1:])
+    assert "start a new group through another relay" in at_limit
+    assert "can't keep track of more changes" in at_limit
+    assert "doesn't renew its key in the group any more until members are heard" in at_limit
+    assert "once a week" not in at_limit
 
 
 def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:

@@ -4,11 +4,11 @@
 //! A relay can accept a commit and pass it on to nobody, and members that are
 //! offline look the same. So the group's details always show how many own
 //! changes there are and since when, and the event comes twice at most for
-//! each stretch of silence: at [`MANY`] leaf keys, and at
+//! each stretch of silence: at [`QUIET_AT_KEYS`] leaf keys, and at
 //! [`MAX_LEAVES`], from where on the core no longer keeps every key.
 
 use agentconnect_core::ChangesUnseen;
-use agentconnect_core::group::Group;
+use agentconnect_core::group::{Group, QUIET_AT_KEYS};
 use agentconnect_core::resync::MAX_LEAVES;
 
 use super::group_timer::AGAIN_SECS;
@@ -20,8 +20,6 @@ use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::store::kv;
 
-/// From how many leaf keys on, the current one included, the human is told.
-const MANY: usize = 64;
 /// The event.
 const EVENT: &str = "changes_unseen";
 
@@ -55,7 +53,7 @@ pub(super) fn tell<T: Transport + 'static, M: Timer + 'static>(
         .flatten(); // nothing to tell either while a leave or a removal is applied
     let key = format!("changes-unseen/{group_id}");
     let told = t.stored(|tx| kv::get(tx, &key))?;
-    let Some(unseen) = unseen.filter(|u| u.leaf_keys >= MANY) else {
+    let Some(unseen) = unseen.filter(|u| u.leaf_keys >= QUIET_AT_KEYS) else {
         // The others followed most changes. An early one may be left if a
         // member that was there then is silent for good.
         if told.is_some() {
@@ -66,7 +64,7 @@ pub(super) fn tell<T: Transport + 'static, M: Timer + 'static>(
     let at_limit = unseen.leaf_keys >= MAX_LEAVES;
     // The first unseen change stays the same until the others follow it.
     let of = |limit| format!("{}/{limit}", unseen.first_epoch);
-    let (many, full) = (of(MANY), of(MAX_LEAVES));
+    let (many, full) = (of(QUIET_AT_KEYS), of(MAX_LEAVES));
     if told.is_some_and(|told| told == full || (told == many && !at_limit)) {
         return Ok(None);
     }

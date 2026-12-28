@@ -95,8 +95,8 @@ async fn it_is_told_once_until_the_others_follow() {
     assert_eq!(shown(&node, &group).await, Value::Null);
 
     // With the current one, 63 keys.
-    let mut commits = change(&node, &group, MANY - 2);
-    let quiet = json!({"changes": MANY - 2, "since": since});
+    let mut commits = change(&node, &group, QUIET_AT_KEYS - 2);
+    let quiet = json!({"changes": QUIET_AT_KEYS - 2, "since": since});
     assert_eq!(shown(&node, &group).await, quiet);
     assert_eq!(look(), None);
     commits.extend(change(&node, &group, 1));
@@ -107,7 +107,7 @@ async fn it_is_told_once_until_the_others_follow() {
     for _ in 0..2 {
         node.group_timer_step(&mut revoke).await.unwrap();
     }
-    let first = json!({"changes": MANY - 1, "since": since, "at_limit": false});
+    let first = json!({"changes": QUIET_AT_KEYS - 1, "since": since, "at_limit": false});
     assert_eq!(events(&node), std::slice::from_ref(&first));
     // Nor is it told at the lower number once it was at the limit.
     let key = format!("changes-unseen/{group}");
@@ -132,7 +132,7 @@ async fn it_is_told_once_until_the_others_follow() {
     assert_eq!(shown(&node, &group).await, Value::Null);
     // Forgotten also if a change of before is left, whose epoch it names.
     assert_eq!((look(), mark()), (None, None));
-    change(&node, &group, MANY - 1);
+    change(&node, &group, QUIET_AT_KEYS - 1);
     assert_eq!(look(), None);
     assert_eq!(events(&node), [first.clone(), first]);
     node.stop().await;
