@@ -230,6 +230,62 @@ async fn a_connection_ends_if_its_peer_is_gone() {
     }
 }
 
+/// So has one whose own device is gone, while the member stays with another.
+#[tokio::test]
+async fn a_connection_ends_if_only_its_device_is_gone() {
+    for stays in [false, true] {
+        let mut w = trip();
+        let cat = w.ruled_cat();
+        if !stays {
+            // It brought in a device that is gone after the return.
+            write(
+                &w.node,
+                &format!(
+                    "UPDATE members SET instances = json_insert(instances, '$[#]', \
+                     json('{{\"instance_id\": \"gone\", \"mailbox_id\": \"mb-gone\"}}')) \
+                     WHERE identity = '{cat}'"
+                ),
+            );
+            write(
+                &w.node,
+                "UPDATE auto_connections SET mailbox_id = 'mb-gone'",
+            );
+        }
+        w.missed();
+        w.returns();
+        let live = i32::from(stays);
+        assert_eq!(w.texts(CONNECTIONS), [format!("- {ENDS} {live}")]);
+        let told = if stays {
+            vec![]
+        } else {
+            vec!["auto_connection_ended"]
+        };
+        assert_eq!(w.texts(TOLD), told);
+    }
+}
+
+/// A short-code run under way ends: its code would be of the old epoch.
+#[tokio::test]
+async fn a_short_code_run_ends() {
+    let mut w = trip();
+    let proof = crate::tokens::HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let cat = w.cat.client.instance().identity().to_owned();
+    let view = w.node.sas_start(&human, &w.group, &cat, None, false);
+    let run = Value::from(&view.unwrap())["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let state = |w: &Trip| {
+        let view = Value::from(&w.node.sas_run(&human, &w.group, &run).unwrap());
+        (view["state"].clone(), view["reason"].clone())
+    };
+    w.missed();
+    assert_ne!(state(&w).0, "aborted");
+    w.returns();
+    assert_eq!(state(&w), (json!("aborted"), json!("epoch_changed")));
+}
+
 /// The instance that the connection brought in is another by now: what is
 /// removed is what is there of it, never an instance the person let in.
 #[tokio::test]
