@@ -77,7 +77,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!check) writeFileSync(out, text);
   else if (readFileSync(out, "utf8") !== text) {
     console.error(
-      "sdk/web: src/routes.gen.ts isn't what the runtime's routes give. Run `npm run routes` in sdk/web, then look at what changed for the package's code.",
+      "sdk/web: src/routes.gen.ts isn't what the runtime's routes give. Run `npm --prefix sdk/web run routes`, commit the file, then look at what changed for the package's code.",
     );
     process.exit(1);
   }

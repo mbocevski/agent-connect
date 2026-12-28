@@ -399,6 +399,17 @@ appear on their own; a new route, config key or `--json` shape needs its entry
 in the table named above, and tests fail until it has one. The generator is
 `scripts/gen_reference.py`.
 
+The browser package has the routes' types in a generated file too,
+`sdk/web/src/routes.gen.ts`. If your change touches `routes.json` or the list
+of a browser member's routes, also run this, and commit the result:
+
+```sh
+npm --prefix sdk/web run routes
+```
+
+`just web` (CI's `quick-checks`, step `web package`) fails with that
+instruction while the file is stale. It needs Node, but no build of the module.
+
 ## Tests
 
 | Command | Tier |
