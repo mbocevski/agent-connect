@@ -1,0 +1,1 @@
+- Joining a group again now ends short codes that were still open. Compare codes again after a rejoin.

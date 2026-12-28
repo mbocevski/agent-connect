@@ -56,6 +56,20 @@ pub fn drop_confirmed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErro
     tx.execute(sql, &[t(group_id)]).map(drop)
 }
 
+/// Nobody counts as verified in the group any more, and nothing says who did.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| {
+        drop_confirmed(tx, group_id)?;
+        tx.execute("DELETE FROM admissions WHERE group_id = ?", &[t(group_id)])?;
+        let sql = "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?";
+        tx.execute(sql, &[t(group_id)]).map(drop)
+    })
+}
+
 /// The group's admissions.
 ///
 /// # Errors

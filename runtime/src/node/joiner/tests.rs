@@ -2066,6 +2066,162 @@ async fn an_old_memberships_traffic_doesnt_get_in_a_rejoins_way() {
     assert_eq!(events(&w.node, "relay_misbehaviour").len(), 0);
 }
 
+/// A rejoin ends the comparisons in the group: "same" is refused for a code
+/// from before, and the member isn't verified until codes are compared again.
+#[tokio::test]
+async fn a_code_from_before_a_rejoin_is_refused() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let client = inviter(&w, "dan").client;
+    let theirs = ann.invite();
+    let request = client.create_join_request(theirs.secret(), "Dan").unwrap();
+    let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+    let verified = ann
+        .client
+        .verify_join_request(&request, &theirs, &request.mailbox_id)
+        .unwrap();
+    let out = ann
+        .group
+        .add_member(&ann.client, &verified, &theirs, true)
+        .unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let meta = agentconnect_core::InviteMeta::expected(theirs.secret().id(), "Trip", "Plan");
+    let group = client
+        .join_from_wrapped_welcome(theirs.secret(), &meta, &out.welcome.unwrap())
+        .unwrap();
+    let mut dan = Inviter { client, group };
+    let mut policy = ann.group.policy().unwrap();
+    policy.invite = agentconnect_core::policy::InvitePermission::Members;
+    let out = ann.group.set_policy(&ann.client, &policy).unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    dan.group.process(&dan.client, &out.commit).unwrap();
+    for _ in 0..3 {
+        ann.commit("missed");
+    }
+    in_the_group_once(&w, &mut ann, "out_of_sync");
+
+    let proof = crate::tokens::HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let (id, who) = (ann.group_id(), ann.client.instance());
+    let shows =
+        |which: &str| crate::node::sas::tests::shows_a_code(&w.node, &id, &human, who, which);
+    let run = shows("before");
+    let invite = rejoins(&w, &dan);
+    let known = [&dan, &ann].map(|i| i.client.instance().identity());
+    let target = json!({"group_id": id, "created_by": known[1], "roster": known});
+    let key = format!(
+        "{}/{}",
+        crate::invites::REJOIN_KEY,
+        invite.secret().id_b64()
+    );
+    w.node
+        .tx(|tx| crate::store::kv::set(tx, &key, &target.to_string()))
+        .unwrap();
+    let wrapped = dan.welcome(&w, &invite);
+    take(&w, &deliver(&dan.env("w-1", &wrapped)));
+    let epoch = i64::try_from(dan.group.epoch()).unwrap();
+    assert_eq!(status_of(&w, &id), ("active".to_owned(), 0, epoch));
+
+    let ann = who.identity();
+    let same = |run: &str| {
+        w.node
+            .verify_member(&human, &id, ann, true, (Some(run), None))
+    };
+    assert_eq!(same(&run).unwrap_err().code, "stale_epoch");
+    let verified = format!("SELECT verified FROM members WHERE identity = '{ann}'");
+    assert_eq!(one(&w.node, &verified), [[SqlValue::Integer(0)]]);
+    same(&shows("after")).unwrap();
+    assert_eq!(one(&w.node, &verified), [[SqlValue::Integer(1)]]);
+}
+
+/// A join of a group that the node has already, whose bookkeeping failed for
+/// good: nobody counts as verified in it, and no comparison from before does,
+/// neither one that is shown nor one under way. Another comparison works once
+/// the group is in sync.
+#[tokio::test]
+async fn nobody_is_verified_after_an_unfinished_join() {
+    for status in ["active", "removed"] {
+        for under_way in [false, true] {
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            in_the_group_once(&w, &mut ann, "out_of_sync");
+            let sync = "UPDATE groups SET out_of_sync = 0";
+            w.node.tx(|tx| tx.execute(sync, &[]).map(drop)).unwrap();
+            let proof = crate::tokens::HumanDigest::for_tests("human token");
+            let human = proof.admit("human token").unwrap();
+            let (id, who) = (ann.group_id(), ann.client.instance());
+            let ann = who.identity();
+            let shows = |which: &str| {
+                crate::node::sas::tests::shows_a_code(&w.node, &id, &human, who, which)
+            };
+            let same = |run: &str| {
+                w.node
+                    .verify_member(&human, &id, ann, true, (Some(run), None))
+            };
+            let trusted = || {
+                let sql = format!(
+                    "SELECT (SELECT verified FROM members WHERE identity = '{ann}'), \
+                     (SELECT COUNT(*) FROM admissions WHERE identity = '{ann}' AND confirmed)"
+                );
+                one(&w.node, &sql).remove(0)
+            };
+            let answered = shows("answered");
+            same(&answered).unwrap();
+            assert_eq!(trusted(), [SqlValue::Integer(1), SqlValue::Integer(1)]);
+            let run = if under_way {
+                let view = w.node.sas_start(&human, &id, ann, None, false).unwrap();
+                Value::from(&view)["run"].as_str().unwrap().to_owned()
+            } else {
+                shows("shown")
+            };
+
+            let ended = "UPDATE groups SET status = ?";
+            w.node
+                .tx(|tx| tx.execute(ended, &[text(status)]).map(drop))
+                .unwrap();
+            w.node
+                .transact(None, |t| w.node.joined_out_of_sync(t, &id, None))
+                .unwrap();
+            let at = format!("{status}, under way: {under_way}");
+            assert_eq!(status_of(&w, &id).0, "active", "{at}");
+            assert_eq!(
+                trusted(),
+                [SqlValue::Integer(0), SqlValue::Integer(0)],
+                "{at}"
+            );
+            if under_way {
+                let view = Value::from(&w.node.sas_run(&human, &id, &run).unwrap());
+                assert_eq!(view["state"], "aborted", "{at}");
+            }
+            // Without a code, there was nothing to answer.
+            let code = if under_way { "not_done" } else { "stale_epoch" };
+            assert_eq!(same(&run).unwrap_err().code, code, "{at}");
+            assert!(same(&answered).is_err(), "{at}");
+            for table in ["sas_held", "sas_sent", "sas_answered"] {
+                let left = one(&w.node, &format!("SELECT COUNT(*) FROM {table}"));
+                assert_eq!(left, [[SqlValue::Integer(0)]], "{at}: {table}");
+            }
+            assert_eq!(
+                trusted(),
+                [SqlValue::Integer(0), SqlValue::Integer(0)],
+                "{at}"
+            );
+
+            w.node.tx(|tx| tx.execute(sync, &[]).map(drop)).unwrap();
+            same(&shows("after")).unwrap();
+            assert_eq!(
+                trusted(),
+                [SqlValue::Integer(1), SqlValue::Integer(1)],
+                "{at}"
+            );
+        }
+    }
+}
+
 /// Anybody can send for a group this node has no record of, and while a join
 /// is pending that is held as well. It takes no place and no room from the
 /// group that is rejoined.

@@ -986,7 +986,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
         self.t
             .node
             .with_runs(self.t, Some(group_id), |h, runs| {
-                crate::sas::run::on_epoch_changed(h, runs, group_id, None)
+                crate::sas::run::on_joined_again(h, runs, group_id, true)
             })
             .map_err(sas_failure)
     }

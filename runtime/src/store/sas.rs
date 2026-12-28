@@ -150,6 +150,19 @@ pub fn forget_sent_before(tx: &mut dyn Tx, group_id: &str, epoch: u64) -> Result
     .map(drop)
 }
 
+/// Forget the commitments of a group: held, answered and sent.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_group(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    for table in ["sas_held", "sas_answered", "sas_sent"] {
+        let sql = format!("DELETE FROM {table} WHERE group_id = ?");
+        tx.execute(&sql, &[t(group_id)])?;
+    }
+    Ok(())
+}
+
 /// Forget every sent commitment (at start, once they are cancelled).
 ///
 /// # Errors
