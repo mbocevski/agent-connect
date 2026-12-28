@@ -31,6 +31,7 @@ from agentconnect.mcp import McpServer
 from agentconnect.mcp.backend import HostBackend
 from agentconnect.runtime.options import Options
 from agentconnect.tokens import HUMAN_TOKEN_FILE
+from agentconnect_harness.waits import SignIn, limited
 
 WAIT = 8.0  # real-time guard for every wait
 POLL = 0.02  # how often a wait reads the node again: it has no pulse to wait on
@@ -113,7 +114,7 @@ class McpClient:
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         _, future = self.start_request(method, params)
-        reply = await asyncio.wait_for(future, WAIT)
+        reply = await limited(future, WAIT)
         if "error" in reply:
             raise McpError(reply["error"])
         result: dict[str, Any] = reply["result"]
@@ -168,7 +169,7 @@ class McpClient:
 
     async def finished(self) -> None:
         """Wait until the server's output ends."""
-        await asyncio.wait_for(asyncio.shield(self._task), WAIT)
+        await limited(asyncio.shield(self._task), WAIT)
 
 
 @dataclass
@@ -211,6 +212,7 @@ class McpInstance:
             await self._task  # raises what stopped it
         self.client = await McpClient.over(from_server_r, to_server_w)
         await self.client.initialize()
+        await self.wait(lambda: not self._hosts or self.link_connected)
         return self.client
 
     @property
@@ -225,13 +227,18 @@ class McpInstance:
             raise TypeError(msg)
         return backend
 
+    @property
+    def _hosts(self) -> bool:
+        """Whether this server runs and hosts a node."""
+        if self._task is None:
+            return False  # not started, or stopped
+        backend = self.server.session.backend
+        return isinstance(backend, HostBackend) and backend.node.is_open
+
     def advance(self, seconds: float) -> None:
         """Move the clock of the node this server hosts, if it hosts one."""
-        if self._task is None:
-            return  # not started, or stopped
-        backend = self.server.session.backend
-        if isinstance(backend, HostBackend) and backend.node.is_open:
-            backend.node._advance_for_testing(seconds)
+        if self._hosts:
+            self.host.node._advance_for_testing(seconds)
 
     def read(self, path: str) -> dict[str, Any]:
         """A read of the hosted node's local API as the human, for a
@@ -262,6 +269,11 @@ class McpInstance:
         return self.read(f"/v0/groups/{group_id}") if group_id in known else None
 
     @property
+    def link_connected(self) -> bool:
+        """Whether the hosted node is signed in to the relay."""
+        return bool(self.read("/v0/status")["relay"]["connected"])
+
+    @property
     def outbox_empty(self) -> bool:
         return not int(self.read("/v0/status")["outbox_queued"])
 
@@ -290,13 +302,17 @@ class McpInstance:
 
     async def wait(self, predicate: Callable[[], object], within: float = WAIT) -> None:
         """Poll until ``predicate`` holds: the node has no pulse to wait on
-        (TESTING.md)."""
+        (TESTING.md). A node of this server that isn't signed in to the relay
+        gets its retry run: no scenario keeps one offline."""
+        signing_in = SignIn()
 
         async def loop() -> None:
-            while not predicate():  # noqa: ASYNC110
+            while not predicate():
+                if self._hosts:
+                    signing_in.help(self.link_connected, self.host.node, self.advance)
                 await asyncio.sleep(POLL)
 
-        await asyncio.wait_for(loop(), within)
+        await limited(loop(), within)
 
     async def stop(self) -> None:
         """Stdin EOF, as when the agent tool ends the session."""
@@ -305,7 +321,7 @@ class McpInstance:
         task, self._task = self._task, None
         self.client.close()
         try:
-            await asyncio.wait_for(task, WAIT)
+            await limited(task, WAIT)
         finally:
             for fd in self._fds:
                 with contextlib.suppress(OSError):

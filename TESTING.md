@@ -629,6 +629,16 @@ scenarios are in `harness/tests/`.
   once per switch interval, so a wait of milliseconds takes seconds. `FakeClock.sleepers` counts
   pauses before a retry, not deadlines (`sleep(..., deadline=True)`, such as
   the handler timeout), so "the runtime is backing off" stays readable.
+- **A machine that stands still.** A stall makes a test slow, not red, up to
+  the time limit of the whole test (`agentconnect_harness/waits.py`). The
+  harness's own waits count only the time in which the test process ran: a
+  thread counts it, so a call that blocks because a member hangs does count. A
+  node whose sign-in fails, as when the relay ends one after 5 s, tries again
+  after a pause on its own clock; the start of a node, and every wait on an MCP
+  server, run that retry. Other waits don't: a link lost later comes back when
+  the scenario moves the clock. A browser member can't be asked for its next
+  timer, so its retry isn't run. A test's own limit is `limited(...)` or
+  `limit_running(...)`, not `asyncio.wait_for` or `asyncio.timeout`.
 - **Fixtures:**
   - `cluster`: `await cluster.node(name, auto_approve=..., identity_of=...)`
     starts a node; `identity_of` makes a replica of another node's

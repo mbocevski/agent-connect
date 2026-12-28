@@ -54,6 +54,7 @@ from starlette.responses import JSONResponse, Response
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect.a2a_adapter.serve import LoopbackServer
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.waits import limited
 
 
 @dataclass
@@ -121,7 +122,7 @@ class _Recorder:
                 self.changed.clear()
                 await self.changed.wait()
 
-        await asyncio.wait_for(loop(), within)
+        await limited(loop(), within)
 
 
 class HelloWorldExecutor(AgentExecutor, _Recorder):

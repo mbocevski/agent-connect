@@ -38,6 +38,7 @@ from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.sockets import bind_path
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.waits import SignIn, limited, read_again
 
 #: How often a wait reads the node again: it has no pulse to wait on. Each
 #: read is a request to the node, and a wait also wakes on a frame through a
@@ -192,7 +193,7 @@ class RustRecording(RecordingAdapter):
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._changed.wait(), POLL)
 
-        await asyncio.wait_for(loop(), within)
+        await limited(loop(), within)
 
 
 class ApiCallError(Exception):
@@ -353,7 +354,7 @@ class RustNode:
     async def restart(self) -> None:
         """Stop, and start again on the same data directory and keys."""
         await self.stop()
-        await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
+        await limited(self.proxy.wait_no_sessions(), _wait())
         await self.start()
 
     async def stop(self) -> None:
@@ -461,17 +462,23 @@ class RustNode:
         """A read of the local API that blocks until it answers, for a
         :meth:`wait`'s predicate: the node serves it on its own threads.
         A 404 answers ``None``; any other error raises :class:`ApiCallError`."""
-        with _connect(self.socket, self.api_tcp_port, self.data_dir) as s:
-            s.sendall(_http_request(method, path, None, self.token(scope), self._api_host))
-            chunks = []
-            while chunk := s.recv(65536):
-                chunks.append(chunk)
-        status, answer = _http_answer(b"".join(chunks))
+        status, answer = read_again(lambda: self._read_now(method, path, scope))
         if status == NOT_FOUND:
             return None
         if status != OK:
             raise ApiCallError(status, answer)
         return answer
+
+    def _read_now(self, method: str, path: str, scope: str) -> tuple[int, dict[str, Any]]:
+        with _connect(self.socket, self.api_tcp_port, self.data_dir) as s:
+            s.sendall(_http_request(method, path, None, self.token(scope), self._api_host))
+            chunks = []
+            while chunk := s.recv(65536):
+                chunks.append(chunk)
+        if not chunks:
+            msg = f"{method} {path}: closed without an answer"
+            raise ConnectionResetError(msg)
+        return _http_answer(b"".join(chunks))
 
     async def status(self) -> dict[str, Any]:
         return await self.api("GET", "/v0/status")
@@ -800,12 +807,15 @@ class RustNode:
                 # loaded machine. Asked again, as it only reads.
                 return False
 
+        signing_in = SignIn()
+
         async def up() -> None:
             # No pulse on the node: polled (TESTING.md).
-            while not await linked():  # noqa: ASYNC110
+            while not await linked():
+                signing_in.help(False, self.native, self.advance_alone)
                 await asyncio.sleep(POLL)
 
-        await asyncio.wait_for(up(), WAIT)
+        await limited(up(), WAIT)
 
     @property
     def me(self) -> str:
@@ -833,4 +843,4 @@ class RustNode:
                     for w in waits:
                         w.cancel()
 
-        await asyncio.wait_for(loop(), WAIT if within is None else within)
+        await limited(loop(), WAIT if within is None else within)

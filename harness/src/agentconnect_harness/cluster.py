@@ -60,6 +60,7 @@ from agentconnect_harness.relay import RelayProcess
 from agentconnect_harness.relay_link import relay_request
 from agentconnect_harness.rust_node import POLL as RUST_POLL
 from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.waits import limited
 from agentconnect_harness.wire import b64, new_msg_id
 
 #: What a scenario calls a member of its cluster.
@@ -186,7 +187,7 @@ async def advance_until(
             while not predicate() and loop.time() < settled:  # noqa: ASYNC110 - any state
                 await asyncio.sleep(0.005)
 
-    await asyncio.wait_for(run(), within)
+    await limited(run(), within)
 
 
 # How long ``Cluster.close`` may run before it says where it is stuck. A
@@ -801,7 +802,7 @@ class Cluster:
             while not check():  # noqa: ASYNC110 - nothing to wait on
                 await asyncio.sleep(RUST_POLL)
 
-        await asyncio.wait_for(loop(), within)
+        await limited(loop(), within)
 
     def next_wake(self) -> float | None:
         """Seconds to the earliest sleep due on the shared clock or on a
@@ -837,7 +838,7 @@ class Cluster:
                     moved += wake
                     await self.advance(wake)
 
-        await asyncio.wait_for(run(), within)
+        await limited(run(), within)
 
     async def close(self) -> None:
         loop = asyncio.get_running_loop()
