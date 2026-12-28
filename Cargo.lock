@@ -91,8 +91,10 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "proptest",
  "rmcp",
+ "rustix",
  "rustls",
  "schemars",
  "serde",
@@ -104,6 +106,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

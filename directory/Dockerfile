@@ -22,6 +22,8 @@ RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentcon
 FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 COPY --from=build /out/ /
 COPY --from=build /src/target/release/agentconnect-directory /usr/local/bin/agentconnect-directory
+# The operator's offline tool, run with an entry point of its own.
+COPY --from=build /src/target/release/agentconnect-directory-token /usr/local/bin/agentconnect-directory-token
 # The licence texts of the C code built into the binary (aws-lc, under rustls).
 COPY --from=build /src/third-party-licences/ /usr/share/doc/agentconnect/third-party-licences/
 ENV AC_DIRECTORY_ADDR=0.0.0.0:8090

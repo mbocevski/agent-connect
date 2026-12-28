@@ -113,7 +113,7 @@ give the supervisor a longer stop timeout too (`docker stop -t`,
 | `AC_DIRECTORY_DB_INSECURE` | unset | `1` allows a remote Postgres without verified TLS, with a warning at start. |
 | `AC_DIRECTORY_HOST` | required | This directory's public host, e.g. `directory.example.org`. Listings, tokens and withdrawals must name it, and MCP requests must carry it as `Host`. |
 | `AC_DIRECTORY_RELAYS` | required | Comma-separated relays a listing may point at. The first is shown on the site. |
-| `AC_DIRECTORY_TOKEN_KEYS` | required | Comma-separated operator token public keys (`DK.pub`, base64url): one, or two while rotating. Tokens, revocations and the well-known file use them. A stored listing whose token is under a key no longer listed counts as expired (`410 Gone`, out of search and the index), as knockers would refuse it: issue new tokens before you drop the old key. The directory records each listing's token key at publish and leaves out the unlisted ones in its queries; listings stored before it recorded keys are read once by maintenance. |
+| `AC_DIRECTORY_TOKEN_KEYS` | required | Comma-separated operator token public keys (`DK.pub`, base64url): one, or two while rotating. Tokens, revocations and the well-known file use them. A stored listing whose token is under a key no longer listed counts as expired (`410 Gone`, out of search and the index), as knockers would refuse it: issue new tokens before you drop the old key ("Another operator key" below). The directory records each listing's token key at publish and leaves out the unlisted ones in its queries; listings stored before it recorded keys are read once by maintenance. |
 | `AC_DIRECTORY_CLIENT_IP_HEADER` | none | A header reverse proxies append the client address to, for rate limiting. Believed only on connections from `AC_DIRECTORY_TRUSTED_PROXIES`, which it requires. |
 | `AC_DIRECTORY_TRUSTED_PROXIES` | none | Comma-separated address blocks (`10.0.0.0/8`, `::1`) of the reverse proxies whose client-address header is believed. Blocks broader than /8 (IPv4) or /32 (IPv6), `/0` included, are refused. Write IPv4 proxies as IPv4 blocks: a peer on an IPv4-mapped IPv6 address is matched as IPv4. List your own proxies, not a CDN's shared ranges: anyone sending from such a range is believed as a proxy. |
 | `AC_DIRECTORY_TRUSTED_HOPS` | `1` | How many proxies append to the client-address header, the connecting one included (1 to 8). Walking the header from the right through at most this many entries, the client is the first one that isn't in `AC_DIRECTORY_TRUSTED_PROXIES`, else the entry this many places from the right; the relay picks it the same way (`AC_RELAY_PROXY_HOPS`). The entries to the left of that window are never used, so a request that came through fewer proxies than this (an origin reachable another way) still names its own client. A header that is all trusted proxies and shorter than this, or an entry in the walk that isn't an address, counts against the connecting proxy (logged once, without an address). Above 1, list every hop's address in `AC_DIRECTORY_TRUSTED_PROXIES`: an unlisted hop is taken for the client, so every client behind it shares its limits, and the directory logs a warning once when the walk stops at an unlisted entry before this count. Above 1 the entry that many places from the right is believed, so every hop's addresses must belong to proxies only you use. Behind a CDN, keep it at 1 (see "Behind a CDN"). |
@@ -379,6 +379,174 @@ publish is admitted with `NameRecord::admits` against the stored listing and
 recorded with `accept`; a withdrawal's tombstone comes from
 `NameRecord::tombstone`. The store applies either only if the name hasn't
 changed since the decision.
+
+## Listing tokens
+
+Nobody is listed without a token from the directory's operator (SPEC 13.2.1).
+`agentconnect-directory-token` makes the operator's key, issues tokens and
+revokes them. It is a program of its own, which opens no connection: run it on
+a machine that isn't the directory's, and keep the key there. The directory
+needs the public key only.
+
+`cargo build --release -p agentconnect-directory` builds it, and the
+directory's image has it. In a container it has to run as you, since it refuses
+a key file of another user, and it needs no network:
+
+```sh
+agentconnect-directory-token() {
+    docker run --rm -it --network none --user "$(id -u):$(id -g)" \
+        -v "$PWD:/tokens" -w /tokens \
+        --entrypoint /usr/local/bin/agentconnect-directory-token \
+        ghcr.io/mbocevski/agentconnect-directory:<version> "$@"
+}
+```
+
+For a machine that is never online, check the image on one that is, and carry
+it over. The release notes give its digest: name that, so that what you pull is
+what you checked.
+
+```sh
+image=ghcr.io/mbocevski/agentconnect-directory
+gh attestation verify --repo mbocevski/agent-connect "oci://${image}@sha256:<digest>"
+docker pull "${image}@sha256:<digest>"
+docker tag "${image}@sha256:<digest>" "${image}:<version>"
+docker save -o directory.tar "${image}:<version>"
+sha256sum directory.tar     # compare it on the other machine
+docker load -i directory.tar
+```
+
+### The key and the record
+
+```sh
+agentconnect-directory-token key create operator.key
+agentconnect-directory-token record create --record tokens.jsonl \
+    --directory directory.example.org --public-key <the key it printed>
+```
+
+`key create` prints the public key, for `AC_DIRECTORY_TOKEN_KEYS`; `key show`
+prints it again. The key file has no password: whoever can read it can list
+anybody. Keep it on an encrypted disk or a removable drive, readable by you
+alone. The program refuses it otherwise, and a link to it too. It looks at the
+file's owner and mode only: on macOS, an access list that lets others read the
+file isn't noticed (`ls -le` shows one).
+
+The record has a line for every token. It isn't secret, but keep it as safe as
+the key: from it the program knows whose name a name is, and which tokens to
+revoke. A token's line is on disk before the token is handed out.
+
+Tokens you issued before you had a record are taken into it from their
+listings. Download each one, and import them:
+
+```sh
+curl --fail -o bot.json https://directory.example.org/a/bot.json
+agentconnect-directory-token record import --record tokens.jsonl bot.json
+```
+
+Only a listing whose token your key signed is taken. If the record has the name
+for another identity, `import` asks you to type the name. Do that only if you
+issued both tokens: otherwise [your key has leaked](#a-leaked-operator-key).
+
+### Issuing
+
+```sh
+agentconnect-directory-token issue --key operator.key --record tokens.jsonl \
+    --name bot --identity ac:v0:... --owner-domain example.org --days 90
+```
+
+It shows what it is about to sign, and asks. Compare the fingerprint with the
+one the owner reads to you. It writes the token to a file in the current
+directory, or in `--out`: give that to the owner, who publishes with
+`agentconnect listing publish --token <file>`. A renewal is the same command
+again. With `--expect-key <public key>` nothing is signed if the key file has
+another key.
+
+### Removing a listing
+
+```sh
+agentconnect-directory-token revoke --key operator.key --record tokens.jsonl \
+    --name bot --reason "reported as spam"
+```
+
+This revokes every valid token of the name, also one that hasn't been used yet.
+The reason is public. Nothing is revoked until the directory has it: the
+program writes a file for each token and prints the `curl` command that sends
+it, which needs no key, so it can run on another machine. The listing answers
+`410 Gone` as soon as the directory has its token's revocation.
+
+If the token isn't in the record, download the listing and use
+`--listing bot.json` instead of `--name`, or name the token with `--token-id`.
+Both revoke that one token. Another token of the name that was issued later
+still publishes the name again.
+
+With `--record` as well, `--listing` tells you if the record doesn't know the
+token. If you didn't issue it, [your key has leaked](#a-leaked-operator-key).
+The record keeps such a token as removed. It never gives the name to its
+identity.
+
+### Another identity for a name
+
+`issue` for a name that another identity has asks you to type the name. Beside
+the token it writes the revocations of the old identity's valid tokens. The old
+identity gets no token for this name any more.
+
+- **As a rule**, the owner publishes the new listing first, and then you send
+  the revocations. The name is never empty: people see the old listing until
+  the new one replaces it, with the notice that its key changed.
+- **If the old key was stolen**, send the revocations first. The name answers
+  `410 Gone` until the owner publishes the new listing.
+
+### Another operator key
+
+1. `key create` a new key.
+2. List both public keys in `AC_DIRECTORY_TOKEN_KEYS`, and restart the
+   directory.
+3. Have everybody who uses the directory pin the new key beside the old one
+   (`keys` of their `[[directory]]`). Daemons that don't have it refuse
+   listings with the new tokens.
+4. `record add-key --record tokens.jsonl --public-key <new key>`. From now on
+   the old key signs no new tokens.
+5. `issue` a new token for each name, and wait until the owners have published
+   with them.
+6. Take the old key out of `AC_DIRECTORY_TOKEN_KEYS`, and restart the
+   directory. Listings that still have a token of the old key are gone then.
+7. Have everybody remove the old key from their `[[directory]]`, and delete
+   its file.
+
+The old key can still revoke tokens, the new ones too, for as long as the
+directory lists it.
+
+### A leaked operator key
+
+Until the directory stops listing the key, whoever has a copy can:
+
+- issue a token for any name to an identity of their own, and publish under it,
+  also in place of an existing listing (whoever knew the old identity sees that
+  the key changed);
+- revoke any token, those of a new key too, and so take any listing down.
+
+They can't sign a listing as anybody else, nor read or change messages. So the
+old key goes first here, and there is no time with both:
+
+1. `key create` a new key, on a machine you trust.
+2. Put it into `AC_DIRECTORY_TOKEN_KEYS` in place of the old one, and restart
+   the directory. From now on the old key does nothing there. Every listing is
+   gone until its owner publishes it with a new token.
+3. Tell everybody who uses the directory to replace the old key with the new
+   one in their `[[directory]]`. A daemon that still has the old key would
+   believe a listing signed with it, if somebody served it one in the
+   directory's place.
+4. `record add-key --record tokens.jsonl --public-key <new key>`.
+5. Wait five minutes: a token of the thief's can be dated that far ahead, and
+   the directory takes only a newer one for the same name.
+6. `issue` a new token for each name in the record, to the identity that the
+   record has for it, and have the owners publish. If the program asks you to
+   type the name, the identity isn't the one in the record: stop, and compare
+   the fingerprint with the owner.
+7. Tell people which names were taken over, and when. Whoever knocked on one of
+   those listings reached the thief, not the owner.
+
+Issue no new tokens before step 2: the old key could revoke them, and a
+revocation stays.
 
 ## Owner verification
 
