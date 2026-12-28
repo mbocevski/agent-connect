@@ -414,6 +414,14 @@ upgrade:
 4. Start the new version and watch its log until it reports
    `relay listening`.
 
+A newer relay may take more than an older one, and tells each client what
+(`features`, SPEC §8.2). If your relay lacks something that a client's version uses,
+`agentconnect status` there says so and asks its user to turn to you. For example,
+returning to a group that a device lost track of takes a relay from 0.2.2 on;
+no released client does that yet.
+Upgrading the relay is all it takes: the line is gone once the client has
+reconnected.
+
 ## Backups
 
 The database holds the queues of undelivered envelopes, group membership and

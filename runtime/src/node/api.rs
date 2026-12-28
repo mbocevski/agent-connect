@@ -567,6 +567,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let held = self.held_ending(tx, facts.now, held)?;
             status::status(tx, &facts, scope, &held)
         })?;
+        if let crate::pyjson::Json::Object(fields) = &mut status
+            && let Some((_, crate::pyjson::Json::Object(relay))) =
+                fields.iter_mut().find(|(name, _)| name == "relay")
+        {
+            let missing = self.missing_features();
+            let missing = missing.into_iter().map(crate::pyjson::Json::from).collect();
+            relay.push((
+                "missing_features".into(),
+                crate::pyjson::Json::Array(missing),
+            ));
+        }
         // Read last: a database that failed for the counts above is in it.
         let mut unusable = self.unusable_now();
         if !unusable.is_empty() {
@@ -1128,7 +1139,8 @@ mod tests {
             assert_eq!(got["mailbox_id"], node.mailbox());
             assert_eq!(
                 got["relay"],
-                serde_json::json!({"url": "ws://127.0.0.1:9", "connected": false})
+                serde_json::json!({"url": "ws://127.0.0.1:9", "connected": false,
+                    "missing_features": []})
             );
             assert_eq!(got["keystore"], "file");
         }

@@ -244,6 +244,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok((due, held_up))
     }
 
+    /// What the connected relay lacks of what this node uses, by the names of
+    /// SPEC §8.2, for the human: they can ask its operator to update it. Not
+    /// [`Feature::Ping`], as the node does without it over an older relay.
+    pub(super) fn missing_features(&self) -> Vec<&'static str> {
+        let feature = Feature::ResyncRequest;
+        // In this order: a connection that ends meanwhile lacks nothing.
+        let lacks = !self.link.supports(feature) && self.link.connected();
+        let missing = (lacks && self.keeps_a_way_back()).then(|| feature.name());
+        missing.into_iter().collect()
+    }
+
     fn keeps_a_way_back(&self) -> bool {
         self.databases().is_some_and(|databases| {
             let client = databases.client().lock();

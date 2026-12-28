@@ -221,6 +221,13 @@ def _unread_queue(messages: object) -> str:
     )
 
 
+# By the names of SPEC 8.2: what it means for the person that the relay lacks it.
+_RELAY_LACKS = {
+    "resync_request": "This relay doesn't support returning to a group yet. "
+    "Ask its operator to update it.",
+}
+
+
 @app.command()
 def status(
     human: Annotated[
@@ -237,8 +244,8 @@ def status(
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
-    deliver, and warns of a database that can't be used: which file it is and
-    what helps."""
+    deliver, warns when the relay lacks something that this version uses, and
+    warns of a database that can't be used: which file it is and what helps."""
     with guard(as_json):
         try:
             info = connect(config, human=human).request("GET", "/v0/status")
@@ -263,6 +270,10 @@ def status(
         )
         typer.echo(f"approvals    {info['pending_approvals']} pending")
         typer.echo(f"held         {info.get('held_messages', 0)} message(s) waiting for approval")
+        # Known names only: what they mean, this command says.
+        for name in info["relay"].get("missing_features", []):
+            if (lacks := _RELAY_LACKS.get(name)) is not None:
+                typer.echo(f"warning      {lacks}")
         warning = (info.get("offline") or {}).get("warning")
         if warning:
             typer.echo(f"warning      {warning}")

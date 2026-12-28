@@ -2168,6 +2168,15 @@ def test_status_over_fake(fake: Fake) -> None:
     assert "device key   device:v0:key (this device's, public)" in fake.run("status").stdout
     assert "warning" not in fake.run("status").stdout
     assert fake.json("status")[1]["identity"] == ME
+    # What the relay lacks, and nothing that this version doesn't know.
+    status = fake.routes["GET /v0/status"]
+    lacks = {"url": "ws://r", "connected": True, "missing_features": ["other", "resync_request"]}
+    fake.routes["GET /v0/status"] = {**status, "relay": lacks}
+    out = fake.run("status").stdout
+    assert out.count("warning") == 1
+    assert "This relay doesn't support returning to a group yet. Ask its operator" in out
+    fake.routes["GET /v0/status"] = {**status, "relay": {**lacks, "missing_features": []}}
+    assert "warning" not in fake.run("status").stdout
     # Days offline (ADR-005 Decision 3): the warning is shown.
     fake.routes["GET /v0/status"] = {
         **fake.routes["GET /v0/status"],
