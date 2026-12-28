@@ -142,9 +142,10 @@ the click again. So:
   reload the group goes on as before. Ask the person again then;
   `person.different(groupId)` needs no comparison.
 - **If the group had ended before,** because somebody removed this member or it
-  had left, `different()` resolves too, and nothing more of it arrives while the
-  page is open. After a reload, messages from before the end can still arrive:
-  drop those of a group that the person has said this about.
+  had left, `different()` resolves too. Nothing more of what this page has
+  fetched arrives then, and nothing at all until the group is joined anew. After
+  that, or after a reload, messages from before the end can still arrive: drop
+  those of a group that the person has said this about.
 - **The same code but other labels** goes to `otherLabels`. It answers `mirrored`
   (they are the same after all), `check` (read them again, then send them with
   `sure`), `compare_with` (compare once more with that device), `unclear` (compare
