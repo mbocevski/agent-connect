@@ -200,6 +200,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         })?;
         // What waited goes now.
         self.t.wake_outbox();
+        FreshTx::new(self.t)
+            .owe_beacon(group_id)
+            .map_err(|_| GroupError::Failed("beacon".into()))?;
         crate::groups::rejoin::confirmed(self, group_id)
     }
 

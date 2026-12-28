@@ -673,10 +673,31 @@ newest view as well. An anchor confirms only if both policies name it, and for
 `k` and `require_verified` the stricter one counts. The human is told which own
 changes didn't survive.
 
-An instance whose group is unconfirmed says so: its beacons carry
-`"unconfirmed": true`. Such a beacon confirms nothing, and doesn't count for
-freshness (ADR-009) either. Otherwise two instances that are both out of sync,
-led into one fork by a removed member, would confirm it to each other.
+**An instance whose group is unconfirmed sends no beacon.** Otherwise two
+instances that are both out of sync, led into one fork by a removed member, would
+confirm it to each other. A mark in the beacon wouldn't do: a member on 0.2.x can
+join while an instance is unconfirmed, doesn't know the mark, and would count the
+beacon for its freshness (ADR-009). It is checked when a beacon is sealed, so one
+queued before the return doesn't go out either. Once the group is confirmed the
+instance sends one at once, whether or not the policy sets `freshness`: somebody
+else who came back may be waiting for it. It is queued in the transaction that
+confirms the group, so a crash doesn't lose it.
+
+**What the silence costs others.** Only a group with `freshness` notices. There,
+whoever hears fewer than `k` others within 2`T` is stale, and what its agent sends
+waits, although it still receives. So with three people and `k` = 2, the other two
+wait while the third is unconfirmed. They go on sending beacons, which confirm it
+within about `T` unless its human is needed. Then they wait for that human, who
+is told so. There are two ways out: the human confirms the group, or its owner
+lowers `k` or removes the instance. Counting an unconfirmed instance would let a
+fork look fresh, and before the return it sent no beacon that counted either.
+
+**When everybody is unconfirmed,** say after the relay lost its data, nobody
+sends a beacon. An unchanged pair and a confirmed anchor get out by themselves. In
+any other group one human confirms by hand, whose instance then sends its beacon.
+Once two people's instances have, the rest can follow without their humans. In a
+group of three people of whom two came back, neither helps the other until one is
+confirmed by hand.
 
 No clock is needed. The epoch's keys come from a KeyPackage made for this
 request, so the relay has no older beacon to replay, and a leaf's signature
@@ -723,7 +744,8 @@ nobody saw doesn't come back without her.
 |---|---|
 | The agent's messages and controls | Wait, in order |
 | Invites, approvals, removals, policy changes, owner transfer | Refused, `409 resync_unconfirmed` |
-| Beacons, `control.capabilities`, short-code runs, the daemon's own Update, the human's leave | Go out |
+| Beacons | None is sent; one goes at once after the confirmation |
+| `control.capabilities`, short-code runs, the daemon's own Update, the human's leave | Go out |
 | What members send | Is delivered, as in a stale group (SPEC §9.5) |
 
 The second row is for the owner above all. In a fork, "remove this member"
@@ -994,7 +1016,7 @@ removals would still fail by the spreading alone, so the count is the main remed
 | Forges or changes a request | Refused: `sig`. |
 | Withholds the request, the commit or the Welcome | The instance stays out, and its human is told. If only the Welcome is lost, the next request names the new leaf. |
 | Forces a re-sync by withholding a commit | One a day at most. It costs a verification reset, on both sides, and the messages in between. The relay could already withhold everything. |
-| Answers together with a member that was removed | That member's fork stays unconfirmed: beacons of others who are unconfirmed there don't count. Nothing of the agent's goes to it, and no owner's change is made in it. See "What `k` identities prove" for the limit. |
+| Answers together with a member that was removed | That member's fork stays unconfirmed: others who are unconfirmed there send no beacon. Nothing of the agent's goes to it, and no owner's change is made in it. See "What `k` identities prove" for the limit. |
 | A present member sends the instance a Welcome to a group of its own | The same: unconfirmed. |
 | An instance or a member asks again and again | Bounded, see "Repeated requests" above. |
 | A member answers with another change in the commit | Rejected by every member. |
@@ -1056,7 +1078,7 @@ so that member would be out of sync itself. So:
 | | |
 |---|---|
 | Wire format | The `resync_request` kind, `ResyncRequest` and its seal, `ac_resync`, the sealed Welcome, `features` in the relay's `ready`, their labels in SPEC §3.5 |
-| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key; messages while one is pending), §9.2, §9.5 (the daily Update belongs in §3.1), a new §9.6 "Re-sync" with the request, §12 |
+| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and none while unconfirmed), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key; messages while one is pending), §9.2, §9.5 (the daily Update belongs in §3.1), a new §9.6 "Re-sync" with the request, §12 |
 | Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
 | Group policy | None. A new field would make 0.2.x reject every policy that has it |
 | Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
@@ -1275,7 +1297,7 @@ security review each.
 | Every 1:1 without an anchor waits for its human | Not if nothing changed and nobody else could fork it | Headless pairs are the common case |
 | Triggered only by a refused send | By being out of sync; the relay and every member check that a later epoch exists | An instance that only reads would never ask. A refusal is the relay's word as well; the group's epoch isn't |
 | A request's keys are kept until it expires | Until the group is seen to have followed a newer leaf, and so are those of own commits | A held request, or a lie about an own commit, could shut an owner out for good |
-| Every beacon counts | Not one from an unconfirmed instance | Two instances out of sync could confirm a fork to each other |
+| Every instance sends beacons | Not an unconfirmed one | Two instances out of sync could confirm a fork to each other |
 | Nothing on older members | The capability | They would fall out of the group |
 
 ## Alternatives

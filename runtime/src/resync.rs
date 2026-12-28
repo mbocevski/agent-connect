@@ -36,8 +36,10 @@ const DAY_SECS: i64 = 24 * 3600;
 const WEEK_SECS: i64 = 7 * DAY_SECS;
 
 /// The messages that go to a group before it is confirmed: they say nothing
-/// that the agent or the human wrote, or that the human leaves.
-const BEFORE_CONFIRMED: [&str; 3] = [BEACON, CAPABILITIES, "control.leave"];
+/// that the agent or the human wrote, or that the human leaves. No beacon: it
+/// would vouch for the group to others who came back to it, and in a false copy
+/// two such instances would confirm it to each other.
+const BEFORE_CONFIRMED: [&str; 2] = [CAPABILITIES, "control.leave"];
 
 /// Whether the outbox row goes out although this instance came back to its
 /// group and nobody confirmed yet that it is the real one (ADR-014, "Until the
@@ -60,6 +62,13 @@ pub fn goes_unconfirmed(row: &OutboxRow) -> bool {
         "app" => truthy(row.payload.get("sas")) || row.payload.get("inner").is_some_and(says),
         _ => false,
     }
+}
+
+/// Whether the outbox row is a beacon.
+#[must_use]
+pub fn is_beacon(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("inner").and_then(|inner| inner.get("kind"));
+    matches!(kind, Some(Json::String(kind)) if kind == BEACON)
 }
 
 /// [`goes_unconfirmed`] for a commit, by its `intent`: only this instance's own

@@ -2903,6 +2903,9 @@ With `freshness = {"interval": T, "identities": k}`:
   that beacons don't arrive together after a reconnect, as an application
   message of its current epoch. `at` is its clock at sending; the sender's
   leaf signs it with the rest of the message, so the relay can't change it.
+  An instance that came back to the group by re-sync (§9.6) MUST NOT send one
+  until the group is confirmed for it, and MUST send one then, whether or not
+  the policy sets `freshness`: others who came back count it to confirm theirs.
 - **A beacon counts for `2T`.** A beacon that decrypts and authenticates,
   received at `r`, this instance's own wall clock in unix seconds, counts
   from `min(r, at + S)` for `2T`, where

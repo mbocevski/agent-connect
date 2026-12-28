@@ -164,6 +164,12 @@ pub async fn after_commit(
     Ok(())
 }
 
+/// A beacon's body until it is sealed ([`seal`]).
+#[must_use]
+pub fn unsealed_beacon() -> Json {
+    data(vec![("epoch", int(0)), ("at", int(0))])
+}
+
 /// Fill a beacon's body as it is sealed (`seal`): the epoch it goes in, and
 /// this instance's clock now. Any other message is left as it is.
 pub fn seal(host: &dyn FreshRead, inner: &mut Json, epoch: i64) {
@@ -439,8 +445,7 @@ impl Timer {
         {
             return Ok(());
         }
-        let body = data(vec![("epoch", int(0)), ("at", int(0))]);
-        match host.send_internal(gid, BEACON, &body) {
+        match host.send_internal(gid, BEACON, &unsealed_beacon()) {
             Ok(msg_id) => {
                 self.queued
                     .lock()

@@ -26,6 +26,7 @@ mod timer;
 
 pub use timer::{
     Mark, SendError, Timer, TimerHost, after_commit, entered_epoch, seal, settle_anchored,
+    unsealed_beacon,
 };
 
 /// The beacon's kind.

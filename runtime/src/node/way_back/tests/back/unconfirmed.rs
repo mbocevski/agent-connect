@@ -577,18 +577,57 @@ async fn nothing_is_said_or_changed_in_an_unconfirmed_group() {
     ];
     queues(&w, &rows);
     let goes = [
-        "control.beacon/agent",
         "control.capabilities/agent",
         "commit",
         "control.leave/human",
     ];
     assert_eq!(sends(&w, &mut peer).await, goes);
-    assert_eq!(w.texts(OPEN), ["app queued", "app queued", "commit queued"]);
+    let waits = ["app queued", "app queued", "commit queued", "app queued"];
+    assert_eq!(w.texts(OPEN), waits);
 
+    // The beacon from before that is the one that says it's confirmed.
     w.confirmed();
-    let goes = ["a2a.message/agent", "control.pause/human", "commit"];
+    let goes = [
+        "a2a.message/agent",
+        "control.pause/human",
+        "commit",
+        "control.beacon/agent",
+    ];
     assert_eq!(sends(&w, &mut peer).await, goes);
     assert_eq!(w.texts(OPEN), Vec::<String>::new());
+}
+
+const BEACONS: &str =
+    "SELECT seq FROM outbox WHERE state = 'queued' AND payload LIKE '%control.beacon%'";
+
+/// No beacon is made until the group is confirmed, also with `freshness`. One is
+/// then, also without it, and also if the node stops before it goes out. Nobody
+/// is told that anything of the person's or the agent's waits.
+#[tokio::test]
+async fn a_beacon_says_that_the_group_is_confirmed() {
+    for fresh in [true, false] {
+        let mut w = trip();
+        if fresh {
+            w.both_read(|policy| {
+                policy.freshness = Some(agentconnect_core::policy::Freshness {
+                    interval: Some(60),
+                    anchor: None,
+                    identities: 2,
+                });
+            });
+        }
+        let _peer = back_online(&mut w).await;
+        for _ in 0..5 {
+            w.clock.advance(Duration::from_mins(2));
+            w.node.fresh_step().unwrap();
+        }
+        assert_eq!(w.texts(BEACONS), Vec::<String>::new(), "fresh: {fresh}");
+        write(&w.node, "DELETE FROM events");
+        w.node.tell_waiting_changes().unwrap();
+        assert_eq!(w.texts("SELECT type FROM events"), Vec::<String>::new());
+        w.confirmed();
+        assert_eq!(w.texts(BEACONS).len(), 1, "fresh: {fresh}");
+    }
 }
 
 /// The same if the node came back just after a row was chosen, when the store
@@ -597,7 +636,12 @@ async fn nothing_is_said_or_changed_in_an_unconfirmed_group() {
 /// the copy.
 #[tokio::test]
 async fn a_row_chosen_before_the_return_waits_too() {
-    for (what, there) in [("message", true), ("removal", true), ("removal", false)] {
+    for (what, there) in [
+        ("message", true),
+        ("beacon", true),
+        ("removal", true),
+        ("removal", false),
+    ] {
         let mut w = trip();
         w.removes_members();
         let mut cat = w.cat.client.instance().identity().to_owned();
@@ -611,6 +655,8 @@ async fn a_row_chosen_before_the_return_waits_too() {
         write(&w.node, "DELETE FROM kv WHERE key LIKE 'unconfirmed/%'");
         let row = if what == "message" {
             message(&w, "a2a.message", "agent")
+        } else if what == "beacon" {
+            message(&w, "control.beacon", "agent")
         } else {
             (
                 "commit",

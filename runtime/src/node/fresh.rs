@@ -28,7 +28,7 @@ use super::send::Queued;
 use super::tx::InTx;
 use crate::after_commit;
 use crate::backoff::Backoff;
-use crate::freshness::{self, FreshHost, FreshRead, SendError, TimerHost};
+use crate::freshness::{self, BEACON, FreshHost, FreshRead, SendError, TimerHost};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -215,6 +215,26 @@ impl<T: Transport + 'static, M: Timer + 'static> FreshHost for FreshTx<'_, '_, T
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> FreshTx<'_, '_, T, M> {
+    /// The group is confirmed: this instance says so with a beacon, which others
+    /// who came back may be waiting for, whether or not the policy sets
+    /// `freshness`. Queued in the transaction that confirms, so it isn't lost.
+    /// One that waits already does.
+    pub(super) fn owe_beacon(&self, group_id: &str) -> Result<(), Failure> {
+        if self.t.stored(|tx| outbox::beacon_waits(tx, group_id))? {
+            return Ok(());
+        }
+        match self.send_internal(group_id, BEACON, &freshness::unsealed_beacon()) {
+            Ok(_) => Ok(()),
+            Err(SendError::Refused(code)) => {
+                tracing::info!(code = %code, "beacon_not_sent");
+                Ok(())
+            }
+            Err(SendError::Failed(failure)) => Err(failure),
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T, M> {
     /// Once the transaction commits: one rolled back wakes nothing.
     fn wake(&self) {
@@ -233,8 +253,13 @@ impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T
     /// The node's send path, on this transaction, as the daemon's own
     /// message (`send_message(..., internal=True)`): the policy clears it
     /// as it does any internal message. A refusal is its code; anything
-    /// else fails the group's step.
+    /// else fails the group's step. No beacon goes to a group that this
+    /// instance came back to and that isn't confirmed.
     fn send_internal(&self, group_id: &str, kind: &str, body: &Json) -> Result<String, SendError> {
+        let unconfirmed = self.t.stored(|tx| membership::is_unconfirmed(tx, group_id));
+        if kind == BEACON && unconfirmed.map_err(SendError::Failed)? {
+            return Err(SendError::Refused("resync_unconfirmed".to_owned()));
+        }
         let m = Message {
             group_id: group_id.to_owned(),
             body: body.clone(),
@@ -615,7 +640,7 @@ mod tests {
 
     // -- the timer -----------------------------------------------------------
 
-    use crate::freshness::{BEACON, State};
+    use crate::freshness::State;
     use crate::node::test_support::node_on;
     use crate::platform::{ManualTimer, TokioSpawn};
 
