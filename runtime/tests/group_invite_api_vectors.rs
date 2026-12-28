@@ -637,6 +637,16 @@ fn invites_are_created_revoked_inspected_and_accepted_as_the_python_does() {
                                       `identity import` printed on its host"
                     .into();
             }
+            // It says since what became of the group, and what helps there.
+            Some(m) if m.starts_with("the group is out of sync (") => {
+                let why = m.split(['(', ')']).nth(1).unwrap();
+                let why = if why == "None" { "unknown" } else { why };
+                let now = ended["refused"][2].as_str().unwrap();
+                let begins =
+                    format!("this device lost track of the group (out of sync: {why}), so ");
+                assert!(now.starts_with(&begins), "case {i}: {now}");
+                want["refused"][2] = now.into();
+            }
             _ => {}
         }
         if case["op"] == "create"

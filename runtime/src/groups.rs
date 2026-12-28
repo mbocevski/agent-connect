@@ -548,9 +548,7 @@ fn changeable<H: PolicyHost + ?Sized>(
     group_id: &str,
 ) -> Result<crate::store::GroupRow, GroupError> {
     let group = active_group(host, group_id)?;
-    if host.is_unconfirmed(&group.group_id)? {
-        return Err(resync_unconfirmed().into());
-    }
+    is_confirmed(host, &group)?;
     Ok(group)
 }
 
@@ -564,7 +562,20 @@ fn in_step<H: PolicyHost + ?Sized>(
     if group.out_of_sync {
         return Err(lost_track(host, &group)?.into());
     }
-    changeable(host, group_id)
+    is_confirmed(host, &group)?;
+    Ok(group)
+}
+
+/// Nothing is changed in a group that this instance came back to and that isn't
+/// confirmed yet.
+fn is_confirmed<H: PolicyHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+) -> Result<(), GroupError> {
+    if host.is_unconfirmed(&group.group_id)? {
+        return Err(resync_unconfirmed().into());
+    }
+    Ok(())
 }
 
 /// The refusal of what an instance can't do that lost track of `group`.
