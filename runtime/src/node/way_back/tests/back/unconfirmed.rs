@@ -3,7 +3,9 @@
 
 use super::decided::{CONNECTIONS, ENDS, QUEUED, TOLD};
 use super::*;
+use crate::node::api::Caller;
 use crate::node::outbox::tests::incoming_peer;
+use crate::pyjson;
 use agentconnect_core::policy::RemovePermission;
 
 /// `who` answers what the node asked, in the group as `who` has it.
@@ -415,4 +417,68 @@ async fn the_person_hears_of_the_first_message_that_waits() {
         r#"change_waiting {{"intent": "remove", "since": {since}, "messages_waiting": 0}}"#
     );
     assert_eq!(looks(&w), [first, second, change]);
+}
+
+/// Each change to the group is refused until it is confirmed, and leaves
+/// nothing behind: "done" would be a lie if this is a false copy. The person's
+/// leave is taken.
+#[tokio::test]
+async fn changes_are_refused_until_the_group_is_confirmed() {
+    let mut w = trip();
+    w.removes_members();
+    let cat = w.cat.client.instance().identity().to_owned();
+    let instance = format!("{:016x}", w.cat.client.instance().instance_id());
+    w.missed();
+    w.returns();
+    write(&w.node, "DELETE FROM outbox");
+    let proof = crate::tokens::HumanDigest::for_tests("human token");
+    let caller = Caller::Human(proof.admit("human token").unwrap());
+    let human = proof.admit("human token").unwrap();
+    let body = |v: Value| pyjson::loads(v.to_string().as_bytes(), 8).unwrap();
+    let node = &w.node;
+    let invite = body(json!({}));
+    let by_agent = node.create_invite(&Caller::Agent, &w.group, &invite).await;
+    let by_human = node.create_invite(&caller, &w.group, &invite).await;
+    let of_cats = body(json!({"instances": [instance]}));
+    let answers = [
+        ("the agent's invite", by_agent),
+        ("an invite", by_human),
+        (
+            "the policy",
+            node.change_policy(&caller, &w.group, &body(json!({"max_members": 5}))),
+        ),
+        (
+            "a role",
+            node.set_role(&human, &w.group, &cat, &body(json!({"role": "admin"}))),
+        ),
+        (
+            "the owner",
+            node.transfer_ownership(&human, &w.group, &body(json!({"identity": cat}))),
+        ),
+        (
+            "a removal",
+            node.remove_member(&human, &w.group, &cat, &body(json!({}))),
+        ),
+        (
+            "a device's removal",
+            node.remove_member(&human, &w.group, &cat, &of_cats),
+        ),
+    ];
+    for (what, answer) in answers {
+        let refused = answer.expect_err(what);
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (409, "resync_unconfirmed"),
+            "{what}"
+        );
+    }
+    assert_eq!(w.texts(OPEN), Vec::<String>::new());
+    assert_eq!(
+        w.texts("SELECT invite_id FROM invites"),
+        Vec::<String>::new()
+    );
+
+    node.leave(&caller, &w.group).unwrap();
+    // What it tells the others, and the leave itself.
+    assert_eq!(w.texts(OPEN), ["app queued", "proposal queued"]);
 }

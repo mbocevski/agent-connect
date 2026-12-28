@@ -1073,6 +1073,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
         self.stored(|tx| store::groups::get(tx, group_id))
     }
 
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
+        self.stored(|tx| store::membership::is_unconfirmed(tx, group_id))
+    }
+
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
         let (epoch, text) = self.core(group_id, |_, g| Ok((g.epoch(), g.policy()?.to_json()?)))?;
         self.epoch.set(Some(epoch));

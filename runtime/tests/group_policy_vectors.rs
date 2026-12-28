@@ -124,6 +124,11 @@ impl Host<'_> {
 }
 
 impl PolicyHost for Host<'_> {
+    /// Not in the vectors: the Python knew no return by re-sync.
+    fn is_unconfirmed(&self, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn me(&self) -> &str {
         ME
     }

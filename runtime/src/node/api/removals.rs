@@ -206,8 +206,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         active(t, group_id)?;
         let known = self.known(group_id)?;
         if known.unconfirmed {
-            let message = "this device came back to the group, and the group isn't confirmed yet";
-            return Err(refused(409, "resync_unconfirmed", message));
+            return Err(Stop::Refused(crate::groups::resync_unconfirmed()));
         }
         let has = |mailbox: Option<&str>| {
             let mut noted = known.noted.iter();

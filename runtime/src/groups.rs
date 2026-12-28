@@ -461,6 +461,14 @@ pub trait PolicyHost {
     /// The store's.
     fn group(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, GroupError>;
 
+    /// Whether this instance came back to the group, and it isn't confirmed yet
+    /// that it is the real one (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError>;
+
     /// The policy in force in the core's group state.
     ///
     /// # Errors
@@ -522,6 +530,27 @@ fn active_group<H: PolicyHost + ?Sized>(
         .ok_or_else(|| refused("not_found", "no such active group").into())
 }
 
+/// The active group, for a change that somebody asks for now.
+fn changeable<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<crate::store::GroupRow, GroupError> {
+    let group = active_group(host, group_id)?;
+    if host.is_unconfirmed(&group.group_id)? {
+        return Err(resync_unconfirmed().into());
+    }
+    Ok(group)
+}
+
+/// The refusal of a change to a group that isn't confirmed after a return: in a
+/// false copy it would look done, and be done nowhere else.
+pub(crate) fn resync_unconfirmed() -> ApiError {
+    refused(
+        "resync_unconfirmed",
+        "this device came back to the group, and the group isn't confirmed yet",
+    )
+}
+
 fn canonical(value: &Json) -> Vec<u8> {
     crate::send::canonical(value)
 }
@@ -559,7 +588,7 @@ pub fn change_policy<H: PolicyHost + ?Sized>(
     group_id: &str,
     intent: &Json,
 ) -> Result<&'static str, GroupError> {
-    let group = active_group(host, group_id)?;
+    let group = changeable(host, group_id)?;
     let current = host.policy(&group.group_id)?;
     let new = planned_policy(&current, intent, &host.identities(&group.group_id)?)?;
     if py_eq(&new, &current) {
@@ -816,7 +845,7 @@ pub fn remove_member<H: PolicyHost + ?Sized>(
     group_id: &str,
     identity: &str,
 ) -> Result<(), GroupError> {
-    let group = active_group(host, group_id)?;
+    let group = changeable(host, group_id)?;
     let intent = Json::Object(vec![
         ("type".into(), Json::from("remove")),
         ("identity".into(), Json::from(identity)),
@@ -845,7 +874,7 @@ pub fn remove_instances<H: PolicyHost + ?Sized>(
     instance_ids: &[String],
     mine: &str,
 ) -> Result<(), GroupError> {
-    let group = active_group(host, group_id)?;
+    let group = changeable(host, group_id)?;
     if instance_ids.is_empty()
         || instance_ids.len() > MAX_INSTANCES
         || !instance_ids.iter().all(|i| instance_id(i))
@@ -911,7 +940,7 @@ pub fn set_role<H: PolicyHost + ?Sized>(
     if !ROLES.contains(&role) {
         return Err(refused("bad_request", "role must be admin or member").into());
     }
-    let gid = active_group(host, group_id)?.group_id;
+    let gid = changeable(host, group_id)?.group_id;
     let present = host.identities(&gid)?.iter().any(|i| i == identity);
     if !present && role != "member" {
         return Err(refused("not_found", "no such member").into());
@@ -984,7 +1013,7 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
     identity: &str,
     keep_admin: bool,
 ) -> Result<&'static str, GroupError> {
-    let gid = active_group(host, group_id)?.group_id;
+    let gid = changeable(host, group_id)?.group_id;
     if !host.identities(&gid)?.iter().any(|i| i == identity) {
         return Err(refused("not_found", "no such member").into());
     }

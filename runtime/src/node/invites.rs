@@ -20,7 +20,7 @@ use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::store::invites::{self, InviteRow, NewInvite};
-use crate::store::{GroupRow, groups, kv, members};
+use crate::store::{groups, kv, members, membership};
 
 /// What the invites' host keeps on the node: what it reads of the
 /// configuration, and the invites being registered in this run
@@ -186,10 +186,15 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         crate::platform::in_transaction()
     }
 
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
+        self.node
+            .stored(|tx| membership::is_unconfirmed(tx, group_id))
+    }
+
     fn add_invite(
         &self,
         invite: &NewInvite<'_>,
-        allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
+        allowed: &crate::invites::Allowed<'_>,
     ) -> Result<(), GroupError> {
         #[cfg(test)]
         if let Some(adding) = super::lock(&self.node.invites.hooks.adding).take() {
@@ -197,7 +202,9 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         }
         let now = self.node.now_secs();
         self.node.stored(|tx| {
-            if let Err(refused) = allowed(groups::get(&*tx, invite.group_id)?.as_ref()) {
+            let unconfirmed = membership::is_unconfirmed(&*tx, invite.group_id)?;
+            if let Err(refused) = allowed(groups::get(&*tx, invite.group_id)?.as_ref(), unconfirmed)
+            {
                 return Ok(Err(refused));
             }
             invites::add_invite(tx, invite, now).map(Ok)
@@ -1813,6 +1820,9 @@ mod tests {
     /// the relay. An invite for another instance of its own needs no permission.
     #[tokio::test(flavor = "current_thread")]
     async fn a_right_withdrawn_as_an_invite_is_made_leaves_none_open() {
+        use crate::store::membership;
+
+        const CAME_BACK: &str = "back in a group that isn't confirmed";
         let withdrawn = "policy = json_set(policy, '$.owner', 'ac:v0:other', '$.invite', 'owner')";
         let digest = HumanDigest::for_tests("t");
         for (change, replica, want) in [
@@ -1821,14 +1831,26 @@ mod tests {
             ("status = 'left'", false, Some((404, "not_found"))),
             ("status = 'left'", true, Some((404, "not_found"))),
             ("out_of_sync = 1", false, Some((409, "out_of_sync"))),
+            (CAME_BACK, true, Some((409, "resync_unconfirmed"))),
         ] {
             let w = world();
             let node = Arc::new(w.node);
             let committing = Arc::clone(&node);
+            let group = w.group.clone();
             let sql = format!("UPDATE groups SET {change}");
             *crate::node::lock(&node.invites.hooks.adding) = Some(Box::new(move || {
                 committing
-                    .stored(|tx| tx.execute(&sql, &[]).map(drop))
+                    .stored(|tx| {
+                        if change == CAME_BACK {
+                            membership::set_unconfirmed(
+                                tx,
+                                &group,
+                                &membership::Unconfirmed::default(),
+                            )
+                        } else {
+                            tx.execute(&sql, &[]).map(drop)
+                        }
+                    })
                     .unwrap();
             }));
             let human = Caller::Human(digest.admit("t").unwrap());

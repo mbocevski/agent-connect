@@ -286,6 +286,42 @@ async fn auto_approve_queues_the_add() {
     w.node.stop().await;
 }
 
+/// In a group that isn't confirmed after a return, nothing approves a request
+/// by itself: it waits for the human, whose approval is refused until then and
+/// leaves it pending.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_approved_in_an_unconfirmed_group() {
+    let w = world("unconfirmed", |c| c.auto_approve = true);
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let back = crate::store::membership::Unconfirmed::default();
+    let unconfirmed = |tx: &mut dyn crate::platform::Tx| {
+        crate::store::membership::set_unconfirmed(tx, &w.group, &back)
+    };
+    w.node.stored(unconfirmed).unwrap();
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let statuses = || query(&w.node, "SELECT status FROM approvals");
+    let commits = || count(&w, "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'");
+    assert_eq!(statuses(), [[text("pending")]]);
+    assert_eq!(events(&w, "pending_approval").len(), 1);
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let id = env["msg_id"].as_str().unwrap();
+    let refused = w.node.approve(&human, id, None).unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (409, "resync_unconfirmed")
+    );
+    assert_eq!((statuses(), commits()), (vec![vec![text("pending")]], 0));
+    w.node
+        .stored(|tx| crate::store::membership::clear_unconfirmed(tx, &w.group, 0))
+        .unwrap();
+    w.node.approve(&human, id, None).unwrap();
+    assert_eq!((statuses(), commits()), (vec![vec![text("approving")]], 1));
+    w.node.stop().await;
+}
+
 /// The same request again under another id is a replay: dropped with one
 /// audit row and nothing else, no second approval or event.
 #[tokio::test(flavor = "current_thread")]
@@ -849,6 +885,33 @@ async fn a_block_withdraws_an_approved_join() {
         node.stop().await;
         drop(dir);
     }
+}
+
+/// Nor does a rule approve one in a group that isn't confirmed after a return:
+/// the request waits for the human, with no connection and no use of the rule.
+#[tokio::test(flavor = "current_thread")]
+async fn no_rule_approves_a_join_in_an_unconfirmed_group() {
+    let w = world("pinned-unconfirmed", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let back = crate::store::membership::Unconfirmed::default();
+    w.node
+        .stored(|tx| crate::store::membership::set_unconfirmed(tx, &w.group, &back))
+        .unwrap();
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(inbox_state(&w, &env).as_deref(), Some("done"));
+    assert_eq!(
+        query(&w.node, "SELECT status FROM approvals"),
+        [[text("pending")]]
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM rule_uses"), 0);
+    assert_eq!(events(&w, "auto_approved").len(), 0);
+    assert_eq!(events(&w, "pending_approval").len(), 1);
+    w.node.stop().await;
 }
 
 /// A pin is authority for joins only on an invite made `--pinned-only`
