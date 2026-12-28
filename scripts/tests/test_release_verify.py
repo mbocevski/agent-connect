@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -174,6 +175,110 @@ def test_release_verify_checks_the_signatures() -> None:
     pinned = 'release_repo := env("AC_RELEASE_REPO", "mbocevski/agent-connect")'
     assert pinned in text.splitlines()
     assert "{{ release_repo }}" in body
+
+
+# Stands in for gh, as far as `release-verify` uses it: a release with two files,
+# and provenance under $FAKE_IDENTITY. Like gh, it takes any run of the repository
+# unless it is told which one. $FAKE_OTHER is the one thing that $FAKE_OTHER_IDENTITY
+# made instead.
+FAKE_GH = """#!/bin/sh
+if [ "$1 $2" = "release download" ]; then
+  mkdir -p "$5"
+  for f in one two; do echo x >"$5/$f"; echo '{}' >"$5/$f.sigstore.json"; done
+  exit 0
+fi
+[ "$1 $2" = "attestation verify" ] || exit 2
+what=$3 wanted=
+shift 3
+while [ $# -gt 0 ]; do
+  [ "$1" = --cert-identity ] && wanted=$2
+  shift
+done
+made_by=$FAKE_IDENTITY
+case "$what" in "$FAKE_OTHER") made_by=$FAKE_OTHER_IDENTITY ;; esac
+echo "$what" >>"$FAKE_LOG.gh"
+if [ -n "$wanted" ] && [ "$wanted" != "$made_by" ]; then
+  echo "expected $wanted, got $made_by" >&2
+  exit 1
+fi
+"""
+IMAGES = "oci://ghcr.io/example/agentconnect-{}:1.2.3"
+
+
+def _release_verify(
+    tmp_path: Path, other: str = "nothing", other_identity: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """`just release-verify 1.2.3` in a directory of its own."""
+    shutil.copy(JUSTFILE, tmp_path / "justfile")
+    (tmp_path / "scripts").mkdir()
+    for script in ("verify-signatures.sh", "verify-npm.sh"):
+        shutil.copy(REPO / "scripts" / script, tmp_path / "scripts" / script)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("gh", FAKE_GH), ("cosign", FAKE_COSIGN)):
+        (bin_dir / name).write_text(text, encoding="utf-8")
+        (bin_dir / name).chmod(0o700)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "AC_RELEASE_REPO": OWNER_REPO,
+        "FAKE_LOG": str(tmp_path / "calls"),
+        "FAKE_BAD": "",
+        "FAKE_IDENTITY": IDENTITY,
+        "FAKE_OTHER": other,
+        "FAKE_OTHER_IDENTITY": other_identity,
+    }
+    return subprocess.run(
+        ["just", "release-verify", "1.2.3"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_a_release_whose_provenance_names_the_tag_verifies(tmp_path: Path) -> None:
+    result = _release_verify(tmp_path)
+    assert result.returncode == 0, result.stderr
+    asked = (tmp_path / "calls.gh").read_text(encoding="utf-8").split()
+    assert asked == ["one", "two", IMAGES.format("relay"), IMAGES.format("directory")]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        IDENTITY.replace(REF, "refs/heads/dryrun/1.2.3"),
+        IDENTITY.replace("release.yml", "nightly.yml"),
+    ],
+)
+@pytest.mark.parametrize("what", ["one", "two", IMAGES.format("relay"), IMAGES.format("directory")])
+def test_provenance_of_another_run_is_refused(tmp_path: Path, what: str, identity: str) -> None:
+    """A dry run on a branch attests what it builds too."""
+    result = _release_verify(tmp_path, what, identity)
+    assert result.returncode != 0
+    assert f"got {identity}" in result.stderr
+
+
+def test_every_provenance_check_a_user_is_told_to_run_names_the_workflow_and_the_tag() -> None:
+    found = 0
+    for rel in (
+        "justfile",
+        "SECURITY.md",
+        "directory/README.md",
+        "docs/relay-operations.md",
+        "scripts/release-notes.sh",
+    ):
+        text = (REPO / rel).read_text(encoding="utf-8")
+        # Up to what ends the command: a code span's or a line's end, or a `;`.
+        # In a paragraph a code span may go on in the next line.
+        for command in re.findall(r"gh attestation verify\s[^`;]*?--repo[^`;]*", text):
+            found += 1
+            assert re.search(
+                r"--cert-identity\s+\"?https://.+?/\.github/workflows/release\.yml@refs/tags/v",
+                command,
+            ), f"{rel}: {command}"
+    assert found == 7
 
 
 def _steps(job: str) -> list[str]:

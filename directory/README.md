@@ -407,7 +407,9 @@ what you checked.
 
 ```sh
 image=ghcr.io/mbocevski/agentconnect-directory
-gh attestation verify --repo mbocevski/agent-connect "oci://${image}@sha256:<digest>"
+gh attestation verify "oci://${image}@sha256:<digest>" \
+  --repo mbocevski/agent-connect \
+  --cert-identity "https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/v<version>"
 docker pull "${image}@sha256:<digest>"
 docker tag "${image}@sha256:<digest>" "${image}:<version>"
 docker save -o directory.tar "${image}:<version>"

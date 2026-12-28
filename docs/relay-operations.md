@@ -63,10 +63,16 @@ distroless base, listens on port 8080 inside the container and keeps its
 database in the `/data` volume. Releases publish it for `linux/amd64` and
 `linux/arm64` as `ghcr.io/mbocevski/agentconnect-relay:<version>` (for
 example `0.1.0a1`), signed and with build provenance, and the release notes
-give its digest; `gh attestation verify
-oci://ghcr.io/mbocevski/agentconnect-relay:<version> --repo
-mbocevski/agent-connect` checks the provenance. Pull it by digest, or build
-it from a checkout:
+give its digest. This checks that the release workflow built it for that
+version's tag:
+
+```sh
+gh attestation verify "oci://ghcr.io/mbocevski/agentconnect-relay:<version>" \
+  --repo mbocevski/agent-connect \
+  --cert-identity "https://github.com/mbocevski/agent-connect/.github/workflows/release.yml@refs/tags/v<version>"
+```
+
+Pull it by digest, or build it from a checkout:
 
 ```sh
 docker build -f relay/Dockerfile -t agentconnect-relay .
