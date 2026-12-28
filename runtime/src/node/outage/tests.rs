@@ -226,7 +226,7 @@ impl World {
             self.timer.as_ref(),
             backoff,
         );
-        let mut taken = Box::pin(worker.take(frame.clone()));
+        let mut taken = std::pin::pin!(worker.take(frame.clone()));
         let mut waited = Duration::ZERO;
         while taken
             .as_mut()
@@ -1088,7 +1088,7 @@ fn take_with(w: &World, frame: &Value, after_a_try: &dyn Fn()) {
     let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("outage/take")).unwrap();
     let (clock, timer) = (w.clock.as_ref(), w.timer.as_ref());
     let mut worker = Inbound::new(&*w.node, &counter, clock, timer, backoff);
-    let mut taken = Box::pin(worker.take(frame.clone()));
+    let mut taken = std::pin::pin!(worker.take(frame.clone()));
     let mut waited = 0;
     let mut context = Context::from_waker(Waker::noop());
     while taken.as_mut().poll(&mut context).is_pending() {
@@ -1229,7 +1229,7 @@ fn outlasts_damaged_pages(
             };
             let replay = || {
                 if replayed {
-                    let mut replay = Box::pin(w.node.replay());
+                    let mut replay = std::pin::pin!(w.node.replay());
                     let mut context = Context::from_waker(Waker::noop());
                     while replay.as_mut().poll(&mut context).is_pending() {
                         w.timer.advance(Duration::from_secs(20));
@@ -1414,7 +1414,7 @@ fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again(
             cat,
         };
         let replay = || {
-            let mut replay = Box::pin(w.node.replay());
+            let mut replay = std::pin::pin!(w.node.replay());
             let mut context = Context::from_waker(Waker::noop());
             while replay.as_mut().poll(&mut context).is_pending() {
                 w.timer.advance(Duration::from_secs(20));
