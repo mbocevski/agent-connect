@@ -54,6 +54,7 @@ from agentconnect.mcp.tools import BY_NAME, TOOLS, check_args, message_view
 from agentconnect.payloads import LEASE_SECS
 from agentconnect.runtime import Runtime
 from agentconnect.tokens import API_TOKEN_FILE
+from agentconnect_harness.routes import check_fields
 
 ENV = {"HOME": "/home/u", "XDG_DATA_HOME": "/data"}
 
@@ -249,6 +250,8 @@ class Owner:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        body = json.loads(request.content) if request.content else None
+        check_fields(request.method, request.url.path, body)
         if self.fail:
             raise self.fail.pop(0)("down")
         assert request.headers["authorization"] == "Bearer agent-token"

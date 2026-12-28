@@ -45,7 +45,7 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::trusted;
 use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 type Native = Node<NativeTransport, TokioTimer>;
@@ -370,6 +370,16 @@ fn seat_the_recorded_senders(node: &Native) {
         .unwrap();
 }
 
+/// The recorded cases (file, case) that the node answers otherwise since the
+/// recording was frozen, and the `400 bad_request` it answers. An extra field
+/// was ignored there; it is refused now, since a misspelt `sender` would
+/// change the limits of the whole group.
+const CHANGED_SINCE: [(&str, &str, &str); 1] = [(
+    "runtime-api-routes-safety.json",
+    "set_safety/unknown_key",
+    "unknown field; this route takes: set, sender",
+)];
+
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
@@ -387,6 +397,15 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
             undraw(&mut got.payload, case, &label);
             unkey(&mut got.payload);
             let body = pyjson::dumps(&got.payload);
+            let changed = CHANGED_SINCE
+                .iter()
+                .find(|(file, c, _)| *file == name && case["name"] == *c);
+            if let Some((_, _, message)) = changed {
+                let said: Value = serde_json::from_str(&body).unwrap();
+                let want = json!({"code": "bad_request", "message": message});
+                assert_eq!((got.status, said), (400, want), "{label}");
+                continue;
+            }
             match case["kind"].as_str().unwrap() {
                 "same" => {
                     let want = &case["answer"];
@@ -467,6 +486,142 @@ fn the_devices_routes_answer_as_written() {
 #[test]
 fn whom_the_human_names_is_checked_as_written() {
     check_written("runtime-api-routes-named.json");
+}
+
+#[test]
+fn a_field_the_route_doesnt_know_is_refused_as_written() {
+    check_written("runtime-api-routes-fields.json");
+}
+
+/// Nothing is queued or stored for a request that is refused so. The same
+/// requests with the fields spelled right do queue or store something.
+#[tokio::test]
+async fn a_request_with_an_unknown_field_leaves_no_trace() {
+    let file = load("runtime-api-routes-fields.json");
+    let (_dir, node, tokens) = node(&file);
+    let traces = |node: &Native| {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let sql = "SELECT 1 FROM outbox UNION ALL SELECT 1 FROM group_safety \
+                           UNION ALL SELECT 1 FROM events";
+                tx.query(sql, &[]).map(|rows| rows.len())
+            })
+            .unwrap()
+    };
+    let router = Router::new(Arc::clone(&node));
+    let before = traces(&node);
+    let mut refused = 0;
+    for case in file["cases"].as_array().unwrap() {
+        let got = answer(&router, case, &head_text(case, &tokens)).await;
+        refused += u32::from(got.status == 400);
+        assert_eq!(traces(&node), before, "{}", case["name"]);
+    }
+    assert_eq!(refused, 18);
+    for (name, wrong, right) in [
+        ("set_safety/sendr", "sendr", "sender"),
+        ("send/too_agent", "too", "to"),
+    ] {
+        let cases = file["cases"].as_array().unwrap();
+        let mut case = cases.iter().find(|c| c["name"] == name).unwrap().clone();
+        let body = case["body"].as_str().unwrap().replace(wrong, right);
+        case["body"] = body.into();
+        let had = traces(&node);
+        let got = answer(&router, &case, &head_text(&case, &tokens)).await;
+        assert_eq!(got.status, 200, "{name}");
+        assert!(traces(&node) > had, "{name}");
+    }
+}
+
+/// A refusal says nothing of what was sent, whatever stands where a field's
+/// name belongs, also beside a misspelled one.
+#[tokio::test]
+async fn a_refused_field_isnt_repeated() {
+    let file = load("runtime-api-routes-fields.json");
+    let (_dir, node, tokens) = node(&file);
+    let router = Router::new(node);
+    let cases = file["cases"].as_array().unwrap();
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap().clone();
+    let mut said = Vec::new();
+    for name in ["remove/instance", "set_safety/sendr", "send/addresee_agent"] {
+        let mut case = case(name);
+        for key in [
+            "correcthorsebattery",
+            "hunter2hunter2",
+            &"x".repeat(200_000),
+        ] {
+            let mut body: Value = serde_json::from_str(case["body"].as_str().unwrap()).unwrap();
+            body[key] = json!(key);
+            case["body"] = body.to_string().into();
+            let got = answer(&router, &case, &head_text(&case, &tokens)).await;
+            assert_eq!(got.status, 400, "{name}");
+            let text = Value::from(&got.payload).to_string();
+            assert!(!text.contains(key), "{name}: {text}");
+            assert!(text.len() < 300, "{name}: {}", text.len());
+            said.push(text.contains("did you mean"));
+        }
+    }
+    assert_eq!(said, [true; 9]);
+}
+
+/// Each field that `routes.json` lists for a route that refuses the others
+/// passes the check and is read: a value of another type is refused for what
+/// it is, where the request without it isn't.
+#[tokio::test]
+async fn a_route_that_refuses_other_fields_reads_each_of_its_own() {
+    let file = load("runtime-api-routes-fields.json");
+    let (_dir, node, tokens) = node(&file);
+    let router = Router::new(node);
+    let group = "fIdXQ_h9VnIUKzSKeIp6xw";
+    let mut seen = Vec::new();
+    for entry in routes::table() {
+        // What the request needs besides the field.
+        let good = match entry.handler.as_str() {
+            "_create_invite" | "_remove" => json!({}),
+            "_send" => json!({"text": "hello"}),
+            "_set_safety" => json!({"set": {}}),
+            "_trust_revoke" => json!({"group_id": group}),
+            _ => continue,
+        };
+        seen.push(entry.handler.as_str());
+        assert!(routes::EXACT.contains(&entry.handler.as_str()));
+        assert!(
+            entry
+                .summary
+                .contains("A field that isn't listed here is refused")
+        );
+        let target = entry
+            .path
+            .replace("{gid}", group)
+            .replace("{identity}", "ac:v0:peer");
+        let mut case = json!({"method": "POST", "target": target, "who": "human",
+            "socket": "main", "human_allowed": true, "restricted_allowed": true, "accept": ""});
+        if entry.handler != "_create_invite" {
+            // That one goes on to the relay, which isn't there.
+            case["body"] = good.to_string().into();
+            let got = answer(&router, &case, &head_text(&case, &tokens)).await;
+            assert_ne!(got.status, 400, "{}", entry.handler);
+        }
+        let Json::Object(shape) = &entry.request else {
+            panic!("{} takes no body", entry.handler);
+        };
+        for (field, kind) in shape {
+            let field = field.trim_end_matches('?');
+            let mut body = good.clone();
+            body[field] = match kind {
+                Json::String(s) if s == "str" => json!(7),
+                _ => json!("another type"),
+            };
+            case["body"] = body.to_string().into();
+            let got = answer(&router, &case, &head_text(&case, &tokens)).await;
+            let said = pyjson::dumps(&got.payload);
+            assert_eq!(got.status, 400, "{} {field}: {said}", entry.handler);
+            assert!(!said.contains("unknown field"), "{field}: {said}");
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, routes::EXACT);
 }
 
 #[test]

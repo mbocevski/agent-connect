@@ -475,6 +475,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             Ok(caller) => caller,
             Err(e) => return Some(e.into()),
         };
+        // Before the handler, so a refused request has done nothing.
+        if let Err(e) = routed.entry.check_fields(&body) {
+            return Some(e.into());
+        }
         let request = Request {
             caller,
             params: Params::new(&routed.params, &routed.query),

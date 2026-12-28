@@ -17,6 +17,7 @@ from agentconnect.apiclient import ApiClientError
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.sas_emoji import SAS_EMOJI
 from agentconnect.shapes import conforms
+from agentconnect_harness.routes import check_fields
 
 runner = CliRunner()
 GID = "G" * 43
@@ -122,6 +123,7 @@ class FakeApi:
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         key = f"{method} {path}"
         self.calls.append((self.human, key, body))
+        check_fields(method, path, body)
         value = self.routes[key]
         if isinstance(value, list):  # successive answers
             value = value.pop(0) if len(value) > 1 else value[0]

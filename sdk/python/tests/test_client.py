@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 import agentconnect_sdk
+from agentconnect_harness.routes import check_fields
 from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
@@ -37,6 +38,8 @@ class FakeDaemon:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        sent = json.loads(request.content) if request.content else None
+        check_fields(request.method, request.url.path, sent)
         status, body = self.replies.get(
             (request.method, request.url.path), (404, {"code": "not_found", "message": "no"})
         )
@@ -212,6 +215,21 @@ async def test_daemon_errors_become_exceptions(client: AgentConnect, daemon: Fak
     with pytest.raises(AgentConnectError) as info:
         await client.status()
     assert info.value.code == "error"
+
+
+async def test_a_daemon_that_refuses_a_field_says_which_it_takes(
+    client: AgentConnect, daemon: FakeDaemon
+) -> None:
+    """What a daemon of an older version answers a field it doesn't have."""
+    message = "unknown field; this route takes: text, body, to, kind"
+    refused = (400, {"code": "bad_request", "message": message})
+    daemon.replies[("POST", "/v0/groups/g1/messages")] = refused
+    with pytest.raises(AgentConnectError) as info:
+        await client.group("g1").send("hello", instance="0123456789abcdef")
+    assert (info.value.code, info.value.status) == ("bad_request", 400)
+    assert message in str(info.value)
+    assert "0123456789abcdef" not in str(info.value)
+    assert len(daemon.requests) == 1, "not sent again"
 
 
 async def test_an_unreachable_daemon_is_not_running(isolated_env: None, data_dir: Path) -> None:
