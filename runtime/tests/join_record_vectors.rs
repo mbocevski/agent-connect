@@ -243,6 +243,11 @@ impl ApproveHost for Host<'_> {
         Ok(self.c("room").as_i64())
     }
 
+    /// Not in the vectors: the Python doesn't ask.
+    fn role_held(&self, _: &dyn Tx, _: &str, _: &str) -> Result<Option<&'static str>, GroupError> {
+        Ok(None)
+    }
+
     fn used_by(&self, _: &dyn Tx, _: Option<&str>) -> Result<Vec<Introduced>, StorageError> {
         unreachable!("the approval is the stand-in's")
     }
@@ -314,11 +319,6 @@ impl RecordHost for Host<'_> {
     /// Not in the vectors: the Python doesn't ask.
     fn listed(&self, _: &dyn Tx, _: &str, _: &str) -> Result<bool, GroupError> {
         Ok(false)
-    }
-
-    /// Not in the vectors: the Python doesn't ask.
-    fn role_held(&self, _: &dyn Tx, _: &str, _: &str) -> Result<Option<&'static str>, GroupError> {
-        Ok(None)
     }
 
     fn group(&self, _: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {

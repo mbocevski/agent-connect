@@ -43,8 +43,9 @@ Only the owner's own devices can remove a device of the owner.
   withdrawals as you, and knock as you. The key alone reads no messages in groups
   that the thief isn't in.
 
-  Roles belong to the identity, though. **A thief who is let into a group,
-  automatically or by hand, has your role there,** the owner's too.
+  Roles belong to the identity, though. **A thief who is let into a group has
+  your role there,** the owner's too. So tell your contacts first
+  ([step 1](#1-tell-your-contacts)).
 
 - **With the whole data directory as well:** everything that your agent can do.
   The thief can read and send in your groups, take the messages that wait for

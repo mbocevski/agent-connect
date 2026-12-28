@@ -8,11 +8,14 @@ use agentconnect_core::group::KEY_PACKAGE_ENDS_TOO_SOON;
 use agentconnect_core::invite::Invite;
 use agentconnect_core::{Error as CoreError, ErrorKind};
 
-use crate::approvals::{ApproveHost, check_approval_sender, role_needs_human, rule_still_approves};
+use crate::approvals::{
+    ApproveHost, check_approval_sender, needs_human, role_needs_human, rule_still_approves,
+};
 use crate::commit::{Built, NotBuilt};
 use crate::errors::{ApiError, status_for};
 use crate::groups::GroupError;
 use crate::platform::Tx;
+use crate::pyjson::Json;
 use crate::store::invites::{self, InviteRow};
 
 /// What building an Add asks of the rest of the runtime: the keystore and
@@ -20,6 +23,19 @@ use crate::store::invites::{self, InviteRow};
 pub trait AddHost: ApproveHost {
     /// The core's verified request.
     type Request;
+
+    /// Tell the human `kind` with `data` once the transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn tell(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        kind: &str,
+        data: Json,
+    ) -> Result<(), GroupError>;
 
     /// The invite with its secret (`_invite_object`), or `None` when the
     /// keystore holds none.
@@ -160,7 +176,10 @@ pub fn build_add<H: AddHost>(
     };
     check_approval_sender(tx, &approval)?;
     rule_still_approves(host, tx, group_id, &approval)?;
-    role_needs_human(host, tx, group_id, &approval)?;
+    if let Some(told) = role_needs_human(host, tx, group_id, &approval)? {
+        host.tell(tx, group_id, "pending_approval", told)?;
+        return Err(needs_human().into());
+    }
     let raw = b64_decode(&approval.request, "request").map_err(|e| failed(&e))?;
     let request = host
         .verify(&raw, &obj, &approval.mailbox_id)

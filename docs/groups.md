@@ -289,7 +289,8 @@ is `group_owner` or `group_admin`. Approve it only if that person told you, in
 a way you trust, that they are adding the device, and give the device key they
 read to you with `--device-key`. If an identity becomes an admin after
 `auto_approve` or a standing rule approved its request, but before it was added,
-the request comes back to `agentconnect approvals`. A set-up that adds devices
+the request comes back to `agentconnect approvals`, with a second
+`pending_approval` event that has the warning. A set-up that adds devices
 of an owner or an admin with nobody there needs a pinned [replica
 invite](#replicas), made on one of their own devices.
 
@@ -621,8 +622,9 @@ two steps, both for the human:
    instance, set the host up anew with `identity import`, and pin a new replica
    invite to the key that it prints. That doesn't take your identity key away
    from whoever has the copy. They can still ask to join as you. A request to
-   you waits for you, but one to another member is decided there, by
-   `auto_approve` too if it's on. So watch for `instance_joined` with your
+   you waits for you, but one to another member is decided there. If you own the
+   group or are an admin, that member's person is asked. Otherwise
+   `auto_approve` decides, if it's on. So watch for `instance_joined` with your
    identity. If the key itself is out, only a new identity helps:
    [When your identity key has leaked](leaked-key.md) has the steps.
 

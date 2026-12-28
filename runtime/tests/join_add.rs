@@ -99,6 +99,10 @@ impl ApproveHost for Host {
 impl AddHost for Host {
     type Request = String;
 
+    fn tell(&self, _: &mut dyn Tx, _: &str, _: &str, _: Json) -> Result<(), GroupError> {
+        Ok(())
+    }
+
     fn invite_object(&self, invite: &InviteRow) -> Result<Option<Invite>, GroupError> {
         self.call(format!("invite_object:{}", invite.invite_id));
         if self.keystore_fails {

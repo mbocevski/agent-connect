@@ -2197,10 +2197,99 @@ async fn a_role_given_before_the_add_is_built_sends_the_request_to_the_human() {
             let open = "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL";
             assert_eq!(count(&w, open), 0, "{label}");
             assert_eq!(listed_for_the_human(&w)[0]["claims"], "group_admin");
+            // The human is told of it again, now with whose device it is.
+            let told = events(&w, "pending_approval");
+            assert_eq!(told.len(), 2, "{label}");
+            assert!(told[0].get("warning").is_none(), "{label}");
+            let key = crate::device_key::device_key(&w.joiner.instance().public_key());
+            let mut again = told[0].clone();
+            again["claims"] = json!("group_admin");
+            again["device_key"] = json!(key);
+            again["warning"] = listed_for_the_human(&w)[0]["warning"].clone();
+            assert_eq!(told[1], again, "{label}");
             // Approved by the human, it is added.
             approval(&w, id).unwrap();
             assert_eq!(build(&w, id), None, "{label}");
         }
+        w.node.stop().await;
+    }
+}
+
+/// The event that tells the human again can't be stored: nothing of the step
+/// stays, and the next build tells them after all.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_that_cannot_be_told_again_stays_approved_until_it_can() {
+    let w = world("role-untold", |_| ());
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, true);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let id = env["msg_id"].as_str().unwrap();
+    give_role(&w, &identity, "admin");
+    let run = |sql: &str| w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    let state = || {
+        let open = "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL";
+        let queued = "SELECT COUNT(*) FROM outbox WHERE kind = 'commit' AND state = 'queued'";
+        let told = events(&w, "pending_approval").len();
+        (
+            statuses(&w, &[id]),
+            count(&w, open),
+            count(&w, queued),
+            told,
+        )
+    };
+    let before = state();
+    assert_eq!(before, (vec!["approving".to_owned()], 1, 1, 1));
+    run(
+        "CREATE TRIGGER stuck BEFORE INSERT ON events WHEN new.type = 'pending_approval' \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+    );
+    assert!(crate::node::joins::build_join_add(&w.node, &w.group, id).is_err());
+    assert_eq!(state(), before);
+    run("DROP TRIGGER stuck");
+    assert_eq!(build(&w, id).as_deref(), Some("needs_human"));
+    assert_eq!(state(), (vec!["pending".to_owned()], 0, 0, 2));
+    w.node.stop().await;
+}
+
+/// Make `admin` an admin in the core's policy alone: the commit is merged, and
+/// the store hasn't followed yet.
+fn admin_in_the_core_only(w: &World, admin: &str) {
+    let gid = agentconnect_core::encoding::b64_decode(&w.group, "group_id").unwrap();
+    let databases = w.node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    let mut policy = group.policy().unwrap();
+    policy.admins = vec![admin.to_owned()];
+    let made = group.set_policy(&client, &policy).unwrap();
+    group.confirm_pending_commit(&client, &made.msg_id).unwrap();
+}
+
+/// A role that the group has given counts from its commit on, before the
+/// store's copy of the policy has followed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_role_counts_before_the_store_has_followed_the_commit() {
+    for given in ["before the request", "before the build"] {
+        let w = world(&format!("role-core-{given}"), |c| c.auto_approve = true);
+        let identity = w.joiner.instance().identity().to_owned();
+        if given == "before the request" {
+            admin_in_the_core_only(&w, &identity);
+        }
+        let secret = invite(&w, 1);
+        let (raw, mailbox) = request(&w.joiner, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        let id = env["msg_id"].as_str().unwrap();
+        if given == "before the build" {
+            assert_eq!(statuses(&w, &[id]), ["approving"], "{given}");
+            admin_in_the_core_only(&w, &identity);
+            assert_eq!(build(&w, id).as_deref(), Some("needs_human"), "{given}");
+        }
+        assert_eq!(statuses(&w, &[id]), ["pending"], "{given}");
+        let told = events(&w, "pending_approval").pop().unwrap();
+        assert_eq!(told["claims"], "group_admin", "{given}");
         w.node.stop().await;
     }
 }

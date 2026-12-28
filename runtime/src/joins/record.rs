@@ -14,7 +14,8 @@ use agentconnect_core::encoding::b64;
 use super::receive::{Verified, flood_event};
 use super::{JOIN_IDENTITY_FULL, MAX_PENDING_PER_IDENTITY};
 use crate::approvals::{
-    APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_fields, pinned_to_key, role_holder_fields,
+    APPROVAL_TIMEOUT_SECS, ApproveHost, asked_by, own_identity_fields, pinned_to_key,
+    role_holder_fields,
 };
 use crate::device_key::Pin;
 use crate::evaluation::Decision;
@@ -86,19 +87,6 @@ pub trait RecordHost: ApproveHost {
     ///
     /// The store's.
     fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError>;
-
-    /// The role above a member's that the group's policy gives `identity`, if
-    /// any (`approvals::role_held`).
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn role_held(
-        &self,
-        tx: &dyn Tx,
-        group_id: &str,
-        identity: &str,
-    ) -> Result<Option<&'static str>, GroupError>;
 
     /// The group, as stored.
     ///
@@ -464,15 +452,14 @@ fn body<H: RecordHost + ?Sized>(
         ]),
     )?;
     let waiting = host.pending(tx, invite_id, Some(&verified.identity), since)?;
-    let mut told = vec![
-        ("request_id".into(), text(request_id)),
-        ("identity".into(), text(&verified.identity)),
-        ("instance_id".into(), text(&verified.instance_id)),
-        ("mailbox_id".into(), text(&verified.mailbox_id)),
-        ("display_name".into(), text(&verified.display_name)),
-        ("display_name_verified".into(), Json::Bool(false)),
-        ("identity_requests".into(), int(waiting)),
-    ];
+    let mut told = asked_by(
+        request_id,
+        &verified.identity,
+        Some(&verified.instance_id),
+        &verified.mailbox_id,
+        &verified.display_name,
+        waiting,
+    );
     if own {
         let key = Some(&verified.sig_key);
         told.extend(own_identity_fields(key, pinned_to_key(invite)));

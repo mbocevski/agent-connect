@@ -144,7 +144,7 @@ fn load(tx: &dyn Tx) -> Result<MemoryLedger, GroupError> {
 }
 
 /// A failure of the node's, as the join's steps report one.
-fn group_error(f: Failure) -> GroupError {
+pub(super) fn group_error(f: Failure) -> GroupError {
     match f.kind {
         Kind::Fails => GroupError::Corrupt(f.reason),
         _ => GroupError::Failed(f.reason),
@@ -158,7 +158,7 @@ fn core(e: &CoreError) -> GroupError {
 
 /// The event's cause, if its data names one (`flood_event`'s), and the
 /// rest of its data: the Python's `emit(…, cause=…, **data)`.
-fn split_cause(data: Json) -> (Option<String>, Json) {
+pub(super) fn split_cause(data: Json) -> (Option<String>, Json) {
     let Json::Object(members) = data else {
         return (None, data);
     };
@@ -512,6 +512,15 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for TxJoins<'_, '_,
         super::joins::room(self.t.node, tx, group_id)
     }
 
+    fn role_held(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<&'static str>, GroupError> {
+        super::joins::role_held(self.t.node, tx, group_id, identity)
+    }
+
     fn used_by(
         &self,
         tx: &dyn Tx,
@@ -620,15 +629,6 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
 
     fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError> {
         Ok(crate::approvals::listed(tx, group_id, mailbox_id)?)
-    }
-
-    fn role_held(
-        &self,
-        tx: &dyn Tx,
-        group_id: &str,
-        identity: &str,
-    ) -> Result<Option<&'static str>, GroupError> {
-        Ok(crate::approvals::role_held(tx, group_id, identity)?)
     }
 
     fn group(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
