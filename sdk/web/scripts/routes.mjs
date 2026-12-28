@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const [
   table = here("../../../runtime/src/api_server/routes.json"),
-  mine = here("../browser-routes.json"),
+  mine = here("../../../testdata/runtime-browser-routes.json"),
   out = here("../src/routes.gen.ts"),
 ] = process.argv.slice(2);
 

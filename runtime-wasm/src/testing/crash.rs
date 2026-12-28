@@ -107,7 +107,7 @@ async fn open(name: &str) -> Result<(), JsError> {
     if MEMBER.with_borrow(Option::is_some) {
         return Ok(());
     }
-    let files = OpfsStorage::install().await.map_err(js)?;
+    let files = OpfsStorage::install(TESTS).await.map_err(js)?;
     let (keys, instance) = member_keys(name, false).await?;
     let dir = BrowserHost::new(keys)
         .data_dir(OPFS_VFS, &files.files)

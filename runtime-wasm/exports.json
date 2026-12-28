@@ -1,0 +1,8 @@
+{
+  "functions": ["onEnd", "openMember"],
+  "classes": {
+    "AgentHandle": ["call"],
+    "HumanHandle": ["call"],
+    "Opened": ["identity", "stop", "takeAgent", "takeHuman"]
+  }
+}

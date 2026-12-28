@@ -120,6 +120,8 @@ impl From<&HostError> for Why {
             HostError::Node(NodeError::Identity(IdentityError::DbKeyMissing)) => Self::Lost,
             HostError::Setting(_)
             | HostError::Config(_)
+            | HostError::NotAWorker
+            | HostError::Name
             | HostError::Relay(_)
             | HostError::Node(NodeError::NoRelay | NodeError::NativeOnly(_)) => Self::Settings,
             _ => Self::Other,

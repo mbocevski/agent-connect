@@ -1,0 +1,6 @@
+{
+  "description": "The routes of the local API that a browser member's two handles open, the agent's and the person's (BROWSER_AGENT and BROWSER_PERSON, runtime/src/api_server/routes.rs; ADR-011 section 7), method and path as in routes.json. A test there compares them with the code, runtime-wasm/tests/node.mjs with what the handles open, and runtime-wasm/tests/calls.mjs with what the worker's functions call (runtime-wasm/js/calls.js).",
+  "suites": [
+    "rust"
+  ]
+}

@@ -6,6 +6,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { LIST, file } from "../../../runtime-wasm/tests/exports.mjs";
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(readFileSync(`${root}/package.json`, "utf8"));
 const [packed] = JSON.parse(
@@ -88,26 +90,26 @@ test("what is installed to build it has an allowed licence", () => {
   }
 });
 
+// One line of `debugString`, wasm-bindgen's helper that prints a value for an
+// error's text. It makes a text and calls nothing.
+const BINDINGS = "dist/wasm/agentconnect_runtime_wasm.js";
+const PRINTS_A_FUNCTION = "\n            return `Function(${name})`;\n";
+
 test("its code needs no eval and names no other origin", () => {
   for (const path of scripts) {
-    const code = text(path);
+    // `replace` takes the first one only: a second such line fails.
+    const code = path === BINDINGS ? text(path).replace(PRINTS_A_FUNCTION, "\n") : text(path);
     assert.doesNotMatch(code, /\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(/, path);
     assert.doesNotMatch(code, /\b(https?|wss?):\/\/|["'`]\/\/[\w.-]+/, path);
   }
 });
 
-// What the module offers to JavaScript. The test build (`testing` in
-// runtime-wasm) offers much more, a member's files made to fail among them.
-const EXPORTS = ["createGroup"];
-
-test("the module is the shipped one, not the test build", async () => {
-  const module = await WebAssembly.compile(readFileSync(`${root}/dist/wasm/agentconnect_runtime_wasm_bg.wasm`));
-  const names = WebAssembly.Module.exports(module)
-    .map(({ name }) => name)
-    // Its memory, SQLite's own and the glue's.
-    .filter((name) => !/^(memory$|__|sqlite3_|rust_sqlite_wasm_)/.test(name));
-  assert.deepEqual(names.sort(), EXPORTS);
+// What the module offers to JavaScript is listed in runtime-wasm/exports.json.
+// The test build (`testing` in runtime-wasm) offers much more, a member's files
+// made to fail among them.
+test("the module is the shipped one, not the test build", () => {
+  file(readFileSync(`${root}/dist/wasm/agentconnect_runtime_wasm_bg.wasm`));
   const bindings = text("dist/wasm/agentconnect_runtime_wasm.js");
   const offered = [...bindings.matchAll(/^export (?:async )?(?:function|class) (\w+)/gm)].map((m) => m[1]);
-  assert.deepEqual(offered.sort(), EXPORTS);
+  assert.deepEqual(offered.sort(), [...LIST.functions, ...Object.keys(LIST.classes)].sort());
 });

@@ -362,8 +362,16 @@ contract.
     Such a secret counts as deleted only once its record is gone; until
     then its name stays on the runtime's list of secrets to delete, which
     each start goes through. A worker is ended at that write, right after
-    it and at the deletion in the browser tests. The module exports nothing
-    that opens a node yet.
+    it and at the deletion in the browser tests.
+    The shipped module exports a member to open, its two handles, its stop and
+    word of its own end, and nothing else. The build fails for a name that
+    `runtime-wasm/exports.json` doesn't list. It opens in a dedicated worker
+    only, once, and refuses before it makes a key if it runs elsewhere or gets
+    a setting other than `relay.url`, `daemon.display_name` and `policy`.
+    Each member of an origin has a name, and with it its own keystore,
+    directory and lock. The worker keeps the module and the handles to itself
+    (`js/calls.js`). A page calls functions by name and never names a method or
+    a path: the worker checks the form of each id and builds the path.
     A module that panicked or whose node ended is never used again. A panic
     aborts only the call or task it is in, and the next one would go on with
     the memory it left. So the first panic, or the node's own end, ends the
@@ -510,9 +518,13 @@ calling:
     The page's script (`js/supervisor.js`) sends the worker the human's port
     before anything else, and the worker takes none later. After a restart the
     new port goes only to the function the application named for it at the start.
-  - **Closed unless listed** (`PERSONS` in `runtime-wasm/src/node.rs`). A new
-    route is refused until someone adds it there. Anything beyond this list is a
-    decision of its own.
+  - **Closed unless listed** (`BROWSER_PERSON` in
+    `runtime/src/api_server/routes.rs`). A new route is refused until someone adds
+    it there. Anything beyond this list is a decision of its own. The agent's
+    handle has a list too, `BROWSER_AGENT`: what the browser package's functions
+    use. The rest answers `403 not_permitted`.
+    `testdata/runtime-browser-routes.json` has both, and tests compare it with the
+    handles and with the worker's functions.
   - **A person who goes away confirms nothing.** With the port closed, a run under
     way times out; with the page or the worker gone, the run is gone too. Nobody
     is verified by either.

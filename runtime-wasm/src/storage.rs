@@ -106,8 +106,9 @@ pub async fn persisted() -> bool {
     storage_persisted().await.is_truthy()
 }
 
-/// The Web Lock that says which worker or tab owns the storage.
-pub const OWNER_LOCK: &str = "agentconnect-storage";
+/// What a member's Web Lock and its directory on OPFS are called, before its
+/// name. The lock says which worker or tab owns its storage.
+pub const OWNER: &str = "agentconnect-storage";
 
 /// How long a new owner waits for the owner lock, and then for the SAH
 /// pool's files, while a worker that held them is going away: Chromium lets
@@ -124,8 +125,9 @@ pub struct OpfsStorage {
 }
 
 impl OpfsStorage {
-    /// Takes the owner lock and installs OPFS's SAH pool VFS
-    /// ([`OPFS_VFS`]). Only a dedicated worker has the synchronous access
+    /// Takes the owner lock of member `name` and installs OPFS's SAH pool VFS
+    /// ([`OPFS_VFS`]) on its directory: another member of this origin has a
+    /// lock and files of its own. Only a dedicated worker has the synchronous access
     /// handles the pool needs. A worker that held them and is still going
     /// away is waited for, briefly, rather than its files taken for lost.
     ///
@@ -134,8 +136,9 @@ impl OpfsStorage {
     /// [`HostError::Held`] if another worker or tab owns the storage or still
     /// has its files; [`HostError::Storage`] outside a dedicated worker, or
     /// if OPFS refuses.
-    pub async fn install() -> Result<Self, HostError> {
-        let release = storage_lock(OWNER_LOCK, HANDLE_WAIT.as_secs_f64() * 1000.0)
+    pub async fn install(name: &str) -> Result<Self, HostError> {
+        let owner = format!("{OWNER}-{name}");
+        let release = storage_lock(&owner, HANDLE_WAIT.as_secs_f64() * 1000.0)
             .await
             .map_err(|e| backend(js_text(&e)))?;
         if release.is_null() {
@@ -146,6 +149,7 @@ impl OpfsStorage {
         let release: js_sys::Function = release.into();
         let config = sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfgBuilder::new()
             .vfs_name(OPFS_VFS)
+            .directory(&format!(".{owner}"))
             .build();
         let deadline = DateClock.now() + HANDLE_WAIT;
         let util = loop {

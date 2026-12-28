@@ -4,10 +4,10 @@
 //!
 //! There are two handles, and which one a call comes through says who is
 //! calling: nothing in a call can. The agent's ([`AgentHandle`]) reaches
-//! the local API's routes as the agent. The human's ([`HumanHandle`]) exists
+//! routes of the local API as the agent. The human's ([`HumanHandle`]) exists
 //! only if the application asks for it when it opens the node, and only from
-//! there: neither handle leads to the other. It opens what the person needs
-//! and nobody else can do for them, by a closed list ([`PERSONS`]; ADR-011,
+//! there: neither handle leads to the other. Each opens what is on its closed
+//! list and nothing else ([`BROWSER_AGENT`], [`BROWSER_PERSON`]; ADR-011,
 //! decision 7; SPEC §11.5).
 //!
 //! The handles keep an agent, and an application's mistake, from acting as
@@ -21,7 +21,7 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::{Rng, VfsFiles};
 use agentconnect_runtime::api_server::head::Head;
 use agentconnect_runtime::api_server::router::Router;
-use agentconnect_runtime::api_server::routes::{self, Found};
+use agentconnect_runtime::api_server::routes::{self, BROWSER_AGENT, BROWSER_PERSON, Entry, Found};
 use agentconnect_runtime::api_server::{Answer, Conn, Routes as _, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::delivery::Settings;
@@ -31,7 +31,6 @@ use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::Spawn;
 use agentconnect_runtime::tokens::Presented;
 use serde_json::{Map, Value};
-#[cfg(feature = "testing")]
 use wasm_bindgen::prelude::wasm_bindgen;
 use zeroize::Zeroizing;
 
@@ -47,17 +46,29 @@ type Inner = Node<BrowserTransport, BrowserTimer>;
 /// keys (`None`: all of them). The rest belong to a native host, or to parts
 /// left out here (listings, directories, knocks): refused rather than
 /// ignored.
-const SETTINGS: [(&str, Option<&[&str]>); 4] = [
-    ("relay", Some(&["url", "host"])),
-    ("daemon", Some(&["display_name", "event_retention_days"])),
+const SETTINGS: Settable = &[
+    ("relay", Some(&["url"])),
+    ("daemon", Some(&["display_name"])),
     ("policy", None),
-    ("groups", None),
 ];
 
-/// A member's settings, checked.
-fn config(settings: &Map<String, Value>) -> Result<Config, HostError> {
+/// Sections, each with its keys.
+pub(crate) type Settable = &'static [(&'static str, Option<&'static [&'static str]>)];
+
+/// Whether a member can be opened with `settings`: before anything is stored.
+///
+/// # Errors
+///
+/// [`HostError::Setting`] and [`HostError::Config`], as
+/// [`BrowserHost::open_node`].
+pub(crate) fn check_settings(settings: &Map<String, Value>) -> Result<(), HostError> {
+    config(settings, SETTINGS).map(drop)
+}
+
+/// A member's settings, checked: those in `settable`.
+fn config(settings: &Map<String, Value>, settable: Settable) -> Result<Config, HostError> {
     for (section, value) in settings {
-        let known = SETTINGS.iter().find(|(name, _)| name == section);
+        let known = settable.iter().find(|(name, _)| name == section);
         let Some((_, keys)) = known else {
             return Err(HostError::Setting(section.clone()));
         };
@@ -79,10 +90,11 @@ fn config(settings: &Map<String, Value>) -> Result<Config, HostError> {
             || config.policy_limits.iter().any(|(name, _)| *name == key)
     };
     let policy = settings.get("policy").and_then(Value::as_object);
-    match policy.and_then(|given| given.keys().find(|key| !known(key))) {
-        Some(key) => Err(HostError::Setting(format!("policy.{key}"))),
-        None => Ok(config),
+    if let Some(key) = policy.and_then(|given| given.keys().find(|key| !known(key))) {
+        return Err(HostError::Setting(format!("policy.{key}")));
     }
+    Inner::opens_on(&config)?;
+    Ok(config)
 }
 
 /// What an open node gives its application.
@@ -114,7 +126,8 @@ impl BrowserHost {
         settings: &Map<String, Value>,
         human: bool,
     ) -> Result<OpenedNode, HostError> {
-        self.open_node_with(vfs, files, settings, human, Options::default())
+        let options = Options::default();
+        self.open_node_with(vfs, files, (settings, SETTINGS), human, options)
             .await
     }
 
@@ -122,11 +135,11 @@ impl BrowserHost {
         &self,
         vfs: &str,
         files: &dyn VfsFiles,
-        settings: &Map<String, Value>,
+        (settings, settable): (&Map<String, Value>, Settable),
         human: bool,
         options: Options,
     ) -> Result<OpenedNode, HostError> {
-        let config = config(settings)?;
+        let config = config(settings, settable)?;
         self.open_once()?;
         let databases = self.data_dir(vfs, files).await?;
         let random = |e: agentconnect_core::Error| HostError::Randomness(e.to_string());
@@ -208,6 +221,12 @@ impl std::fmt::Debug for BrowserNode {
 }
 
 impl BrowserNode {
+    /// The member's identity (`ac:v0:…`).
+    #[must_use]
+    pub fn identity(&self) -> String {
+        self.node.me()
+    }
+
     /// Stop it ([`Node::stop`]): its workers end and its databases close.
     /// Calls through a handle are refused from then on.
     ///
@@ -238,9 +257,29 @@ fn shown(answer: &Answer) -> String {
     )
 }
 
-/// The agent's handle: the local API's routes (`docs/api.md`) as the agent
-/// has them. A route that is the human's answers `403 human_only`.
-#[cfg_attr(feature = "testing", wasm_bindgen)]
+/// What `target` names for `method`, if the closed list `open` has it.
+fn listed(open: &[(&str, &str)], method: &str, target: &str) -> Option<Listed> {
+    match routes::find(method, target) {
+        Found::Route(entry, _, query)
+            if open.contains(&(entry.method.as_str(), entry.path.as_str())) =>
+        {
+            Some((entry, query))
+        }
+        _ => None,
+    }
+}
+
+/// A route and its query.
+type Listed = (&'static Entry, Vec<(String, String)>);
+
+/// Why the agent's handle refuses the rest.
+const HUMANS: &str = "only a human does this, never the agent";
+const NOT_HERE: &str = "a browser member can't do this: use a native AgentConnect";
+
+/// The agent's handle: the routes of the local API (`docs/api.md`) in
+/// [`BROWSER_AGENT`], as the agent has them. A route that is the human's
+/// answers `403 human_only`, and any other `403 not_permitted`.
+#[wasm_bindgen]
 pub struct AgentHandle {
     router: Router<BrowserTransport, BrowserTimer>,
     token: Zeroizing<String>,
@@ -252,7 +291,7 @@ impl std::fmt::Debug for AgentHandle {
     }
 }
 
-#[cfg_attr(feature = "testing", wasm_bindgen)]
+#[wasm_bindgen]
 impl AgentHandle {
     /// Call `method` on `target` (a path and its query) with the JSON
     /// `body` (empty: none). The answer is `{"status", "body"}`. A route
@@ -261,6 +300,16 @@ impl AgentHandle {
     pub async fn call(&self, method: String, target: String, body: String) -> String {
         if end::ended().is_some() {
             return shown(&Answer::error(503, "not_running", ENDED));
+        }
+        if listed(&BROWSER_AGENT, &method, &target).is_none() {
+            let humans =
+                matches!(routes::find(&method, &target), Found::Route(entry, ..) if entry.human);
+            let (code, text) = if humans {
+                ("human_only", HUMANS)
+            } else {
+                ("not_permitted", NOT_HERE)
+            };
+            return shown(&Answer::error(403, code, text));
         }
         // Neither the human nor the restricted tier comes through here.
         let answer = called(&self.router, &self.token, false, (method, target, body)).await;
@@ -303,34 +352,14 @@ async fn called(
 /// Why no handle answers once the module has ended ([`crate::end`]).
 const ENDED: &str = "this node has ended: open it again in a new worker";
 
-/// What the human's handle opens, besides the person's events: a comparison
-/// of short codes, "same code" and "the codes differ", and the answer to an
-/// owner who asked everyone to leave (method, path as in the route table). A
-/// route that isn't here is refused, a new one too. Each is here because the
-/// person needs it and nobody else can do it for them; that a route gives
-/// nobody access is required, but isn't enough. It looks at the route and not
-/// at the body: what a person may not do here needs a route of its own, never
-/// a new field in one of these.
-const PERSONS: [(&str, &str); 9] = [
-    ("POST", "/v0/groups/{gid}/members/{identity}/sas"),
-    ("GET", "/v0/groups/{gid}/sas/runs/{run}"),
-    ("POST", "/v0/groups/{gid}/sas/runs/{run}/peer-started"),
-    ("POST", "/v0/groups/{gid}/sas/runs/{run}/labels"),
-    ("POST", "/v0/groups/{gid}/sas/runs/{run}/cancel"),
-    ("POST", "/v0/groups/{gid}/members/{identity}/verify"),
-    ("POST", "/v0/groups/{gid}/sas/mismatch"),
-    ("POST", "/v0/groups/{gid}/leave"),
-    ("POST", "/v0/groups/{gid}/stay"),
-];
-
 /// Why the human's handle refuses the rest.
 const CLOSED: &str = "not in a browser: this handle compares short codes, leaves a group or \
                       stays in it, and gives the person's events. Approve, remove and change \
                       settings with a native AgentConnect";
 
-/// The human's handle: it opens [`PERSONS`] and the person's events, and
-/// refuses everything else.
-#[cfg_attr(feature = "testing", wasm_bindgen)]
+/// The human's handle: it opens [`BROWSER_PERSON`] and refuses everything
+/// else. Of the events it gives the person's.
+#[wasm_bindgen]
 pub struct HumanHandle {
     node: Arc<Inner>,
     router: Router<BrowserTransport, BrowserTimer>,
@@ -344,7 +373,7 @@ impl std::fmt::Debug for HumanHandle {
     }
 }
 
-#[cfg_attr(feature = "testing", wasm_bindgen)]
+#[wasm_bindgen]
 impl HumanHandle {
     /// Call `method` on `target` with `body`, as [`AgentHandle::call`].
     /// `GET /v0/events?after=` gives the person's events
@@ -359,18 +388,13 @@ impl HumanHandle {
 impl HumanHandle {
     async fn answer(&self, method: String, target: String, body: String) -> Answer {
         let closed = || Answer::error(403, "human_only", CLOSED);
-        let Found::Route(entry, _, query) = routes::find(&method, &target) else {
+        let Some((entry, query)) = listed(&BROWSER_PERSON, &method, &target) else {
             return closed();
         };
-        let named = (entry.method.as_str(), entry.path.as_str());
-        let events = named == ("GET", "/v0/events");
-        if !events && !PERSONS.contains(&named) {
-            return closed();
-        }
         if end::ended().is_some() {
             return Answer::error(503, "not_running", ENDED);
         }
-        if events {
+        if entry.path == "/v0/events" {
             return self.events(&query);
         }
         called(&self.router, &self.token, true, (method, target, body)).await

@@ -25,15 +25,20 @@ pub async fn member_open(
     in_memory: bool,
     human: bool,
 ) -> Result<(), JsValue> {
-    let keys = BrowserKeyStore::open_in(&name, in_memory)
-        .await
-        .map_err(|e| HostError::Storage(crate::storage::backend(e)))?;
+    let open_keys = async || {
+        BrowserKeyStore::open_in(&name, in_memory)
+            .await
+            .map_err(|e| HostError::Storage(crate::storage::backend(e)))
+    };
     let (member, files) = if in_memory {
+        let keys = open_keys().await?;
         let member =
             TestMember::open_on(keys, MEMORY_VFS, &Empty, &settings, human, !human).await?;
         (member, None)
     } else {
-        let opfs = OpfsStorage::install().await?;
+        // The lock first, as the shipped module does it.
+        let opfs = OpfsStorage::install(TESTS).await?;
+        let keys = open_keys().await?;
         let member =
             TestMember::open_on(keys, OPFS_VFS, &opfs.files, &settings, human, !human).await?;
         (member, Some(opfs))
@@ -74,12 +79,6 @@ fn member() -> Result<Rc<TestMember>, JsError> {
     MEMBER
         .with_borrow(|m| m.as_ref().map(|(member, _)| Rc::clone(member)))
         .ok_or_else(|| JsError::new("not open"))
-}
-
-/// Have `tell` called when this module ends ([`crate::end::on_end`]).
-#[wasm_bindgen(js_name = moduleOnEnd)]
-pub fn module_on_end(tell: js_sys::Function) {
-    crate::end::on_end(tell);
 }
 
 /// Panic, in a task or a call, outside a transaction or in one that has

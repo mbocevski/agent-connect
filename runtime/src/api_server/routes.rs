@@ -162,6 +162,45 @@ pub fn table() -> &'static [Entry] {
     })
 }
 
+/// What the agent's handle opens in a browser (method, path as in the table;
+/// ADR-011 §7): what the browser package's functions use, and no more. A
+/// route that isn't here is refused there, a new one too.
+/// `testdata/runtime-browser-routes.json` has both lists for the package's side.
+pub const BROWSER_AGENT: [(&str, &str); 11] = [
+    ("GET", "/v0/status"),
+    ("GET", "/v0/groups"),
+    ("GET", "/v0/groups/{gid}"),
+    ("POST", "/v0/groups/{gid}/messages"),
+    ("POST", "/v0/groups/{gid}/leave"),
+    ("POST", "/v0/invites/inspect"),
+    ("POST", "/v0/invites/accept"),
+    ("GET", "/v0/events"),
+    ("GET", "/v0/deliveries"),
+    ("POST", "/v0/deliveries/ack"),
+    ("POST", "/v0/deliveries/release"),
+];
+
+/// What the human's handle opens in a browser: a comparison of short codes,
+/// "same code" and "the codes differ", the answer to an owner who asked
+/// everyone to leave, and the person's events
+/// ([`crate::emit::BROWSER_EVENTS`]). Each is here because the person needs it
+/// and nobody else can do it for them; that a route gives nobody access is
+/// required, but isn't enough. It looks at the route and not at the body:
+/// what a person may not do there needs a route of its own, never a new field
+/// in one of these.
+pub const BROWSER_PERSON: [(&str, &str); 10] = [
+    ("POST", "/v0/groups/{gid}/members/{identity}/sas"),
+    ("GET", "/v0/groups/{gid}/sas/runs/{run}"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/peer-started"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/labels"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/cancel"),
+    ("POST", "/v0/groups/{gid}/members/{identity}/verify"),
+    ("POST", "/v0/groups/{gid}/sas/mismatch"),
+    ("POST", "/v0/groups/{gid}/leave"),
+    ("POST", "/v0/groups/{gid}/stay"),
+    ("GET", "/v0/events"),
+];
+
 fn param_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-')
 }
@@ -254,6 +293,33 @@ mod tests {
             ("GET", "/v0/status")
         );
         assert!(t.iter().all(|e| e.path.starts_with("/v0/")));
+    }
+
+    /// The lists that the browser package reads are the ones the handles go
+    /// by, each entry is a route, and none of the agent's is the human's.
+    #[test]
+    fn the_browsers_lists_are_the_files() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/runtime-browser-routes.json"
+        ))
+        .unwrap();
+        let named = |list: &[(&str, &str)]| -> Vec<String> {
+            list.iter().map(|(m, p)| format!("{m} {p}")).collect()
+        };
+        assert_eq!(
+            file,
+            serde_json::json!({"agent": named(&BROWSER_AGENT), "person": named(&BROWSER_PERSON)})
+        );
+        let route = |(m, p): &(&str, &str)| {
+            table()
+                .iter()
+                .find(|e| (e.method.as_str(), e.path.as_str()) == (*m, *p))
+                .unwrap_or_else(|| panic!("{m} {p} is no route"))
+        };
+        assert!(BROWSER_AGENT.iter().all(|r| !route(r).human));
+        for r in &BROWSER_PERSON {
+            route(r);
+        }
     }
 
     #[test]

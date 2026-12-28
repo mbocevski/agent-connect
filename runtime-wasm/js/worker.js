@@ -61,8 +61,9 @@ function letsGo(scope) {
 // Serves `exports`, the functions the page may call by name, and `human`, those
 // it may call through the person's port only. Both are short lists that name
 // each function: never the whole module. Gives what the module is to call when
-// it ends by itself (its `onEnd`).
-export function serve(exports, scope = globalThis, human = {}) {
+// it ends by itself (its `onEnd`). `withPort` hears that the person's port
+// came, before any call is answered.
+export function serve(exports, scope = globalThis, human = {}, withPort = () => {}) {
   // Only the page that made a dedicated worker can post to it. To a page's
   // window, any site that has a reference to it can.
   if (scope === globalThis.window) throw new Error("serve() is for a worker of its own");
@@ -122,6 +123,7 @@ export function serve(exports, scope = globalThis, human = {}) {
     first = false;
     if (!opens) return answer(exports, scope, data);
     const [port] = ports;
+    withPort();
     port.onmessage = (event) => answer(human, port, event.data);
   });
   scope.postMessage(["ready"]);
