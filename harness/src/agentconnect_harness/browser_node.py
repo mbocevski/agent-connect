@@ -35,7 +35,10 @@ DRIVER = REPO / "runtime-wasm" / "tests" / "member.mjs"
 #: with a message, a stop, or a scenario that moves the clock so far.
 TAKE_WAIT = 60
 
-NOT_ALL = "a browser member doesn't show its person all events: read them as the agent"
+NOT_ALL = "a browser member doesn't show its person all events: use human_events, by kind"
+
+#: The most events one read gives.
+PAGE = 200
 
 
 def bindings() -> Path | None:
@@ -58,6 +61,8 @@ class BrowserNode(RustNode):
     _up: bool = False
     _asked: int = 0
     _identity: str = ""
+    # The kinds a browser member shows its person, of those only a person sees.
+    _persons_events: frozenset[str] = frozenset()
 
     @override
     async def start(self, *, offline: bool = False) -> None:
@@ -105,6 +110,7 @@ class BrowserNode(RustNode):
         )
         ready = await self._answered(0)
         self._human_events = frozenset(ready["human_events"])
+        self._persons_events = frozenset(ready["browser_events"])
 
     async def _tell(self, line: dict[str, Any]) -> None:
         assert self._process is not None  # noqa: S101 - its callers started it
@@ -211,13 +217,27 @@ class BrowserNode(RustNode):
 
     @override
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
-        """Only of a kind that the agent sees too: a browser member's person
-        reads none of the others, which must not look as if none was there."""
-        if kind in self._human_events:
+        """Of a kind only a person sees, through the person's handle, and of
+        any other the agent's. A browser member shows its person some kinds
+        only: the rest must not look as if none was there."""
+        if kind not in self._human_events:
+            rows = self._event_rows(group_id, "agent")
+        elif kind in self._persons_events:
+            rows = [e for e in self._persons_rows() if e["group_id"] == group_id]
+        else:
             msg = f"a browser member shows nobody its {kind} events"
             raise RuntimeError(msg)
-        rows = self._event_rows(group_id, "agent")
         return [dict(e["data"]) for e in rows if e["type"] == kind]
+
+    def _persons_rows(self) -> list[dict[str, Any]]:
+        """The person's events of every group. Always from the first: what a
+        later read goes on from is marked read, and retention may take it."""
+        page = super().api_now("GET", "/v0/events?after=0")
+        rows = [] if page is None else list(page["events"])
+        if len(rows) >= PAGE:
+            msg = "more of the person's events than one read gives"
+            raise RuntimeError(msg)
+        return rows
 
     @override
     def event_rows(self, group_id: str) -> list[dict[str, Any]]:
@@ -236,8 +256,8 @@ class BrowserNode(RustNode):
         return super().api_now(method, path, scope=scope)
 
     def _refuse_events(self, path: str, token: str | None) -> None:
-        """A read of the events as the person: its answer would leave out what
-        only a person sees, and say nothing about it."""
+        """A read of the events as the person: its answer would leave out the
+        kinds that a browser shows nobody, and say nothing about it."""
         if path.startswith("/v0/events") and token == self.token("human"):
             raise RuntimeError(NOT_ALL)
 

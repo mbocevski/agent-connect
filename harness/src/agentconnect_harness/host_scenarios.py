@@ -43,9 +43,13 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
 #: which that member, and not the native first one, does what is tested belongs
 #: here: the rest would pass without saying anything about it.
 BROWSER_SCENARIOS: Mapping[str, tuple[str, ...]] = {
-    "browser_host": ("test_what_only_a_person_sees_is_never_taken_for_absent",),
+    "browser_host": (
+        "test_its_person_answers_an_owner_who_asks_everyone_to_leave",
+        "test_what_only_a_person_sees_is_never_taken_for_absent",
+    ),
     "dead_connection": ("test_a_member_that_joined_notices_it_too",),
     "freshness": (
+        "test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told",
         "test_a_member_that_joins_starts_stale_and_beacons",
         "test_a_restart_doesnt_make_a_lapsed_group_fresh",
         "test_a_withheld_removal_makes_the_held_member_stale",
@@ -68,9 +72,29 @@ BROWSER_SCENARIOS: Mapping[str, tuple[str, ...]] = {
         "test_a_joiner_back_after_the_invites_expiry_takes_its_waiting_welcome",
     ),
     "leave_with_queue": ("test_another_members_commit_ends_the_wait",),
+    "mismatch_leave": (
+        "test_a_commit_the_member_cant_follow_ends_the_leave",
+        "test_a_limit_that_passed_while_stopped_ends_the_leave_at_start",
+        "test_a_relabelled_commit_isnt_followed_and_the_real_one_is",
+        "test_a_taken_commit_whose_answer_was_lost_isnt_dropped",
+        "test_an_old_commit_delivered_again_ends_nothing",
+        "test_nothing_passes_while_the_leave_is_pending",
+        "test_the_limit_counts_from_the_report_through_a_restart",
+    ),
     "queue_overflow": (
         "test_a_member_that_lost_only_application_messages_stays_in_step",
         "test_a_relay_claiming_only_application_messages_while_withholding_a_commit",
+    ),
+    "rust_host": ("test_rust_nodes_make_receive_and_finish_each_kind_of_commit",),
+    "sas_restart": ("test_what_ended_the_commitment_meanwhile_counts_first",),
+    "sas_runs": (
+        "test_a_cancel_after_the_relay_took_the_answer_warns_nobody",
+        "test_a_cancel_and_a_new_start_at_once_warn_nobody",
+        "test_a_pending_proposal_holds_a_run_until_it_is_committed",
+        "test_a_run_started_after_a_cancel_waits_and_then_finishes",
+        "test_a_timeout_and_the_human_cancel_before_the_reveal",
+        "test_agents_never_see_a_run_or_a_code",
+        "test_commitments_for_other_members_are_ignored",
     ),
     "scenarios": (
         "test_five_member_group_exchanges_messages",

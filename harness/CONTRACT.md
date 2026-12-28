@@ -151,15 +151,18 @@ group.
 The process serves the node's routes on a socket, so the harness drives it as
 it does the `rust` host's. It answers them through the two handles an
 application has and nothing else: a call with the human's token goes through
-the agent's handle, and through the human's only if the route is the human's.
+the agent's handle, and through the human's only if the agent's leaves it to
+the human (`human_only`, `human_decides`).
 What a browser member may not do is refused there as it is in a browser.
 The one read past the handles is the view's fingerprint (`state`).
 
-A browser member shows nobody the events that only a person sees (ADR-011,
-section 7). Asking it for one raises, as do `event_rows` and any read of
-`GET /v0/events` with the human's token: "none" would let a scenario pass that
-checks for its absence. So does a node with `identity_of`,
-adapters or a data directory.
+Of the events that only a person sees, a browser member shows its person some
+kinds (`shown_in_browser` in `testdata/runtime-human-events.json`, ADR-011,
+section 7). `human_events` reads those through the person's handle, always from
+the first, so that a look marks none of them as read. Asking it for another
+kind raises, as do `event_rows` and any read of `GET /v0/events` with the
+human's token: "none" would let a scenario pass that checks for its absence.
+So does a node with `identity_of`, adapters or a data directory.
 
 List a scenario only if the browser member does what it tests. The first node
 is native, so many others pass and say nothing about a browser.
