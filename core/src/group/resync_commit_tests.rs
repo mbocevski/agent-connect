@@ -13,7 +13,7 @@ const DAY: u64 = 24 * 3600;
 /// How far the request's clock may be ahead.
 const FUTURE: u64 = 300;
 /// OpenMLS checks an Add against the machine's clock as it is built.
-const FAR: u64 = 1 << 40;
+pub(super) const FAR: u64 = 1 << 40;
 
 const REFUSED: Error = Error::Unauthorized("re-sync commit");
 const ONE_LEAF: Error = Error::Unauthorized("a re-sync commit replaces one leaf and nothing else");

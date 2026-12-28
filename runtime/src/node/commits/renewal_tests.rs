@@ -16,7 +16,7 @@ use crate::store::{kv, running};
 
 /// The node in the other member's group, as an admin, with its key's time
 /// stored.
-async fn admin() -> World {
+pub(super) async fn admin() -> World {
     let mut w = World::new().await;
     let now = w.node.now_secs();
     write(
@@ -35,18 +35,18 @@ async fn admin() -> World {
 }
 
 /// `commit` is handled as the inbound worker handles it.
-async fn arrives(w: &mut World, commit: &Value) {
+pub(super) async fn arrives(w: &mut World, commit: &Value) {
     w.node.handle_env(commit).await.unwrap();
     w.node.frame_done();
     assert_eq!(next(&mut w.peer).await["t"], "ack");
 }
 
 /// One look of the group timer.
-fn check(w: &World) -> Option<i64> {
+pub(super) fn check(w: &World) -> Option<i64> {
     w.node.transact(None, |t| renewal::check(t, &w.id)).unwrap()
 }
 
-fn stored(w: &World) -> Renewal {
+pub(super) fn stored(w: &World) -> Renewal {
     let read = w.node.outbox_stored(|tx| renewal::load(tx, &w.id));
     read.unwrap().unwrap()
 }
@@ -55,20 +55,24 @@ fn stored(w: &World) -> Renewal {
 fn change(w: &World, change: impl FnOnce(&mut Renewal)) {
     let mut renewal = stored(w);
     change(&mut renewal);
-    let text = serde_json::to_string(&renewal).unwrap();
+    store(w, &renewal);
+}
+
+pub(super) fn store(w: &World, renewal: &Renewal) {
+    let text = serde_json::to_string(renewal).unwrap();
     w.node
         .outbox_stored(|tx| kv::set(tx, &key(&w.id), &text))
         .unwrap();
 }
 
 /// The update is due now.
-fn due(w: &World) {
+pub(super) fn due(w: &World) {
     let now = w.node.now_secs();
     change(w, |r| (r.from, r.after) = (now, 0));
 }
 
 /// The update that is queued, if one is.
-fn started(w: &World) -> Option<i64> {
+pub(super) fn started(w: &World) -> Option<i64> {
     let rows = query(
         &w.node,
         "SELECT seq FROM outbox WHERE state = 'queued' \
@@ -81,14 +85,14 @@ fn started(w: &World) -> Option<i64> {
     })
 }
 
-fn ended(w: &World, seq: i64) {
+pub(super) fn ended(w: &World, seq: i64) {
     let sql = format!("UPDATE outbox SET state = 'done' WHERE seq = {seq}");
     write(&w.node, &sql);
 }
 
 /// Run row `seq` while the first `lost` commits it sends lose their epoch to the
 /// other member's; how it ended, and what it sent.
-async fn run(w: &mut World, seq: i64, lost: usize) -> (Result<Ran, Stop>, Vec<Value>) {
+pub(super) async fn run(w: &mut World, seq: i64, lost: usize) -> (Result<Ran, Stop>, Vec<Value>) {
     let mut winners: Vec<_> = (0..lost).map(|_| w.update()).collect();
     winners.reverse();
     let (row, group) = row_and_group(&w.node, seq, &w.id);
@@ -255,7 +259,7 @@ async fn an_admin_that_commits_often_needs_no_renewal_after_an_upgrade() {
 
 /// The node, upgraded, as the owner's only instance in a group with
 /// `succession` on, whose other member is an admin and not upgraded yet.
-async fn owner() -> World {
+pub(super) async fn owner() -> World {
     let mut w = World::upgraded().await;
     let mut policy = w.theirs.policy().unwrap();
     policy.admins = vec![std::mem::replace(&mut policy.owner, w.node.me())];
@@ -268,7 +272,7 @@ async fn owner() -> World {
 }
 
 /// The other member's leaf lists everything from now on.
-async fn they_upgrade(w: &mut World) {
+pub(super) async fn they_upgrade(w: &mut World) {
     w.them.list_as_now_for_testing();
     let update = w.update();
     arrives(w, &update).await;
@@ -843,7 +847,7 @@ async fn each_of_the_keys_times_is_counted() {
 
 /// Lets the node keep old keys, and has it drop updates of its own until it
 /// keeps `n`, besides its current one.
-fn keeps(w: &World, n: usize) {
+pub(super) fn keeps(w: &World, n: usize) {
     keeps_in(&w.node, &w.id, n);
 }
 
@@ -858,6 +862,7 @@ pub(in crate::node) fn keeps_in<T: Transport + 'static, M: Timer + 'static>(
     client.keep_leaf_keys_for_testing(true);
     let gid = b64_decode(id, "group_id").unwrap();
     let mut group = client.load_group(&gid).unwrap().unwrap();
+    assert!(group.own_leaf(&client).unwrap().keeps_keys);
     while group.own_leaf(&client).unwrap().kept_keys < n {
         group.update(&client).unwrap();
         group.discard_pending_commit(&client).unwrap();
@@ -1008,7 +1013,8 @@ fn approved(w: &World, label: &str) {
         .unwrap();
     let secret = InviteSecret::generate(&rng).unwrap();
     let invite_id = secret.id_b64();
-    let joiner = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+    let mut joiner = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+    joiner.list_resync_for_testing();
     let request = joiner.create_join_request(&secret, "Jo").unwrap();
     w.node
         .keys()
@@ -1102,7 +1108,8 @@ impl Leaver {
             .unwrap()
             .create_instance(&rng, clock.as_ref())
             .unwrap();
-        let client = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+        let mut client = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+        client.list_resync_for_testing();
         let minute = Duration::from_mins(1);
         let invite =
             Invite::create(w.them.rng(), w.them.clock(), "relay.example.org", minute).unwrap();

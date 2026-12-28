@@ -607,17 +607,20 @@ pub(super) mod tests {
         let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
         let databases = node.databases().unwrap();
         let client = databases.client().lock().unwrap();
-        let rng = Rng::for_test("node/timer peer");
+        // A key of its own for each: no two members may sign with the same one.
+        let rng = Rng::for_test(&format!("node/timer peer {}", id.id()));
         let instance = id.create_instance(&rng, client.clock()).unwrap();
-        let joiner = Client::new(
+        let mut joiner = Client::new(
             MemoryStore::new(),
-            Rng::for_test("node/timer peer client"),
+            Rng::for_test(&format!("node/timer peer client {}", id.id())),
             instance,
             Arc::new(FakeClock::new(Duration::from_millis(
                 client.clock().unix_millis(),
             ))),
         )
         .unwrap();
+        // Or the node, told to, would keep no old key of its leaf.
+        joiner.list_resync_for_testing();
         let invite = Invite::create(
             client.rng(),
             client.clock(),
@@ -684,13 +687,14 @@ pub(super) mod tests {
         let label = format!("node/timer leaver {}", g.epoch());
         let rng = Rng::for_test(&label);
         let id = Identity::generate(&rng).unwrap();
-        let joiner = Client::new(
+        let mut joiner = Client::new(
             MemoryStore::new(),
             Rng::for_test(&format!("{label} client")),
             id.create_instance(&rng, client.clock()).unwrap(),
             Arc::new(FakeClock::new(Duration::from_hours(482_136))),
         )
         .unwrap();
+        joiner.list_resync_for_testing();
         let invite = Invite::create(
             client.rng(),
             client.clock(),

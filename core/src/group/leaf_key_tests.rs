@@ -38,12 +38,14 @@ fn open(id: &Identity, label: &str, store: SqliteStore, clock: &Arc<FakeClock>) 
         .unwrap();
     let rng = Rng::for_test(&format!("leaf-key-{label}-client"));
     let mut c = Client::new(store, rng, instance, clock.clone()).unwrap();
+    // No key is kept beside a leaf that doesn't list it.
+    c.list_resync_for_testing();
     c.keep_leaf_keys_for_testing(true);
     c.keep_epoch_keys_for_testing(true);
     c
 }
 
-fn client(label: &str, clock: &Arc<FakeClock>) -> C {
+pub(super) fn client(label: &str, clock: &Arc<FakeClock>) -> C {
     let store = SqliteStore::open_in_memory().unwrap();
     open(&identity(label), label, store, clock)
 }
@@ -61,7 +63,7 @@ pub(super) struct World {
 }
 
 impl World {
-    fn new(owner: C, policy: Option<&GroupPolicy>) -> Self {
+    pub fn new(owner: C, policy: Option<&GroupPolicy>) -> Self {
         let g = match policy {
             Some(p) => owner.create_group_with_policy("g", "p", p).unwrap(),
             None => owner.create_group("g", "p").unwrap(),
@@ -108,7 +110,7 @@ impl World {
         self.join(client(label, &clock))
     }
 
-    fn commit_add(&mut self, joiner: &C) -> (Invite, CommitOut) {
+    pub fn commit_add(&mut self, joiner: &C) -> (Invite, CommitOut) {
         let (c, g) = (&self.cs[0], &mut self.gs[0]);
         let minute = Duration::from_mins(1);
         let inv = Invite::create(c.rng(), c.clock(), "r.example", minute).unwrap();
@@ -127,16 +129,22 @@ impl World {
         out
     }
 
-    fn join(&mut self, joiner: C) -> CommitOut {
+    pub fn join(&mut self, joiner: C) -> CommitOut {
         let (inv, out) = self.commit_add(&joiner);
         self.accept(0, &out);
-        let meta = InviteMeta::expected(inv.secret().id(), "g", "p");
-        let g = joiner
-            .join_from_wrapped_welcome(inv.secret(), &meta, out.welcome.as_ref().unwrap())
-            .unwrap();
+        let g = joined(&joiner, &inv, &out);
         self.cs.push(joiner);
         self.gs.push(g);
         out
+    }
+
+    /// Member 0 adds `joiner`, which no other member sees. What the joiner
+    /// says first.
+    pub fn join_alone(&mut self, joiner: &C) -> Vec<u8> {
+        let (inv, out) = self.commit_add(joiner);
+        self.accept_alone(0, &out);
+        let mut g = joined(joiner, &inv, &out);
+        g.seal(joiner, hello(joiner).as_bytes()).unwrap()
     }
 
     pub fn update(&mut self, by: usize) -> CommitOut {
@@ -169,12 +177,8 @@ impl World {
     }
 
     pub fn sealed(&mut self, from: usize) -> Vec<u8> {
-        let me = self.cs[from].instance();
-        let inner = serde_json::json!({
-            "v": 0, "sender": me.identity(), "instance_id": format!("{:016x}", me.instance_id()),
-        });
         self.gs[from]
-            .seal(&self.cs[from], inner.to_string().as_bytes())
+            .seal(&self.cs[from], hello(&self.cs[from]).as_bytes())
             .unwrap()
     }
 
@@ -187,7 +191,7 @@ impl World {
     pub fn all_heard(&mut self) {
         for from in 0..self.gs.len() {
             for to in 0..self.gs.len() {
-                if from != to {
+                if from != to && self.gs[from].is_active() && self.gs[to].is_active() {
                     self.hear(to, from);
                 }
             }
@@ -227,6 +231,22 @@ impl World {
         let leaf = self.gs[in_view_of].mls.public_group().leaf(index).unwrap();
         leaf_keys::public_of(leaf).unwrap()
     }
+}
+
+fn joined(joiner: &C, inv: &Invite, out: &CommitOut) -> Group {
+    let meta = InviteMeta::expected(inv.secret().id(), "g", "p");
+    let welcome = out.welcome.as_ref().unwrap();
+    joiner
+        .join_from_wrapped_welcome(inv.secret(), &meta, welcome)
+        .unwrap()
+}
+
+fn hello(c: &C) -> String {
+    let me = c.instance();
+    let inner = serde_json::json!({
+        "v": 0, "sender": me.identity(), "instance_id": format!("{:016x}", me.instance_id()),
+    });
+    inner.to_string()
 }
 
 fn opens(c: &C, g: &Group, public: &[u8]) -> bool {

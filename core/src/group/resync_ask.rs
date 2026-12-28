@@ -757,4 +757,4 @@ impl Group {
 #[cfg(test)]
 #[cfg(feature = "sqlite")]
 #[path = "resync_ask_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -94,6 +94,9 @@ impl World {
             them.list_as_0_2_0_for_testing();
             let databases = node.databases().unwrap();
             (databases.client().lock().unwrap()).list_as_0_2_0_for_testing();
+        } else {
+            // Or the node, told to, would keep no old key of its leaf.
+            them.list_resync_for_testing();
         }
         let mut theirs = them.create_group("Trip", "Plan").unwrap();
         join(&node, &them, &mut theirs, "welcome");
