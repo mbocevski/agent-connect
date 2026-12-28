@@ -348,6 +348,30 @@ class Browser(NamedTuple):
     again: Callable[[], Awaitable[Page]]
 
 
+def machine_now() -> str:
+    """The memory the machine has left and who holds most of it, for a tab that
+    crashed: its own log says nothing about either."""
+    lines: list[str] = []
+    with suppress(OSError):
+        wanted = ("MemTotal:", "MemAvailable:", "SwapFree:", "Shmem:")
+        meminfo = Path("/proc/meminfo").read_text().splitlines()
+        lines += [line for line in meminfo if line.startswith(wanted)]
+    with suppress(OSError):
+        # Where the browsers' profiles are (scripts/ram-tmp.sh); only measured.
+        shm = shutil.disk_usage("/dev/shm")  # noqa: S108
+        lines.append(f"shared memory: {shm.used >> 20} MiB used of {shm.total >> 20} MiB")
+    holders: list[tuple[int, str]] = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        with suppress(OSError):
+            status = (proc / "status").read_text()
+            held = re.search(r"^VmRSS:\s+(\d+) kB", status, re.MULTILINE)
+            if held:
+                name = status.partition("\n")[0].removeprefix("Name:").strip()
+                holders.append((int(held[1]) // 1024, f"{name} ({proc.name})"))
+    lines += [f"{mib} MiB {who}" for mib, who in sorted(holders, reverse=True)[:8]]
+    return "\n".join(lines)
+
+
 @pytest.fixture(params=[pytest.param(e, marks=pytest.mark.xdist_group(e)) for e in ENGINES])
 async def browser(
     request: pytest.FixtureRequest, site: str, tmp_path: Path
@@ -378,6 +402,7 @@ async def browser(
             page = context.pages[0] if context.pages else await context.new_page()
             page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
             page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
+            page.on("crash", lambda _: print(f"[{engine} page crashed]\n{machine_now()}"))
             page.on(
                 "worker",
                 lambda w: w.on("console", lambda m: print(f"[{engine} worker] {m.text}")),
