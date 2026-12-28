@@ -25,6 +25,7 @@ def test_the_jobs_that_only_test_what_they_build_use_them_and_no_others_do() -> 
     assert using == {
         ("ci.yml", "lint"),
         ("ci.yml", "python"),
+        ("ci.yml", "quick-checks"),
         ("ci.yml", "integration"),
         ("platform-tests.yml", "test"),
         ("platform-tests.yml", "keyring"),
@@ -37,11 +38,27 @@ def test_they_are_set_before_the_rust_cache_which_keys_on_them() -> None:
     for name, job in (
         ("ci.yml", "lint"),
         ("ci.yml", "python"),
+        ("ci.yml", "quick-checks"),
         ("platform-tests.yml", "test"),
         ("platform-tests.yml", "keyring"),
     ):
         body = _jobs(name)[job]
         assert body.index(USE) < body.index("uses: Swatinem/rust-cache@"), job
+
+
+def test_quick_checks_only_reads_the_python_jobs_cache() -> None:
+    """A cache is keyed by its job, so it names the other's; and it saves none,
+    neither cargo's nor uv's."""
+    body = _jobs("ci.yml")["quick-checks"]
+    steps = [str(s) for s in re.split(r"^(?= {6}- )", body, flags=re.M)[1:]]
+    rust = [s for s in steps if "uses: Swatinem/rust-cache@" in s]
+    assert len(rust) == 1
+    assert re.search(r"^ {10}shared-key: python$", rust[0], re.M)
+    assert re.search(r"^ {10}save-if: false$", rust[0], re.M)
+    uv = [s for s in steps if "uses: astral-sh/setup-uv@" in s]
+    assert len(uv) == 1
+    assert re.search(r"^ {10}save-cache: false$", uv[0], re.M)
+    assert "uses: actions/cache" not in body
 
 
 def test_no_workflow_sets_the_release_profile_by_itself() -> None:
