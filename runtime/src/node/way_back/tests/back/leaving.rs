@@ -73,7 +73,7 @@ impl Trip {
         peer
     }
 
-    fn leaves_now(&self) -> Result<(), String> {
+    pub(super) fn leaves_now(&self) -> Result<(), String> {
         let proof = HumanDigest::for_tests("human token");
         let human = Caller::Human(proof.admit("human token").unwrap());
         let answer = self.node.leave(&human, &self.group);
