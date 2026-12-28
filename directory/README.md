@@ -407,10 +407,10 @@ what you checked.
 
 ```sh
 image=ghcr.io/mbocevski/agentconnect-directory
-gh attestation verify --repo mbocevski/agent-connect "oci://$image@sha256:<digest>"
-docker pull "$image@sha256:<digest>"
-docker tag "$image@sha256:<digest>" "$image:<version>"
-docker save -o directory.tar "$image:<version>"
+gh attestation verify --repo mbocevski/agent-connect "oci://${image}@sha256:<digest>"
+docker pull "${image}@sha256:<digest>"
+docker tag "${image}@sha256:<digest>" "${image}:<version>"
+docker save -o directory.tar "${image}:<version>"
 sha256sum directory.tar     # compare it on the other machine
 docker load -i directory.tar
 ```
