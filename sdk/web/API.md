@@ -121,7 +121,7 @@ package's words.
 | `different()` | The codes differ: leaves the group. Done only once it resolves: a page that is closed before that forgets it |
 | `cancel()` | Gives it up; nobody is confirmed |
 
-`same()` gives `remaining`: the person's other devices that nobody has confirmed
+`same()` gives `remaining`: that member's other devices that nobody has confirmed
 here, or `null` if they couldn't be read. Each needs a comparison of its own, with
 `device`.
 

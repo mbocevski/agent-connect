@@ -285,6 +285,10 @@ async function compare({ group, one, device }) {
   compared = { group, one, device };
   answer = undefined;
   say("with", `${nameOf(one)}, in “${group.untrusted.name}”. Nobody has confirmed the name.`);
+  // The code of the comparison before must not stand under this name.
+  for (const id of ["code", "different", "started", "again"]) show(id, false);
+  say("step");
+  say("others");
   show("comparison");
   await follow(first);
 }
