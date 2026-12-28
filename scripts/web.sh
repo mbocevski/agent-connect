@@ -26,7 +26,7 @@ done
 # The licences of what is compiled in, from the lock file and the crates' own
 # sources. It fails when a text is missing.
 python3 scripts/third_party_notices.py agentconnect-runtime-wasm "$target" \
-	runtime-wasm/licences/records.toml sdk/web/THIRD-PARTY-LICENCES.txt
+	third-party-licences/records.toml sdk/web/THIRD-PARTY-LICENCES.txt
 cp LICENSE NOTICE sdk/web/
 
 cd sdk/web

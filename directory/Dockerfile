@@ -12,7 +12,8 @@ ARG REVISION=unknown
 RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentconnect-directory \
  && d="usr/lib/$(gcc -dumpmachine)" \
  && mkdir -p "/out/$d" \
- && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/"
+ && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/" \
+ && scripts/image-licences.sh agentconnect-directory /out/usr/share/doc/agentconnect
 
 # base-nossl: glibc and the CA bundle the owner-file fetch verifies against, no
 # libssl3 (TLS is rustls). libgcc_s comes from the build stage. Debian 13:
@@ -24,8 +25,6 @@ COPY --from=build /out/ /
 COPY --from=build /src/target/release/agentconnect-directory /usr/local/bin/agentconnect-directory
 # The operator's offline tool, run with an entry point of its own.
 COPY --from=build /src/target/release/agentconnect-directory-token /usr/local/bin/agentconnect-directory-token
-# The licence texts of the C code built into the binary (aws-lc, under rustls).
-COPY --from=build /src/third-party-licences/ /usr/share/doc/agentconnect/third-party-licences/
 ENV AC_DIRECTORY_ADDR=0.0.0.0:8090
 # AC_DIRECTORY_DB (a postgres:// URL), AC_DIRECTORY_HOST, AC_DIRECTORY_RELAYS (for example relay.example.org)
 # and AC_DIRECTORY_TOKEN_KEYS are required. Set AC_DIRECTORY_CLIENT_IP_HEADER with

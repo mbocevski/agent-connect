@@ -1,5 +1,6 @@
 # What scripts/third_party_notices.py can't read from the crates themselves,
-# for the module of the browser package. The script says what each table is for.
+# for the browser package's module, the core wheel, the relay and the directory.
+# The script says what each table is for.
 # A crate's version is part of its name here: after an update, look at the new
 # source again, copy the text if it changed, and write the new version.
 
@@ -52,24 +53,76 @@ licence = "MIT"
 file = "printf.txt"
 from = "the head of shim/printf/printf.c in the crate"
 
+# SQLite's own code, in the relay and the directory. The core wheel's is in
+# sqlcipher-src.
+[[part]]
+crates = ["libsqlite3-sys 0.39.1"]
+packages = ["agentconnect-relay", "agentconnect-directory"]
+name = "SQLite"
+licence = "blessing"
+file = "sqlite.txt"
+from = "the head of sqlite3/sqlite3.h in the crate"
+
 [[source]]
-crates = ["sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"]
+crates = ["aws-lc-sys 0.48.0"]
+files = ["aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE"]
+
+[[source]]
+crates = ["openssl-src 400.1.0+4.1.0"]
+packages = ["agentconnect-core-py"]
+files = ["openssl/LICENSE.txt"]
+
+[[source]]
+crates = [
+    "sqlcipher-src 419.0.6+sqlcipher-4.19.0-sqlite-3.53.4-libtomcrypt-1.18.2",
+    "sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2",
+]
 files = ["sqlcipher/LICENSE-sqlcipher", "sqlcipher/LICENSE-libtomcrypt"]
 
 [[not_compiled]]
-crates = ["cc"]
-why = "asks the compiler which one it is"
+crates = ["cc", "openssl-sys"]
+why = "asks the compiler which one it is, or for the version of a header"
+
+[[not_compiled]]
+crates = ["libsqlite3-sys"]
+packages = ["agentconnect-core-py"]
+why = "SQLCipher takes its place"
+
+[[not_compiled]]
+crates = ["nix", "vcpkg"]
+why = "for their own tests"
 
 [[not_compiled]]
 crates = ["openssl-src"]
+packages = ["agentconnect-runtime-wasm"]
 why = "for native builds: SQLCipher takes libtomcrypt in the browser"
 
 [[not_compiled]]
 crates = ["walkdir"]
 why = "a program to compare its speed with"
 
-# Rust's notices leave them out. They read debug information for a backtrace,
-# which there is none of in a browser, so the linker drops them.
-[[not_compiled]]
-crates = ["addr2line", "adler2", "miniz-oxide", "object"]
-why = "for backtraces, on other platforms"
+# They read debug information for a backtrace. A browser has none, so there the
+# linker drops them.
+[[library]]
+crates = ["addr2line 0.27.1"]
+licence = "Apache-2.0 OR MIT"
+file = "addr2line.txt"
+from = "LICENSE-MIT in the crate"
+
+[[library]]
+crates = ["adler2 2.0.1"]
+licence = "0BSD OR MIT OR Apache-2.0"
+file = "adler2.txt"
+from = "LICENSE-MIT in the crate"
+
+[[library]]
+crates = ["miniz_oxide 0.9.1"]
+licence = "MIT OR Zlib OR Apache-2.0"
+file = "miniz_oxide.txt"
+from = "LICENSE-MIT.md in the crate"
+
+[[library]]
+crates = ["object 0.39.1"]
+licence = "Apache-2.0 OR MIT"
+file = "object.txt"
+from = "LICENSE-MIT in the crate"

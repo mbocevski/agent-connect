@@ -49,15 +49,13 @@ def _crate(
 
 def _entries(
     tmp: Path, crates: list[Any], **records: list[dict[str, Any]]
-) -> tuple[list[Any], list[str], list[tuple[str, str]]]:
-    known = notices.Records(records, tmp)
-    found, problems = notices.entries(crates, known, POLICY, APACHE)
-    return found, problems, known.unused
+) -> tuple[list[Any], list[str]]:
+    return notices.entries(crates, notices.Records(records, tmp, "ours"), POLICY, APACHE)
 
 
 def test_a_crates_own_files_are_its_texts(tmp_path: Path) -> None:
     files = {"LICENSE-MIT": MIT, "NOTICE": "Made by A.", "src/lib.rs": "", "README.md": "no"}
-    found, problems, _ = _entries(tmp_path, [_crate(tmp_path, "one", "MIT", files)])
+    found, problems = _entries(tmp_path, [_crate(tmp_path, "one", "MIT", files)])
     assert problems == []
     assert [(e.name, e.licence, e.texts) for e in found] == [
         ("one 1.0.0", "MIT", [MIT, "Made by A."])
@@ -66,7 +64,7 @@ def test_a_crates_own_files_are_its_texts(tmp_path: Path) -> None:
 
 def test_a_folder_of_texts_is_read(tmp_path: Path) -> None:
     files = {"LICENSES/MIT.txt": MIT, "LICENSES/Apache-2.0.txt": APACHE}
-    found, problems, _ = _entries(tmp_path, [_crate(tmp_path, "one", "MIT AND Apache-2.0", files)])
+    found, problems = _entries(tmp_path, [_crate(tmp_path, "one", "MIT AND Apache-2.0", files)])
     assert (found[0].texts, problems) == ([APACHE, MIT], [])
 
 
@@ -76,7 +74,7 @@ def test_a_crate_without_a_text_is_named(tmp_path: Path) -> None:
         # A file that is there but isn't the licence that the crate names.
         _crate(tmp_path, "other", "MIT AND BSD-3-Clause", {"LICENSE": MIT}),
     ]
-    _, problems, _ = _entries(tmp_path, crates)
+    _, problems = _entries(tmp_path, crates)
     assert problems == [
         "bare 1.0.0: the text of 'MIT' is missing",
         "other 1.0.0: the text of 'MIT AND BSD-3-Clause' is missing",
@@ -90,7 +88,7 @@ def test_an_apache_crate_without_a_text_gets_the_projects_copy(tmp_path: Path) -
         # It has one of the two already.
         _crate(tmp_path, "three", "MIT OR Apache-2.0", {"LICENSE": MIT}),
     ]
-    found, problems, _ = _entries(tmp_path, crates)
+    found, problems = _entries(tmp_path, crates)
     assert problems == []
     assert {e.name.split()[0]: e.texts for e in found} == {
         "one": ["Made by A.", APACHE],
@@ -102,15 +100,26 @@ def test_an_apache_crate_without_a_text_gets_the_projects_copy(tmp_path: Path) -
 def test_a_recorded_text_counts_for_the_version_it_names(tmp_path: Path) -> None:
     (tmp_path / "bare.txt").write_text(MIT, encoding="utf-8")
     crates = [_crate(tmp_path, "bare", "MIT", {})]
-    found, problems, unused = _entries(
-        tmp_path, crates, text=[{"crates": ["bare 1.0.0"], "file": "bare.txt"}]
-    )
-    assert (found[0].texts, problems, unused) == ([MIT], [], [])
-    _, problems, unused = _entries(
-        tmp_path, crates, text=[{"crates": ["bare 0.9.0"], "file": "bare.txt"}]
-    )
-    assert problems == ["bare 1.0.0: the text of 'MIT' is missing"]
-    assert unused == [("text", "bare 0.9.0")]
+    row = {"crates": ["bare 1.0.0"], "file": "bare.txt"}
+    found, problems = _entries(tmp_path, crates, text=[row])
+    assert (found[0].texts, problems) == ([MIT], [])
+    for other in ({"crates": ["bare 0.9.0"]}, {"packages": ["theirs"]}):
+        _, problems = _entries(tmp_path, crates, text=[row | other])
+        assert problems == ["bare 1.0.0: the text of 'MIT' is missing"]
+
+
+def test_a_record_for_what_is_gone_is_named(tmp_path: Path) -> None:
+    rows = {
+        "text": [{"crates": ["bare 1.0.0", "bare 0.9.0"], "file": "bare.txt"}],
+        "not_compiled": [{"crates": ["bare", "gone"], "why": "x"}],
+        "library": [{"crates": ["debug 1.0.0", "debug 0.9.0"], "file": "debug.txt"}],
+    }
+    known = notices.Records(rows, tmp_path, "ours")
+    assert known.stale({("bare", "1.0.0")}, {"debug 1.0.0"}) == [
+        "[[text]] bare 0.9.0: nothing uses this record",
+        "[[not_compiled]] gone: nothing uses this record",
+        "[[library]] debug 0.9.0: nothing uses this record",
+    ]
 
 
 def test_a_licence_that_the_policy_refuses_is_named(tmp_path: Path) -> None:
@@ -123,7 +132,7 @@ def test_a_licence_that_the_policy_refuses_is_named(tmp_path: Path) -> None:
     ]
     with pytest.raises(notices.NoticeError, match="not a licence expression"):
         _entries(tmp_path, crates)
-    _, problems, _ = _entries(tmp_path, crates[:3])
+    _, problems = _entries(tmp_path, crates[:3])
     assert problems == [
         "copyleft 1.0.0: 'GPL-3.0-only' isn't allowed by deny.toml",
         "mine 1.0.0: 'MPL-2.0' isn't allowed by deny.toml",
@@ -135,7 +144,7 @@ def test_c_code_that_nobody_recorded_is_named(tmp_path: Path) -> None:
         _crate(tmp_path, "linked", "MIT", {"LICENSE": MIT, "c/a.c": ""}),
         _crate(tmp_path, "builds", "MIT", {"LICENSE": MIT, "b.S": ""}, linked=False),
     ]
-    found, problems, _ = _entries(tmp_path, crates)
+    found, problems = _entries(tmp_path, crates)
     assert [p.split(":")[0] for p in problems] == [
         "builds 1.0.0 has C code",
         "linked 1.0.0 has C code",
@@ -143,7 +152,7 @@ def test_c_code_that_nobody_recorded_is_named(tmp_path: Path) -> None:
     # What only builds the module isn't in it.
     assert [e.name for e in found] == ["linked 1.0.0"]
     idle = [{"crates": ["linked", "builds"], "why": "a test of theirs"}]
-    assert _entries(tmp_path, crates, not_compiled=idle)[1:] == ([], [])
+    assert _entries(tmp_path, crates, not_compiled=idle)[1] == []
 
 
 def test_c_code_that_is_compiled_in_brings_its_texts(tmp_path: Path) -> None:
@@ -160,14 +169,14 @@ def test_c_code_that_is_compiled_in_brings_its_texts(tmp_path: Path) -> None:
     (tmp_path / "part.txt").write_text(MIT.replace("A.", "B."), encoding="utf-8")
     part = {"crates": ["linked 1.0.0"], "name": "libc", "licence": "MIT", "file": "part.txt"}
     source = {"crates": ["shared 1.0.0"], "files": ["c/LICENSE"]}
-    found, problems, unused = _entries(tmp_path, crates, part=[part], source=[source])
-    assert (problems, unused) == ([], [])
+    found, problems = _entries(tmp_path, crates, part=[part], source=[source])
+    assert problems == []
     assert {e.name: e.texts for e in found} == {
         "linked 1.0.0": [MIT],
         "libc, in linked 1.0.0": [MIT.replace("A.", "B.")],
         "shared 1.0.0": ["ours", MIT],
     }
-    _, problems, _ = _entries(
+    _, problems = _entries(
         tmp_path, crates, part=[part | {"licence": "BSD-3-Clause"}], source=[source]
     )
     assert problems == ["libc in linked 1.0.0: the text of 'BSD-3-Clause' is missing"]
@@ -229,8 +238,9 @@ def test_the_standard_library_is_the_targets_own(tmp_path: Path) -> None:
         _notice("two-words-1.2.0", "<pre>\nit&#39;s B&#38;C\n</pre>")
         + _notice("windows-9.0.0", "<pre>another platform's</pre>"),
     )
-    found, problems = notices.standard_library(root, "wasm", notices.Records({}, tmp_path))
-    assert problems == []
+    known = notices.Records({}, tmp_path, "ours")
+    found, problems, left_out = notices.standard_library(root, "wasm", known)
+    assert (problems, left_out) == ([], set())
     assert [(e.name, e.texts) for e in found] == [
         ("Rust's standard library", ["Copyright: The Rust Developers", MIT]),
         ("two-words 1.2.0, in Rust's standard library", ["it's B&C"]),
@@ -239,18 +249,29 @@ def test_the_standard_library_is_the_targets_own(tmp_path: Path) -> None:
 
 def test_what_the_toolchains_notices_leave_out_is_named(tmp_path: Path) -> None:
     root = _toolchain(tmp_path, ["std", "new_one", "empty"], _notice("empty-1.0.0", ""))
-    known = notices.Records({}, tmp_path)
-    assert notices.standard_library(root, "wasm", known)[1] == [
-        "the toolchain has no text for empty-1.0.0, of its standard library",
-        "new-one, of Rust's standard library, isn't in the toolchain's notices",
-    ]
-    known = notices.Records({"not_compiled": [{"crates": ["new-one"], "why": "x"}]}, tmp_path)
-    assert len(notices.standard_library(root, "wasm", known)[1]) == 1
-    assert known.unused == []
+    library = next((root / "lib/rustlib/wasm/lib").glob("libnew_one-*"))
+    empty = "the toolchain has no text for empty-1.0.0, of its standard library"
+    no_notice = "of Rust's standard library, isn't in the toolchain's notices"
+
+    known = notices.Records({}, tmp_path, "ours")
+    _, problems, _ = notices.standard_library(root, "wasm", known)
+    assert problems == [empty, f"new_one of an unknown version, {no_notice}"]
+
+    # Its version is in the paths that the library was built with.
+    library.with_suffix(".rmeta").write_bytes(b"\0/registry/src/new_one-1.2.3/src/lib.rs\0")
+    _, problems, left_out = notices.standard_library(root, "wasm", known)
+    assert (problems, left_out) == ([empty, f"new_one 1.2.3, {no_notice}"], {"new_one 1.2.3"})
+
+    (tmp_path / "new.txt").write_text(MIT, encoding="utf-8")
+    row = {"crates": ["new_one 1.2.3"], "licence": "MIT", "file": "new.txt"}
+    known = notices.Records({"library": [row]}, tmp_path, "ours")
+    found, problems, _ = notices.standard_library(root, "wasm", known)
+    assert problems == [empty]
+    assert (found[-1].name, found[-1].texts) == ("new_one 1.2.3, in Rust's standard library", [MIT])
 
 
 def test_a_toolchain_without_its_notices_or_the_target_is_refused(tmp_path: Path) -> None:
-    known = notices.Records({}, tmp_path)
+    known = notices.Records({}, tmp_path, "ours")
     with pytest.raises(notices.NoticeError, match="the toolchain has no"):
         notices.standard_library(tmp_path, "wasm", known)
     root = _toolchain(tmp_path, ["std"], _notice("a-1.0.0", ""))

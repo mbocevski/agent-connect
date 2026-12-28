@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke-test a built relay or directory image: print the binary's NEEDED
-# libraries, start the container and wait for /healthz to answer 200.
+# libraries, check that its licences are there, start the container and wait for /healthz to answer 200.
 # Usage: scripts/smoke-image.sh <relay|directory> <image> [platform]
 set -euo pipefail
 
@@ -51,9 +51,13 @@ trap cleanup EXIT
 # NEEDED libraries of the binary inside the image.
 copy_id=$(docker create "${platform_args[@]}" "$image" "$binary")
 docker cp "$copy_id:$binary" "$workdir/binary"
+docker cp "$copy_id:/usr/share/doc" "$workdir/doc"
 docker rm "$copy_id" >/dev/null
 echo "NEEDED libraries ($component, ${platform:-native}):"
 readelf -d "$workdir/binary" | grep NEEDED
+
+# The licences of what is in the image.
+python3 "$(dirname "$0")/check_licence_files.py" "$workdir/doc"
 
 # Run it and poll /healthz.
 cid=$(docker run -d "${platform_args[@]}" "${env_args[@]}" "${run_args[@]}" \

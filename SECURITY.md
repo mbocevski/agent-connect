@@ -153,7 +153,8 @@ mapping and the recommended external review, is in
   is updated with it. The builder (Debian 12, glibc 2.36) is older than the
   base (Debian 13, glibc 2.41); a binary linked against the older glibc runs on
   the newer one. It isn't a dpkg package in the final image, so Trivy
-  doesn't track its CVEs there.
+  doesn't track its CVEs there. Its copyright file, and where its source is,
+  are in `/usr/share/doc/agentconnect/libgcc_s/`.
   Don't switch back to `cc` or `base` without checking for `libssl3`.
 - Accepted CVEs go in `.trivyignore.yaml` with a statement and an
   `expired_at` review date; Trivy stops ignoring an entry on that date.

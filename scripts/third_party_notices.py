@@ -11,15 +11,17 @@ are the files beside its Cargo.toml. What they don't say is in the records:
 [[text]]           a crate that ships no text, and the file that has it
 [[part]]           other people's code inside a crate, with its text
 [[source]]         a build dependency whose C code is compiled in, and its texts
-[[not_compiled]]   a crate whose C code isn't compiled in, or a part of the
-                   standard library that isn't, and why
+[[not_compiled]]   a crate whose C code isn't compiled in, and why
+[[library]]        a part of the standard library that the toolchain's notices
+                   leave out, with its text
 
-The first three name the crate's version, so an update asks for another look.
+All but [[not_compiled]] name the version, so an update asks for another look.
+A record with `packages` is for builds of these alone.
 The policy is `[licenses]` in deny.toml. It fails, and names the crate, when
 the texts found don't satisfy a crate's licence with licences the policy
 allows, when a crate has C code that no record speaks of, when the toolchain's
-notices leave out a part of the standard library, and when nothing uses a
-record.
+notices leave out a part of the standard library, and when a record is for a
+version that Cargo.lock or the toolchain no longer has.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 ARGS = 5
@@ -59,7 +61,7 @@ PUBLIC_DOMAIN = {"blessing"}
 IN_RUSTS_TREE = {
     *("alloc", "compiler-builtins", "core", "panic-abort", "panic-unwind", "proc-macro"),
     *("rustc-std-workspace-alloc", "rustc-std-workspace-core", "rustc-std-workspace-std"),
-    *("std", "std-detect", "sysroot", "test", "unwind"),
+    *("profiler-builtins", "std", "std-detect", "sysroot", "test", "unwind"),
 }
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 RULE = "=" * 78
@@ -77,8 +79,8 @@ class Crate:
     folder: Path
     linked: bool = True
 
-    @override
-    def __str__(self) -> str:
+    @property
+    def title(self) -> str:
         return f"{self.name} {self.version}"
 
     @property
@@ -168,14 +170,18 @@ class Policy:
 
 def unmet(crate: str, licence: str, texts: list[str], policy: Policy) -> str:
     """Why `texts` aren't enough for code under `licence`; empty if they are."""
-    if not satisfied(licence, lambda one: policy.allows(crate, one)):
+
+    def allowed(one: str) -> bool:
+        return one in PUBLIC_DOMAIN or policy.allows(crate, one)
+
+    if not satisfied(licence, allowed):
         return f"{licence!r} isn't allowed by deny.toml"
     seen = [words(text) for text in texts]
 
     def has(one: str) -> bool:
         mark = MARKS.get(one)
         found = one in PUBLIC_DOMAIN or (mark is not None and any(mark in t for t in seen))
-        return found and policy.allows(crate, one)
+        return found and allowed(one)
 
     if not satisfied(licence, has):
         return f"the text of {licence!r} is missing"
@@ -183,18 +189,30 @@ def unmet(crate: str, licence: str, texts: list[str], policy: Policy) -> str:
 
 
 class Records:
-    """The records, and which of them something used."""
+    """The records that count for a build of `package`."""
 
-    def __init__(self, data: dict[str, Any], folder: Path) -> None:
-        self.data, self.folder = data, folder
-        self.unused = [
-            (kind, name) for kind, rows in data.items() for row in rows for name in row["crates"]
-        ]
+    def __init__(self, data: dict[str, Any], folder: Path, package: str) -> None:
+        self.data, self.folder, self.package = data, folder, package
 
     def of(self, kind: str, name: str) -> list[dict[str, Any]]:
-        found = [row for row in self.data.get(kind, []) if name in row["crates"]]
-        self.unused = [one for one in self.unused if not (found and one == (kind, name))]
-        return found
+        return [
+            row
+            for row in self.data.get(kind, [])
+            if name in row["crates"] and self.package in row.get("packages", [self.package])
+        ]
+
+    def stale(self, locked: set[tuple[str, str]], library: set[str]) -> list[str]:
+        """The records for a crate or a version that isn't there any more."""
+        names = {name for name, _ in locked}
+        titles = {" ".join(one) for one in locked}
+        there = {"not_compiled": names, "library": library}
+        return [
+            f"[[{kind}]] {name}: nothing uses this record"
+            for kind, rows in self.data.items()
+            for row in rows
+            for name in row["crates"]
+            if name not in there.get(kind, titles)
+        ]
 
     def text(self, row: dict[str, Any]) -> str:
         return read(self.folder / row["file"])
@@ -207,17 +225,19 @@ def entries(
     result: list[Entry] = []
     problems: list[str] = []
     for crate in sorted(crates, key=lambda c: (c.name, c.version)):
-        sources = records.of("source", str(crate))
-        parts = records.of("part", str(crate))
+        sources = records.of("source", crate.title)
+        parts = records.of("part", crate.title)
         idle = records.of("not_compiled", crate.name)
         if crate.has_c and not (sources or parts or idle):
-            problems.append(f"{crate} has C code: record whose it is, or that it isn't compiled in")
+            problems.append(
+                f"{crate.title} has C code: record whose it is, or that it isn't compiled in"
+            )
         if not (crate.linked or sources):
             continue
         named = sorted(p for p in crate.folder.iterdir() if TEXT_FILE.match(p.name))
         texts = [read(p) for one in named for p in files_of(one)]
         texts += [read(crate.folder / name) for row in sources for name in row["files"]]
-        texts += [records.text(row) for row in records.of("text", str(crate))]
+        texts += [records.text(row) for row in records.of("text", crate.title)]
         # Apache-2.0 has no line of the author's own, so any copy will do.
         if unmet(crate.name, crate.licence, texts, policy) and not unmet(
             crate.name, crate.licence, [*texts, apache], policy
@@ -225,29 +245,41 @@ def entries(
             texts.append(apache)
         why = unmet(crate.name, crate.licence, texts, policy)
         if why:
-            problems.append(f"{crate}: {why}")
+            problems.append(f"{crate.title}: {why}")
         where = f"https://crates.io/crates/{crate.name}/{crate.version}"
-        result.append(Entry(str(crate), crate.licence, where, texts))
+        result.append(Entry(crate.title, crate.licence, where, texts))
         for row in parts:
             text = records.text(row)
             why = unmet(crate.name, row["licence"], [text], policy)
             if why:
-                problems.append(f"{row['name']} in {crate}: {why}")
-            result.append(Entry(f"{row['name']}, in {crate}", row["licence"], where, [text]))
+                problems.append(f"{row['name']} in {crate.title}: {why}")
+            result.append(Entry(f"{row['name']}, in {crate.title}", row["licence"], where, [text]))
     return result, problems
 
 
-def standard_library(sysroot: Path, target: str, records: Records) -> tuple[list[Entry], list[str]]:
-    """Rust's standard library for `target`, from the toolchain's notices. They
-    are for every platform, so the target's own libraries say which count."""
+def unnamed_version(library: Path, name: str) -> str:
+    """The version of a crate in the standard library: its paths have it."""
+    wanted = re.compile(rb"%b-(\d+\.\d+\.\d+)" % re.escape(name).encode())
+    for file in (library, library.with_suffix(".rmeta")):
+        if file.is_file() and (found := wanted.search(file.read_bytes())):
+            return str(found[1], "ascii")
+    return "of an unknown version"
+
+
+def standard_library(
+    sysroot: Path, target: str, records: Records
+) -> tuple[list[Entry], list[str], set[str]]:
+    """Rust's standard library for `target`, from the toolchain's notices: what
+    to say of it, the problems, and what the notices leave out. They are for
+    every platform, so the target's own libraries say which count."""
     folder = sysroot / "share" / "doc" / "rust"
     page = folder / "COPYRIGHT-library.html"
     if not page.is_file():
         raise NoticeError(f"the toolchain has no {page}")
     libraries = sysroot / "lib" / "rustlib" / target / "lib"
     built = {
-        p.name.removeprefix("lib").rpartition("-")[0].replace("_", "-")
-        for p in libraries.glob("lib*.rlib")
+        p.name.removeprefix("lib").rpartition("-")[0].replace("_", "-"): p
+        for p in sorted(libraries.glob("lib*.rlib"))
     }
     if "std" not in built:
         raise NoticeError(f"the toolchain has no standard library for {target}")
@@ -274,7 +306,7 @@ def standard_library(sysroot: Path, target: str, records: Records) -> tuple[list
         texts.append(read(file))
     result = [Entry("Rust's standard library", "; ".join(licences), where, texts)]
     problems: list[str] = []
-    unnamed = built - IN_RUSTS_TREE
+    unnamed = set(built) - IN_RUSTS_TREE
     for part in crates:
         title = html.unescape(part.partition("</h3>")[0]).split()[-1]
         name, version = re.split(r"-(?=\d+\.)", title, maxsplit=1)
@@ -287,12 +319,21 @@ def standard_library(sysroot: Path, target: str, records: Records) -> tuple[list
         licence = " ".join(fields(part, "License"))
         url = " ".join(fields(part, "URL"))
         result.append(Entry(f"{name} {version}, in Rust's standard library", licence, url, texts))
-    problems += [
-        f"{name}, of Rust's standard library, isn't in the toolchain's notices"
-        for name in sorted(unnamed)
-        if not records.of("not_compiled", name)
-    ]
-    return result, problems
+    left_out: set[str] = set()
+    for one in sorted(unnamed):
+        name = built[one].name.removeprefix("lib").rpartition("-")[0]
+        version = unnamed_version(built[one], name)
+        left_out.add(f"{name} {version}")
+        rows = records.of("library", f"{name} {version}")
+        if not rows:
+            problems.append(
+                f"{name} {version}, of Rust's standard library, isn't in the toolchain's notices"
+            )
+        for row in rows:
+            title = f"{name} {version}, in Rust's standard library"
+            url = f"https://crates.io/crates/{name}/{version}"
+            result.append(Entry(title, row["licence"], url, [records.text(row)]))
+    return result, problems, left_out
 
 
 def render(package: str, found: list[Entry]) -> str:
@@ -370,14 +411,15 @@ def main(argv: list[str]) -> int:
         return 2
     package, target, records, out = argv[1:]
     path = Path(records)
-    known = Records(tomllib.loads(path.read_text(encoding="utf-8")), path.parent)
+    known = Records(tomllib.loads(path.read_text(encoding="utf-8")), path.parent, package)
     policy = Policy(tomllib.loads((ROOT / "deny.toml").read_text(encoding="utf-8")))
     try:
         found, problems = entries(compiled(package, target), known, policy, read(ROOT / "LICENSE"))
         sysroot = Path(run("rustc", "--print", "sysroot").strip())
-        library, more = standard_library(sysroot, target, known)
-        problems += more
-        problems += [f"[[{kind}]] {name}: nothing uses this record" for kind, name in known.unused]
+        library, more, left_out = standard_library(sysroot, target, known)
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        locked = {(one["name"], one["version"]) for one in lock["package"]}
+        problems += more + known.stale(locked, left_out)
         if problems:
             raise NoticeError("\n".join(problems))
         found += library

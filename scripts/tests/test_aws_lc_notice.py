@@ -104,8 +104,9 @@ def test_a_changed_licence_text_is_not_the_crates(tmp_path: Path) -> None:
 
 
 def test_every_place_that_ships_a_binary_ships_the_licence() -> None:
-    directory = (ROOT / "directory" / "Dockerfile").read_text(encoding="utf-8")
-    assert "third-party-licences/" in directory
+    for component in ("relay", "directory"):
+        image = (ROOT / component / "Dockerfile").read_text(encoding="utf-8")
+        assert f"image-licences.sh agentconnect-{component} " in image
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "third-party-licences/aws-lc-LICENSE" in release
     core_py = (ROOT / "core-py" / "pyproject.toml").read_text(encoding="utf-8")

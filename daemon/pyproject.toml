@@ -4,6 +4,8 @@ version = "0.2.3.dev0"
 description = "AgentConnect daemon (agentconnectd) and CLI"
 readme = "README.md"
 license = "Apache-2.0"
+# Copies of the project's: a build takes no file from above its folder.
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 dependencies = [
     "a2a-sdk[http-server,signing]>=1.4.1",
