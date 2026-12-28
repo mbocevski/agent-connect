@@ -84,8 +84,6 @@ def notice(event: Mapping[str, Any]) -> list[str]:
                 f"Dropped {clean(data.get('count'))} message(s) of devices that are gone from "
                 "the group: more waited than can be held for you."
             ]
-        case "changes_unseen":
-            lines = _unseen(data)
         case kind:
             lines = _unanswered(kind, data)
     return lines
@@ -255,10 +253,14 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return ["This message was never sent: nobody has it."]
     if kind == "commit_failed" and data.get("outcome") == "unknown":
         return _failed_change(data)
+    if kind == "changes_unseen":
+        return _unseen(data)
     if kind == "change_landed":
         return ["This change was reported as failed. It has taken effect after all."]
-    if kind != "change_waiting":
-        return []
+    return _waiting(data) if kind == "change_waiting" else []
+
+
+def _waiting(data: Mapping[str, Any]) -> list[str]:
     if not data.get("messages_waiting"):
         return [
             "This change has not taken effect in 10 minutes: this node is offline, or "
