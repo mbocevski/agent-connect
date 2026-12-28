@@ -18,14 +18,17 @@ use crate::pyjson::{Json, truthy};
 use crate::store::GroupRow;
 
 /// Whether `group` asks for its members to be verified before its messages
-/// reach the agent. `core_required` is as in [`gated`].
+/// reach the agent. `core_required` is as in [`gated`]. A group that
+/// ended while it was out of sync counts as asking, whatever its stored policy
+/// says.
 pub fn requires_verified(g: &GroupRow, core_required: impl FnOnce() -> Option<bool>) -> bool {
     if g.status == "active" {
         core_required().unwrap_or(true)
     } else {
-        g.policy
-            .get("require_verified")
-            .is_some_and(|v| truthy(&Json::from(v)))
+        g.out_of_sync
+            || g.policy
+                .get("require_verified")
+                .is_some_and(|v| truthy(&Json::from(v)))
     }
 }
 

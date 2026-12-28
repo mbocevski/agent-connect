@@ -445,3 +445,67 @@ async fn a_message_whose_group_ends_as_it_is_saved_is_dropped() {
         assert_eq!(listed(&node).as_array().unwrap().len(), 0, "{ends}");
     }
 }
+
+/// A group that was out of sync when it ended: what waits is the human's to
+/// decide, whatever the group's rules were.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_that_ends_out_of_sync_holds_what_waits() {
+    for removed in [true, false] {
+        let (_dir, node, group, _timer) = opened();
+        waits(&node, &group, &device(PEER, STAYS), "m-1", "{}");
+        write(&node, "UPDATE groups SET out_of_sync = 1", &[]);
+        let a = Recorder::new("a", Mode::Ack);
+        end(&node, &group, removed).await;
+        start(&node, &[&a], &["a"]);
+        settle().await;
+        assert_eq!(a.calls.load(Ordering::SeqCst), 0, "removed: {removed}");
+        assert_eq!(state(&node, "m-1"), "held");
+        approve(&node, &hold_of(&node, "m-1"));
+        wake(&node).await;
+        assert_eq!(a.msg_ids(), ["m-1"]);
+    }
+}
+
+/// The human approved a message after the group's end, and this instance
+/// joins the group again before the agent got it: the group's rules as they
+/// are then decide, and the approval from before doesn't count for a sender
+/// who isn't in it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approval_from_before_doesnt_count_in_the_group_joined_again() {
+    let (_dir, node, group, _timer) = verified_group();
+    let hold = held(&node, &group, "m-1");
+    let known = node
+        .tx(|tx| crate::store::admissions::load(tx, &group))
+        .unwrap();
+    // Not `end`: the core forgets the group with it, and the join needs it.
+    write(&node, "UPDATE groups SET status = 'removed'", &[]);
+    approve(&node, &hold);
+    assert_eq!(state(&node, "m-1"), "pending");
+    node.transact(None, |t| {
+        let host = crate::node::groups::GroupsHost::new(t);
+        let back = crate::groups::rejoin::rejoined(&host, &group, "Again", "");
+        crate::node::apply::run_to_end(back).unwrap().unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state(&node, "m-1"), "pending", "nobody is verified yet");
+    // Everybody who is in it now is; the sender isn't in it.
+    node.tx(|tx| crate::store::admissions::save(tx, &group, &known))
+        .unwrap();
+    set_member(
+        &node,
+        &group,
+        &serde_json::json!([
+            {"instance_id": format!("id-{STAYS}"), "mailbox_id": STAYS, "confirmed": true}
+        ]),
+    );
+    wake(&node).await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state(&node, "m-1"), "held", "asked about once more");
+    let waits = "SELECT count(*) FROM held WHERE status = 'pending' AND msg_id = 'm-1'";
+    assert_eq!(number(&node, waits), 1);
+}
