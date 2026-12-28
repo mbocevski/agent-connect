@@ -76,8 +76,7 @@ export interface Member {
   stop(): Promise<void>;
 }
 
-const FUNCTIONS = ["onState", "onMessage", "onGroups", "onPerson"] as const;
-const OPTIONS = ["relay", "name", "displayName", "identity", ...FUNCTIONS];
+const OPTIONS = ["relay", "name", "displayName", "identity", "onState", "onMessage", "onGroups", "onPerson"];
 const IDENTITY = /^ac:v0:[A-Za-z0-9_-]{43}$/;
 // How often it is asked whether it has its relay: nothing tells by itself.
 const ASK_MS = 2000;
@@ -98,19 +97,22 @@ function checked(options: OpenOptions): OpenOptions {
   if (Object.keys(options).some((name) => !OPTIONS.includes(name))) {
     refuse(`openMember has these options: ${OPTIONS.join(", ")}`);
   }
-  const { relay, name, displayName } = options;
+  // Also one that is there without a value: the application lost it, and a new
+  // member isn't what it wants.
+  const named = "identity" in options;
+  // What is checked is what is used: an option can be a getter, of a class too.
+  const { relay, name, displayName, identity, onState, onMessage, onGroups, onPerson } = options;
   if ([relay, name, displayName].some((text) => typeof text !== "string")) {
     refuse("relay, name and displayName have to be texts");
   }
-  // Also one that is there without a value: the application lost it, and a new
-  // member isn't what it wants.
-  if ("identity" in options && (typeof options.identity !== "string" || !IDENTITY.test(options.identity))) {
+  if (named && (typeof identity !== "string" || !IDENTITY.test(identity))) {
     refuse("identity has to be what `identity` of a member gave; leave it out for a new one");
   }
-  for (const one of FUNCTIONS) {
-    if (options[one] !== undefined && typeof options[one] !== "function") refuse(`${one} has to be a function`);
+  const functions = { onState, onMessage, onGroups, onPerson };
+  for (const [one, given] of Object.entries(functions)) {
+    if (given !== undefined && typeof given !== "function") refuse(`${one} has to be a function`);
   }
-  return { ...options };
+  return { relay, name, displayName, identity, ...functions } as OpenOptions;
 }
 
 // Only a page can ask for it, no worker.
@@ -248,7 +250,8 @@ export async function openMember(options: OpenOptions): Promise<Member> {
           const settings = { relay: { url: relay }, daemon: { display_name: displayName } };
           // From the first start on it names the member: the browser can delete
           // everything meanwhile, and a new one isn't what goes on here.
-          identity = (await call("open", name, settings, person !== undefined, identity)) as string;
+          const opened = (await call("open", name, settings, person !== undefined, identity)) as string;
+          if (opened !== (identity ??= opened)) throw Object.assign(new Error("another member"), { why: "another" });
         },
         tell,
         human: person ? (handle) => person.got(handle) : null,

@@ -180,9 +180,15 @@ async fn open(
         is_stored(name, &lock, identity).await?;
     }
     let files = OpfsStorage::install_under(lock).await?;
-    let keys = BrowserKeyStore::open(&keystore_name(name))
-        .await
-        .map_err(|e| HostError::Storage(backend(e)))?;
+    let keys = keystore_name(name);
+    let keys = match identity {
+        None => BrowserKeyStore::open(&keys).await.map(Some),
+        // The lock doesn't keep the browser from deleting the site's data since
+        // the look at it.
+        Some(_) => BrowserKeyStore::find(&keys).await,
+    }
+    .map_err(|e| HostError::Storage(backend(e)))?
+    .ok_or(HostError::Gone)?;
     let opened = BrowserHost::new(Arc::new(keys))
         .open_node(OPFS_VFS, &files.files, &settings, human)
         .await?;

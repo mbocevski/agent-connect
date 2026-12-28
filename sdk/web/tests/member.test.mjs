@@ -202,6 +202,51 @@ test("an identity that the application remembers is the one that is opened", asy
   assert.equal(workers.length, 3, "trying again changes nothing");
 });
 
+test("a member that isn't the one that was named is never taken for it", async () => {
+  const other = `ac:v0:${"o".repeat(43)}`;
+  identity = other;
+  const first = opening({ identity: ME });
+  workers[0].say("ready");
+  await refused(first.member, "another");
+  await after(0);
+  assert.ok(workers[0].ended);
+
+  identity = ME;
+  const { member, told } = opening();
+  workers[1].say("ready");
+  const it = await member;
+  workers[1].say("ended", "panicked");
+  identity = other;
+  await after(DELAYS_MS[0]);
+  workers[2].say("ready");
+  await settled();
+  assert.deepEqual([told.at(-1).state, told.at(-1).reason], ["gave_up", "another"]);
+  assert.equal(it.identity, ME);
+  await after(0);
+  assert.ok(workers[2].ended);
+});
+
+test("each option is read once, wherever it comes from", async () => {
+  const reads = {};
+  class Options {}
+  for (const [name, value] of Object.entries({ ...OPTIONS, identity: ME })) {
+    Object.defineProperty(Options.prototype, name, {
+      get: () => ((reads[name] = (reads[name] ?? 0) + 1) === 1 ? value : undefined),
+    });
+  }
+  const member = openMember(new Options());
+  workers[0].say("ready");
+  assert.equal((await member).identity, ME);
+  assert.deepEqual(ofOpen(workers[0]).slice(1), [
+    "main",
+    { relay: { url: "wss://relay.example.org" }, daemon: { display_name: "Ada" } },
+    false,
+    ME,
+  ]);
+  assert.deepEqual(reads, { relay: 1, name: 1, displayName: 1, identity: 1 });
+  await refused(openMember({ __proto__: { identity: undefined }, ...OPTIONS }), "bad_request");
+});
+
 test("an identity that got lost on the way is no wish for a new member", async () => {
   for (const wrong of [undefined, null, "", "main", ME.slice(0, -1), `${ME}\n`, [ME], { toString: () => ME }]) {
     await refused(openMember({ ...OPTIONS, identity: wrong }), "bad_request");
