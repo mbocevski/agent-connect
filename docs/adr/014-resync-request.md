@@ -396,11 +396,10 @@ instance keeps the oldest, which is the last leaf the group was seen to hold,
 and the 255 newest. Both limits, 64 and 256, count the current leaf's key, which
 is the newest.
 
-An ordinary group stays far below that. A joining instance sends
-`control.capabilities` to the whole group at once, so two joiners of different
-identities are enough for the keys before them to go. Setting up a group for 30
-agents never gets near 64. Neither do holidays: if every other member is
-offline, an owner that stays online makes one Update a day, and reaches 64
+An ordinary group stays far below that. Whoever sends something shows that it
+followed, if it was there before the change; one who joined later shows nothing
+about it. Setting up a group for 30 agents never gets near 64, since each Add
+brings one key at most. Neither do holidays: if every other member is offline, an owner that stays online makes one Update a day, and reaches 64
 after two months. From then on it makes one a week. One member that stays silent has
 the same effect in a larger group, even if all others follow: a key goes only once
 `k` members were heard after it. Stopping there would leave an owner's key as it is
@@ -802,6 +801,7 @@ neither among those that are kept nor among those that are dropped.
 | | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or a change, an automatic one included, has had no final answer from the relay for that long and messages of the group wait for it |
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
+| | `resync_waits` | They own the group and `succession` is set: nobody can come back until they change something |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
 | Every other member's human | `member_resynced` | Whose instance came back, its role, who answered, and that it shows as not verified ([text](#what-member_resynced-says)) |

@@ -39,8 +39,8 @@ use crate::mls::{
     KEM_CIPHERTEXT_LEN, KEPT_CAPABILITIES, LeafInfo, MAX_PAST_EPOCHS, capabilities,
     capabilities_in_a_browser, check_group_context, check_group_info_extensions, check_tree_keys,
     check_welcome_kem_outputs, commit_aad, group_context_extensions, guard, instance_cert_bytes,
-    join_config, join_config_with_padding, leaf_extensions, leaf_mailbox, lists, parse_commit_aad,
-    parse_resync_aad, validate_key_package, validate_leaf,
+    join_config, join_config_with_padding, leaf_extensions, leaf_mailbox, lists, names,
+    parse_commit_aad, parse_resync_aad, validate_key_package, validate_leaf,
 };
 use crate::padding::bucket_for;
 use crate::policy::{
@@ -1940,6 +1940,9 @@ pub struct OwnLeaf {
     /// another commit takes its place: only if every other leaf lists
     /// `ac_resync`.
     pub keeps_keys: bool,
+    /// Whether this version lists `ac_resync` and this leaf doesn't yet: until
+    /// the instance renews it, nobody can be let back into the group.
+    pub lacks_resync: bool,
 }
 
 /// An MLS group (one conversation).
@@ -2999,6 +3002,7 @@ impl Group {
             is_current: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
             kept_keys: hashes.len() - 1,
             keeps_keys: client.keeps_leaf_keys && self.others_take_a_resync()?,
+            lacks_resync: names(&client.capabilities, EXT_RESYNC) && !lists(leaf, EXT_RESYNC),
         })
     }
 

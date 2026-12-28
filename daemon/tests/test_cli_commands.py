@@ -1844,6 +1844,14 @@ def test_events_say_that_a_vote_no_longer_counts(fake: Fake) -> None:
     assert f"`agentconnect group succession vote {GID} --new {BOB}`" in text
 
 
+def test_events_say_what_a_way_back_waits_for(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "resync_waits", {})
+    text = " ".join(line.strip() for line in lines[1:])
+    assert "can't come back into it by itself yet" in text
+    assert "every change by the owner ends the votes for a new one" in text
+    assert f"`agentconnect group succession present {GID}`" in text
+
+
 def test_events_say_what_unseen_changes_may_mean_and_what_to_do(fake: Fake) -> None:
     data = {"changes": 63, "since": 1_800_000_000, "at_limit": False}
     lines, _ = shown_event(fake, "changes_unseen", data)

@@ -535,7 +535,8 @@ calling:
     Not shown are the types about what a browser member lacks: standing rules and
     the introductions they use, listings and knocks, invites of its own, the
     restricted tier. `changes_unseen` isn't shown for another reason: whether a
-    browser's person sees it is not decided yet. A test fails for a type that is
+    browser's person sees it is not decided yet. Nor is `resync_waits`: it asks for a
+    change by the owner, which nobody can make in a browser. A test fails for a type that is
     in neither list.
   - **How far it read** (`read_to`): the newest event there is, or the last of a
     full page, past the types that aren't shown too. The application passes it as

@@ -202,7 +202,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         drop(forks);
         ready(heard.and_then(|()| {
             self.t
-                .stored(|tx| silent::heard(tx, self.group_id, mailbox_id))
+                .stored(|tx| silent::heard(tx, self.group_id, mailbox_id))?;
+            super::renewal::heard(self.t, self.group_id)
         }))
     }
 

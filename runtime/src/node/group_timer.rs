@@ -5,13 +5,15 @@
 //! own leave's timeout ([`crate::groups::leave_timeout`]), the
 //! succession's ([`crate::succession::check`]), the added instances that
 //! sent nothing ([`crate::silent`]), this instance's own key
-//! ([`super::renewal`]) and own changes nobody is seen to follow
-//! ([`super::unseen`]).
+//! ([`super::renewal`]), own changes nobody is seen to follow
+//! ([`super::unseen`]) and a way back that waits for the owner's next change
+//! ([`super::resync_waits`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
 //! awaited inside one. A commit that closes invites wakes the timer once it
-//! commits ([`Node::wake_groups`]); so do the reconnect drain's end and a
+//! commits ([`Node::wake_groups`]); so do a message that brings the daily key
+//! updates back ([`super::renewal::heard`]), the reconnect drain's end and a
 //! change of the link.
 
 use std::sync::Arc;
@@ -146,7 +148,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let silent = self.transact(None, |t| name_silent(t, gid))?;
                     let renewal = self.transact(None, |t| super::renewal::check(t, gid))?;
                     let unseen = self.transact(None, |t| super::unseen::tell(t, gid))?;
-                    Ok([leaves, timeout, succession, silent, renewal, unseen])
+                    let waits = self.transact(None, |t| super::resync_waits::tell(t, gid))?;
+                    Ok([leaves, timeout, succession, silent, renewal, unseen, waits])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),

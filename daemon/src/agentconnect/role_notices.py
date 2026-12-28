@@ -86,7 +86,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
                 "the group: more waited than can be held for you."
             ]
         case kind:
-            lines = _unanswered(kind, data)
+            waits = kind == "resync_waits"
+            lines = _waits_for_owner(event) if waits else _unanswered(kind, data)
     return lines
 
 
@@ -115,6 +116,17 @@ def _silent(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
         "offline, the relay may hold back what it sends, or its software may not have taken",
         "the group up. Ask whoever runs it: if the group isn't there, remove that instance",
         f"(`agentconnect remove {group} {whom} --instance {instance}`) and send a new invite.",
+    ]
+
+
+def _waits_for_owner(event: Mapping[str, Any]) -> list[str]:
+    group = clean(event.get("group_id"))
+    return [
+        "A device that loses track of this group can't come back into it by itself yet: that",
+        "needs one more change to the group, made on this node. This node doesn't make it by",
+        "itself, because every change by the owner ends the votes for a new one. If no such",
+        f"vote should go on, run `agentconnect group succession present {group}`. It changes",
+        "nothing else. Any other change you make here does it too.",
     ]
 
 

@@ -510,7 +510,7 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 23] = [
+const KEYS_KEPT: [&str; 24] = [
     "before-return",
     "card_held",
     "changes-unseen",
@@ -529,6 +529,7 @@ const KEYS_KEPT: [&str; 23] = [
     "owner-in-browser",
     "refused-replaced",
     "rejoined",
+    "resync-waits",
     "sas_mismatch",
     "trigger_from",
     "trigger_hop",

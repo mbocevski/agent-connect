@@ -11,7 +11,7 @@ use super::groups::GroupsHost;
 use super::tx::InTx;
 use crate::commit::RENEWAL;
 use crate::groups::renewal::{Presence, Refused, Renewal, Time, View, key, step};
-use crate::groups::{GroupError, PolicyHost as _, leaving};
+use crate::groups::{GroupError, Pace, PolicyHost as _, leaving};
 use crate::inbound::Failure;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -280,6 +280,31 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
             .map_err(|e| host.failure(group_id, e))?;
     }
     Ok(step.next)
+}
+
+/// A member's message came. If too few old keys are left by it for the weekly
+/// pace, the group timer is woken once the message's transaction commits, and
+/// the daily updates go on.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(super) fn heard<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    // The core is asked only while the pace isn't the daily one.
+    if !t.stored(|tx| load(tx, group_id))?.is_some_and(|r| r.weekly) {
+        return Ok(());
+    }
+    let host = GroupsHost::new(t);
+    let kept = host
+        .active_or_applying(group_id, |g, c| Ok(g.own_leaf(c)?.kept_keys))
+        .map_err(|e| host.failure(group_id, e))?;
+    if kept.is_some_and(|kept| Pace::of(kept) == Pace::Daily) {
+        t.node.wake_groups();
+    }
+    Ok(())
 }
 
 /// Whether an update of [`check`]'s that is queued isn't to be built now

@@ -48,6 +48,7 @@
     "listing_marks_full",
     "owner_domain_check_failed",
     "owner_domain_revoked",
+    "resync_waits",
     "roles_held",
     "rule_cap_reached",
     "rule_changed",
