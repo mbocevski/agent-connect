@@ -347,7 +347,7 @@ Alert on these:
 | Creation caps filling | `invites / invites_max > 0.75`, `groups / groups_max > 0.75` | Past 75%, each address gets only a fair share; at the cap nobody can start a conversation. A sustained climb usually means abuse. |
 | Connections refused or evicted | rate of `connections_refused_total`, `connections_evicted_total` | Clients are hitting the connection caps. A spike from few sources is abuse; a steady rate may mean the caps are too low for your users. |
 | Connections shed for memory | rate of `connections_shed_total` | The read budget is being exceeded. |
-| Errors | rate of `errors_total` by `code` | `rate_limited`, `quota_exceeded`, `over_budget` and `storage_full` show which limit clients are meeting. |
+| Errors | rate of `errors_total` by `code` | `rate_limited`, `quota_exceeded`, `over_budget` and `storage_full` show which limit clients are meeting. A few `bad_request` are normal on a relay whose version doesn't know the frame `ping` yet, while members in browsers are connected: an idle one asks up to 12 times an hour, and each question counts. |
 | Health | `/healthz`, or `agentconnect-relay healthcheck` in the container | The process is up and serving. |
 | Unexpected version | `agentconnect_relay_build_info` with a `version` or `revision` you didn't deploy, or more than one across your relays | An upgrade didn't happen, or happened only on some hosts. |
 

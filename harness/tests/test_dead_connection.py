@@ -21,6 +21,22 @@ async def test_a_node_notices_a_connection_that_went_silent(
     cluster: Cluster, group: Callable[..., Awaitable[tuple[list[Node], str]]], lost: str
 ) -> None:
     (a, b), gid = await group(2)
+    await _goes_silent_and_comes_back(cluster, a, b, gid, lost)
+
+
+@pytest.mark.parametrize("lost", ["the message", "the relay's answer"])
+async def test_a_member_that_joined_notices_it_too(
+    cluster: Cluster, group: Callable[..., Awaitable[tuple[list[Node], str]]], lost: str
+) -> None:
+    """The member that joined is the one that a browser can be: it asks the
+    relay with a frame of its own, since a page can't send a ping."""
+    (first, joined), gid = await group(2)
+    await _goes_silent_and_comes_back(cluster, joined, first, gid, lost)
+
+
+async def _goes_silent_and_comes_back(
+    cluster: Cluster, a: Node, b: Node, gid: str, lost: str
+) -> None:
     await a.send(gid, {"text": "before"})
     assert await b.wait_texts(gid, 1) == ["before"]
     # The relay has said that it took it: until then a sends it again on the

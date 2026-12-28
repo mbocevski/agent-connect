@@ -1,5 +1,5 @@
 {
-  "description": "Frames of the relay protocol (SPEC section 8.2). group_delete: client frames that carry no envelope, with the msg_id the reply echoes, and ones the relay refuses before handling them. resync_request: the envelope of a request for a way back (section 7.1), whose ct is opaque to the relay. ready: the relay's answer at sign-in, from a relay without and with features.",
+  "description": "Frames of the relay protocol (SPEC section 8.2). group_delete: client frames that carry no envelope, with the msg_id the reply echoes, and ones the relay refuses before handling them. resync_request: the envelope of a request for a way back (section 7.1), whose ct is opaque to the relay. ready: the relay's answer at sign-in, from a relay without and with features. ping: the question of a client that can't send a WebSocket ping, and the relay's answer; the reply names no message.",
   "group_delete": {
     "valid": [
       {
@@ -228,8 +228,32 @@
       "t": "ready",
       "mailbox_id": "QEFCQ0RFRkdISUpLTE1OTw",
       "features": [
-        "resync_request"
+        "resync_request",
+        "ping"
       ]
+    }
+  },
+  "ping": {
+    "valid": [
+      {
+        "name": "a ping",
+        "frame": {
+          "t": "ping"
+        },
+        "correlation": null
+      }
+    ],
+    "invalid": [
+      {
+        "name": "another case",
+        "frame": {
+          "t": "Ping"
+        },
+        "code": "bad_request"
+      }
+    ],
+    "answer": {
+      "t": "pong"
     }
   }
 }

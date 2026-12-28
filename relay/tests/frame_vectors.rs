@@ -21,6 +21,15 @@ fn resync_request_frames_parse_as_the_vectors_say() {
     parse_as_the_vectors_say(&vectors()["resync_request"]);
 }
 
+/// The question of a client that can't send a WebSocket ping, and its answer.
+#[test]
+fn ping_and_pong_are_as_the_vectors_say() {
+    let v = &vectors()["ping"];
+    parse_as_the_vectors_say(v);
+    let answer: Value = serde_json::from_str(&ServerFrame::Pong.to_json()).unwrap();
+    assert_eq!(answer, v["answer"]);
+}
+
 /// The relay writes the frame with features; one from an older relay reads
 /// as having none.
 #[test]

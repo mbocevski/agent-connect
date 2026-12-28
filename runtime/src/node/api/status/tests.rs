@@ -199,9 +199,9 @@ fn every_client_frame_is_decided_on() {
     let queued: Vec<&str> = kinds
         .iter()
         .copied()
-        .filter(|kind| !["auth", "ack"].contains(kind))
+        .filter(|kind| !["auth", "ack", "ping"].contains(kind))
         .collect();
-    assert_eq!(kinds.len(), queued.len() + 2, "{kinds:?}");
+    assert_eq!(kinds.len(), queued.len() + 3, "{kinds:?}");
     assert!(queued.contains(&"group.create"), "{queued:?}");
     for kind in queued {
         assert!(FrameKind::of(kind).is_some(), "undecided: {kind}");

@@ -56,7 +56,7 @@ async fn the_relay_says_at_sign_in_that_it_takes_requests() {
     raw_send(&mut ws, &auth).await;
     assert_eq!(
         raw_recv(&mut ws).await.unwrap(),
-        json!({"t": "ready", "mailbox_id": mailbox_of(&key), "features": ["resync_request"]})
+        json!({"t": "ready", "mailbox_id": mailbox_of(&key), "features": ["resync_request", "ping"]})
     );
 }
 

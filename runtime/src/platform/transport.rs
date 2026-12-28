@@ -242,7 +242,8 @@ impl HttpResponse {
 
 /// How many bytes have moved on a connection, shared with whoever watches
 /// it. A transport counts them as they pass its socket, not as whole frames:
-/// a long message on a slow line shows here while it is still arriving.
+/// a long message on a slow line shows here while it is still arriving. One
+/// that can't says so ([`Traffic::of_whole_frames`]).
 #[derive(Debug, Clone, Default)]
 pub struct Traffic(Arc<Moved>);
 
@@ -250,9 +251,27 @@ pub struct Traffic(Arc<Moved>);
 struct Moved {
     received: AtomicU64,
     written: AtomicU64,
+    whole_frames: bool,
 }
 
 impl Traffic {
+    /// The count of a host that sees a frame only once all of it is there, as
+    /// a page in a browser does. A long one on a slow line looks like silence
+    /// while it arrives, so the relay link waits longer for an answer.
+    #[must_use]
+    pub fn of_whole_frames() -> Self {
+        Self(Arc::new(Moved {
+            whole_frames: true,
+            ..Moved::default()
+        }))
+    }
+
+    /// Whether this is [`Self::of_whole_frames`].
+    #[must_use]
+    pub fn whole_frames(&self) -> bool {
+        self.0.whole_frames
+    }
+
     /// Bytes received so far.
     #[must_use]
     pub fn received(&self) -> u64 {
@@ -300,8 +319,10 @@ pub trait Connection: Send {
         None
     }
 
-    /// Send a WebSocket ping, which the other side must answer (RFC 6455
-    /// §5.5.2). The answer shows in [`Connection::traffic`] only.
+    /// Ask the relay for a sign of life: a WebSocket ping, which the other
+    /// side must answer (RFC 6455 §5.5.2), or where the host can't send one
+    /// the frame `ping` (SPEC §8.2, [`crate::relay::PING_FRAME`]). The link
+    /// reads the answer from [`Connection::traffic`] only.
     ///
     /// # Errors
     ///
@@ -345,6 +366,7 @@ pub struct MemoryTransport {
     responder: Arc<Responder>,
     requests: Mutex<Vec<HttpRequest>>,
     pings: bool,
+    whole_frames: bool,
 }
 
 impl std::fmt::Debug for MemoryTransport {
@@ -365,6 +387,7 @@ impl MemoryTransport {
             responder: Arc::new(responder),
             requests: Mutex::new(Vec::new()),
             pings: false,
+            whole_frames: false,
         };
         (transport, incoming)
     }
@@ -375,6 +398,14 @@ impl MemoryTransport {
     pub fn with_pings(mut self) -> Self {
         self.pings = true;
         self
+    }
+
+    /// [`Self::with_pings`] on a host that sees whole frames only
+    /// ([`Traffic::of_whole_frames`]), as a page in a browser does.
+    #[must_use]
+    pub fn with_pings_of_a_page(mut self) -> Self {
+        self.whole_frames = true;
+        self.with_pings()
     }
 
     /// Every request sent so far, in order.
@@ -451,7 +482,11 @@ impl Transport for MemoryTransport {
         let (to_peer, from_runtime) = mpsc::unbounded_channel();
         let (to_runtime, from_peer) = mpsc::unbounded_channel();
         let (ping, pings) = mpsc::unbounded_channel();
-        let traffic = Traffic::default();
+        let traffic = if self.whole_frames {
+            Traffic::of_whole_frames()
+        } else {
+            Traffic::default()
+        };
         let peer = Peer {
             to_runtime,
             from_runtime,

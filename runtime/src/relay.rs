@@ -17,7 +17,8 @@
 //! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
 //! for their `msg_id` instead. Where the host can ping
 //! ([`Connection::traffic`]), a connection that carries nothing from the
-//! relay for 20 s is pinged, and dropped when nothing came 20 s after that:
+//! relay for 20 s is pinged, and dropped when nothing came 20 s after that
+//! (in a browser 40 s or more, [`GONE_AFTER_WHOLE_FRAMES`]):
 //! a network that goes away often closes nothing. Nothing here crosses into Python or holds the
 //! store (spike A's rules 1 and 2): the engine takes the frames.
 //!
@@ -63,9 +64,25 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Looks without a byte received after which the link pings the relay (20 s).
 pub const PING_AFTER: u32 = 4;
+/// The same where a ping is a [`PING_FRAME`] and the relay didn't name `ping`
+/// at sign-in (5 minutes). An older relay refuses the frame, which is an
+/// answer, but counts every refusal as an error.
+pub const PING_AFTER_UNNAMED: u32 = 60;
 /// Looks without a byte received after the ping, after which the connection
 /// is dropped (20 s).
 pub const GONE_AFTER: u32 = 4;
+/// The same where the host sees whole frames only
+/// ([`Traffic::of_whole_frames`]): 40 s, and each connection dropped for want
+/// of an answer gives the next one twice as long, up to
+/// [`GONE_AFTER_AT_MOST`]. What looked like silence may have been a long
+/// message on a slow line, which the relay sends again from its start.
+pub const GONE_AFTER_WHOLE_FRAMES: u32 = 8;
+/// The longest that wait gets (about 11 minutes).
+pub const GONE_AFTER_AT_MOST: u32 = 128;
+/// The frame that asks the relay for a sign of life where the host can't send
+/// a WebSocket ping (SPEC §8.2). Any frame answers it, the refusal of a relay
+/// that doesn't know it included.
+pub const PING_FRAME: &str = r#"{"t":"ping"}"#;
 /// A good size for the channel of frames to the engine, in frames.
 pub const FRAME_QUEUE: usize = 256;
 /// The most frame text the channel to the engine holds at once, 16 MiB (eight
@@ -274,7 +291,7 @@ pub const RELAY_CODES: [&str; 13] = [
 ];
 
 /// The frame types a relay sends (SPEC §8.2).
-const FRAME_TYPES: [&str; 7] = [
+const FRAME_TYPES: [&str; 8] = [
     "challenge",
     "ready",
     "accepted",
@@ -282,6 +299,7 @@ const FRAME_TYPES: [&str; 7] = [
     "deliver",
     "queue_overflow",
     "drained",
+    "pong",
 ];
 
 /// A frame's type as it may be logged: one the SPEC has, or `other`.
@@ -622,6 +640,11 @@ struct Link {
     draining: bool,
     /// When the relay was last heard ([`RelayLink::heard`]).
     heard: Option<SystemTime>,
+    /// Looks the next connection gives an answer, where that isn't
+    /// [`GONE_AFTER`] ([`GONE_AFTER_WHOLE_FRAMES`]).
+    patience: Option<u32>,
+    /// A [`PING_FRAME`] waits for its own answer.
+    asked: bool,
 }
 
 /// Where a frame from the relay goes.
@@ -683,15 +706,30 @@ enum Look {
     Gone,
 }
 
+/// Looks without anything received after which to ping: rarely if the ping
+/// is a frame that the relay didn't name at sign-in.
+fn ping_after(traffic: &Traffic, names_ping: bool) -> u32 {
+    if traffic.whole_frames() && !names_ping {
+        PING_AFTER_UNNAMED
+    } else {
+        PING_AFTER
+    }
+}
+
 /// Whether a connection still carries anything from the relay. A network
 /// that goes away without closing the connection (a cable, a sleeping
 /// laptop, a NAT that forgot it) leaves a socket that reads nothing for good.
 ///
 /// Every byte received is a sign of life, not only the answer to the ping:
 /// that answer waits behind whatever the relay is sending, and a long message
-/// on a slow line can take longer than the ping is given.
+/// on a slow line can take longer than the ping is given. Where only whole
+/// frames show, that message shows too late, and the ping is given longer.
 struct Silence {
     traffic: Traffic,
+    /// Looks without anything received after which to ping.
+    after: u32,
+    /// Looks the ping is given for its answer.
+    given: u32,
     /// The bytes received at the last look.
     received: u64,
     /// When the last look was.
@@ -704,9 +742,11 @@ struct Silence {
 }
 
 impl Silence {
-    fn new(traffic: Traffic, now: SystemTime) -> Self {
+    fn new(traffic: Traffic, after: u32, given: Option<u32>, now: SystemTime) -> Self {
         Self {
             received: traffic.received(),
+            after,
+            given: given.unwrap_or_else(|| Self::first(&traffic)),
             traffic,
             looked: now,
             looks: 0,
@@ -714,10 +754,30 @@ impl Silence {
         }
     }
 
+    /// What a ping is given at first, and again once one was answered.
+    fn first(traffic: &Traffic) -> u32 {
+        if traffic.whole_frames() {
+            GONE_AFTER_WHOLE_FRAMES
+        } else {
+            GONE_AFTER
+        }
+    }
+
+    /// What the next connection gives a ping after this one had no answer.
+    fn next(&self) -> u32 {
+        if self.traffic.whole_frames() {
+            (self.given * 2).min(GONE_AFTER_AT_MOST)
+        } else {
+            self.given
+        }
+    }
+
     /// Start again: the link didn't read for a while (the engine was busy),
     /// so nothing could show.
     fn restart(&mut self, now: SystemTime) {
-        *self = Self::new(self.traffic.clone(), now);
+        let answered = self.pinged && self.traffic.received() != self.received;
+        let given = (!answered).then_some(self.given);
+        *self = Self::new(self.traffic.clone(), self.after, given, now);
     }
 
     /// Look at the connection, [`LOOK_EVERY`] after the last time.
@@ -726,21 +786,24 @@ impl Silence {
         // slept, most likely. The connection may be long gone, so ask.
         let slept = now
             .duration_since(self.looked)
-            .is_ok_and(|gone| gone >= LOOK_EVERY * PING_AFTER);
+            .is_ok_and(|gone| gone >= LOOK_EVERY * self.after);
         self.looked = now;
         let received = self.traffic.received();
         if received == self.received {
             self.looks += 1;
         } else {
+            if self.pinged {
+                self.given = Self::first(&self.traffic);
+            }
             self.received = received;
             self.looks = 0;
             self.pinged = false;
         }
         if self.pinged {
-            if self.looks >= GONE_AFTER {
+            if self.looks >= self.given {
                 return Look::Gone;
             }
-        } else if slept || self.looks >= PING_AFTER {
+        } else if slept || self.looks >= self.after {
             self.looks = 0;
             self.pinged = true;
             return Look::Ping;
@@ -967,9 +1030,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             r = self.authenticate(&mut conn) => r,
             () = until_stopped(&mut stopped) => return Down::Stopped,
         };
-        if authed.is_err() {
+        let Ok(names_ping) = authed else {
             return Down::HandshakeFailed;
-        }
+        };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut kicked = self.kick.subscribe();
         kicked.mark_unchanged();
@@ -977,6 +1040,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             let mut link = self.link();
             link.outbound = Some(tx);
             link.draining = true;
+            link.asked = false;
             link.connections += 1;
             link.heard = conn.traffic().map(|_| self.timer.now());
             link.connections
@@ -987,14 +1051,16 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             .reset();
         tracing::info!(connections, "relay_connected");
         self.connected.send_replace(true);
-        self.serve(&mut conn, &mut rx, &mut kicked, &mut stopped)
+        self.serve(&mut conn, names_ping, &mut rx, &mut kicked, &mut stopped)
             .await
     }
 
     /// Carry frames both ways until the connection ends, and say why it did.
+    /// `names_ping`: the relay said that it knows [`PING_FRAME`].
     async fn serve(
         &self,
         conn: &mut T::Conn,
+        names_ping: bool,
         rx: &mut mpsc::UnboundedReceiver<Outbound>,
         kicked: &mut watch::Receiver<u64>,
         stopped: &mut watch::Receiver<bool>,
@@ -1010,9 +1076,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut unparsable_logged = false;
         // Only where the host can ping (see `Connection::traffic`).
         let traffic = conn.traffic();
-        let mut silence = traffic
-            .clone()
-            .map(|traffic| Silence::new(traffic, self.timer.now()));
+        let mut silence = traffic.clone().map(|traffic| {
+            let after = ping_after(&traffic, names_ping);
+            Silence::new(traffic, after, self.link().patience, self.timer.now())
+        });
         let mut hearing = traffic
             .clone()
             .map(|traffic| Hearing::new(traffic, self.timer.now()));
@@ -1092,9 +1159,16 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     if let Some(at) = hearing.as_mut().and_then(|h| h.look(now)) {
                         self.link().heard = Some(at);
                     }
-                    match silence.as_mut().map(|s| s.look(now)) {
-                        Some(Look::Gone) => return Down::Silent,
-                        Some(Look::Ping) => {
+                    let Some(silence) = silence.as_mut() else { continue };
+                    let look = silence.look(now);
+                    self.link().patience = Some(silence.given);
+                    match look {
+                        Look::Gone => {
+                            self.link().patience = Some(silence.next());
+                            return Down::Silent;
+                        }
+                        Look::Ping => {
+                            self.link().asked = silence.traffic.whole_frames();
                             let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.ping());
                             match wrote.await {
                                 Ok(Ok(())) => {}
@@ -1102,7 +1176,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                                 Err(down) => return down,
                             }
                         }
-                        Some(Look::Wait) | None => {}
+                        Look::Wait => {}
                     }
                 }
             }
@@ -1141,8 +1215,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     }
 
     /// SPEC §8.2: the challenge, the signed answer and `ready` for this
-    /// mailbox. Anything else ends the connection (it reconnects).
-    async fn authenticate(&self, conn: &mut T::Conn) -> Result<(), RelayError> {
+    /// mailbox. Anything else ends the connection (it reconnects). Whether
+    /// the relay's `features` name `ping`.
+    async fn authenticate(&self, conn: &mut T::Conn) -> Result<bool, RelayError> {
         let bad = |what: &str| RelayError::NotConnected(what.to_owned());
         let challenge = self.handshake_frame(conn).await?;
         if challenge.get("t").and_then(Value::as_str) != Some("challenge") {
@@ -1176,7 +1251,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         {
             return Err(bad("relay authentication failed"));
         }
-        Ok(())
+        Ok(ready
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == "ping")))
     }
 
     async fn handshake_frame(&self, conn: &mut T::Conn) -> Result<Value, RelayError> {
@@ -1216,7 +1294,19 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             Some(CAUGHT_UP | crate::inbound::REPLAY_GROUP | crate::inbound::REPLAY_REFUSED) => {
                 return Route::Dropped;
             }
+            // The answer to a ping: that it came is all it says.
+            Some("pong") => {
+                link.asked = false;
+                return Route::Dropped;
+            }
             Some("accepted" | "error") => {
+                // So is the refusal of a relay that doesn't know the frame,
+                // which names no message.
+                let refused = frame.get("code").and_then(Value::as_str) == Some("bad_request");
+                if link.asked && refused && !frame.contains_key("msg_id") {
+                    link.asked = false;
+                    return Route::Dropped;
+                }
                 let msg_id = frame
                     .get("msg_id")
                     .and_then(Value::as_str)

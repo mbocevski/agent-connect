@@ -86,6 +86,15 @@ fn say(peer: &Peer, frame: &Value) {
 
 /// Accept the next connection and run the handshake to `ready`.
 async fn accept(w: &World, incoming: &mut UnboundedReceiver<(String, Peer)>) -> Peer {
+    accept_as(w, incoming, &json!({})).await
+}
+
+/// [`accept`], from a relay whose `ready` also has the fields of `more`.
+async fn accept_as(
+    w: &World,
+    incoming: &mut UnboundedReceiver<(String, Peer)>,
+    more: &Value,
+) -> Peer {
     let (url, mut peer) = incoming.recv().await.unwrap();
     assert_eq!(url, URL);
     say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
@@ -98,10 +107,10 @@ async fn accept(w: &World, incoming: &mut UnboundedReceiver<(String, Peer)>) -> 
             .len(),
         64
     );
-    say(
-        &peer,
-        &json!({"t": "ready", "mailbox_id": w.instance.mailbox_id()}),
-    );
+    let mut ready = json!({"t": "ready", "mailbox_id": w.instance.mailbox_id()});
+    let more = more.as_object().unwrap().clone();
+    ready.as_object_mut().unwrap().extend(more);
+    say(&peer, &ready);
     peer
 }
 
@@ -2195,6 +2204,177 @@ async fn any_byte_received_keeps_the_connection() {
     }
     assert!(link.connected());
     assert_eq!(link.connections(), 1);
+}
+
+/// A link on a host that sees whole frames only, as a page does.
+fn on_a_page(w: &World) -> (Arc<Link>, UnboundedReceiver<(String, Peer)>, FrameReceiver) {
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (link, frames) = running_on(w, transport.with_pings_of_a_page(), FRAME_QUEUE);
+    (link, incoming, frames)
+}
+
+/// What a relay that knows the frame `ping` adds to its `ready`.
+fn names_ping() -> Value {
+    json!({"features": ["resync_request", "ping"]})
+}
+
+/// A page can't see a long message while it arrives, so its link waits twice
+/// as long for the answer: a dead connection is gone after a minute.
+#[tokio::test]
+async fn a_page_notices_a_dead_connection_within_a_minute() {
+    let w = world("relay-page-silent");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut dead = accept_as(&w, &mut incoming, &names_ping()).await;
+    link.wait_connected().await;
+    looks(&w, PING_AFTER).await;
+    assert!(dead.pings.try_recv().is_ok(), "no ping");
+    looks(&w, 2 * GONE_AFTER - 1).await;
+    assert!(link.connected(), "given up too early");
+    looks(&w, 1).await;
+    assert!(!link.connected());
+    assert!(LOOK_EVERY * (PING_AFTER + 2 * GONE_AFTER) <= Duration::from_mins(1));
+}
+
+/// A message that takes longer to arrive than the link waits for its answer:
+/// each connection that ends over it gives the next one twice the time, so
+/// it arrives in the end. An answer that came brings the first wait back.
+#[tokio::test]
+async fn a_long_message_on_a_slow_line_arrives_on_a_page_in_the_end() {
+    let w = world("relay-page-slow");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let needs = 5 * GONE_AFTER; // looks, from the ping on
+    let mut given = Vec::new();
+    let mut peer = loop {
+        let peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        looks(&w, PING_AFTER).await;
+        let mut waited = 0;
+        while link.connected() && waited < needs {
+            looks(&w, 1).await;
+            waited += 1;
+        }
+        given.push(waited);
+        if link.connected() {
+            break peer;
+        }
+        w.timer.advance(Duration::from_secs(8));
+    };
+    assert_eq!(given, [2 * GONE_AFTER, 4 * GONE_AFTER, needs]);
+    // All of it is there, and the connection dies later.
+    say(&peer, &json!({"t": "deliver"}));
+    looks(&w, 1).await;
+    while peer.pings.try_recv().is_ok() {}
+    looks(&w, PING_AFTER).await;
+    assert!(peer.pings.try_recv().is_ok(), "no ping");
+    looks(&w, 2 * GONE_AFTER).await;
+    assert!(!link.connected(), "the longer wait stayed");
+}
+
+/// However often nothing answers, the wait ends: it is doubled so many times
+/// and no more.
+#[tokio::test]
+async fn the_wait_on_a_page_has_an_end() {
+    let w = world("relay-page-end");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut given = Vec::new();
+    for _ in 0..8 {
+        let _dead = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        looks(&w, PING_AFTER).await;
+        let mut waited = 0;
+        while link.connected() {
+            looks(&w, 1).await;
+            waited += 1;
+        }
+        given.push(waited);
+        w.timer.advance(Duration::from_secs(8));
+    }
+    assert_eq!(given, [8, 16, 32, 64, 128, 128, 128, 128]);
+}
+
+/// A browser may run a hidden page's timers late, once a minute or after
+/// hours. Late looks alone never end a connection that answers, and one very
+/// late look asks first.
+#[tokio::test]
+async fn a_hidden_pages_late_timers_dont_end_its_connection() {
+    let w = world("relay-page-hidden");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+    link.wait_connected().await;
+    let minute = Duration::from_mins(1);
+    let late = [minute; 30]
+        .into_iter()
+        .chain([Duration::from_hours(9), minute, minute]);
+    for late in late {
+        w.timer.advance(late);
+        settle().await;
+        assert!(link.connected(), "dropped at a look {late:?} late");
+        // The answer is read before the next look, however late that is.
+        if peer.pings.try_recv().is_ok() {
+            say(&peer, &json!({"t": "pong"}));
+        }
+        settle().await;
+    }
+    assert_eq!(link.connections(), 1);
+    // Without answers it ends after as many looks as ever.
+    looks(&w, PING_AFTER + 2 * GONE_AFTER + 1).await;
+    assert!(!link.connected());
+}
+
+/// The answers to a page's `ping` stay with the link: the relay's `pong`, and
+/// the refusal of a relay that doesn't know the frame, which names nothing it
+/// refused. The same refusal with no `ping` out goes to the engine.
+#[tokio::test]
+async fn the_answers_to_a_pages_ping_go_no_further() {
+    let w = world("relay-page-answers");
+    let refusal = json!({"t": "error", "code": "bad_request", "detail": "malformed frame"});
+    for (relay, after, answer) in [
+        (names_ping(), PING_AFTER, json!({"t": "pong"})),
+        (json!({}), PING_AFTER_UNNAMED, refusal.clone()),
+    ] {
+        let (link, mut incoming, mut frames) = on_a_page(&w);
+        let mut peer = accept_as(&w, &mut incoming, &relay).await;
+        link.wait_connected().await;
+        looks(&w, after).await;
+        assert!(peer.pings.try_recv().is_ok(), "no ping");
+        say(&peer, &answer);
+        looks(&w, 1).await;
+        assert!(link.connected());
+        assert!(frames.is_empty(), "{answer}");
+        say(&peer, &refusal);
+        settle().await;
+        assert_eq!(frames.recv().await.unwrap()["code"], "bad_request");
+        assert_eq!(link.connections(), 1);
+        link.stop();
+        settle().await;
+    }
+}
+
+/// A relay that doesn't name `ping` counts each refusal as an error, so an
+/// idle page asks it twelve times an hour at most. Each refusal keeps the
+/// connection, and without one it is dropped all the same.
+#[tokio::test]
+async fn a_page_asks_a_relay_that_doesnt_know_ping_only_now_and_then() {
+    let w = world("relay-page-old");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let mut asked = 0;
+    for _ in 0..12 * PING_AFTER_UNNAMED {
+        looks(&w, 1).await;
+        if peer.pings.try_recv().is_ok() {
+            asked += 1;
+            say(
+                &peer,
+                &json!({"t": "error", "code": "bad_request", "detail": "malformed frame"}),
+            );
+        }
+    }
+    assert!((11..=12).contains(&asked), "asked {asked} times in an hour");
+    assert_eq!((link.connected(), link.connections()), (true, 1));
+    looks(&w, PING_AFTER_UNNAMED + 2 * GONE_AFTER).await;
+    assert!(!link.connected());
 }
 
 /// While the engine is full the link reads nothing, so it can't tell silence:

@@ -41,6 +41,7 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
 #: The scenarios a browser member runs so far, as above. Every other one is
 #: expected to fail on the ``browser`` host (harness/CONTRACT.md).
 BROWSER_SCENARIOS: Mapping[str, tuple[str, ...]] = {
+    "dead_connection": ("test_a_member_that_joined_notices_it_too",),
     "scenarios": (
         "test_one_to_one_lifecycle",
         "test_restart_mid_conversation_loses_nothing",
