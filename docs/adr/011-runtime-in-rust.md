@@ -511,6 +511,12 @@ calling:
   - **A person who goes away confirms nothing.** With the port closed, a run under
     way times out; with the page or the worker gone, the run is gone too. Nobody
     is verified by either.
+- **Without the human's handle nobody can compare codes there,** and the
+  application gets a text for its person each time the node is open (`no_codes`,
+  `js/supervisor.js`). It asks them to tell the others so themselves, and for a
+  group with `require_verified` it says why messages wait. Nothing of this goes
+  to the other members: somebody in the middle could say it for both sides, and
+  nobody would compare (SPEC §11.8). An application must show it to its person.
 - **The handles hold against an agent and against an application's mistake,
   not against a script in the page.** A script in the page's own origin can
   do whatever the page can: use the keys, open the databases, and write

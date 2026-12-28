@@ -42,7 +42,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
-import { HELP, SLOW_MS, Supervisor } from "./supervisor.js";
+import { HELP, SLOW_MS, Supervisor, noCodes } from "./supervisor.js";
 window.HELP = HELP;
 await init();
 window.call = async (name, ...args) => {
@@ -132,6 +132,7 @@ const answered = (call) => call.then(
   (said) => { try { return [true, JSON.parse(said)]; } catch { return [true, said]; } },
   (e) => [false, e.code ?? String(e)],
 );
+window.noCodes = noCodes;
 window.supervised = (name, ...args) => answered(window.member.call(name, ...args));
 // The same through the nth handle for the person.
 window.asPerson = (n, name, ...args) => answered(window.people[n].call(name, ...args));
@@ -1232,6 +1233,40 @@ async def test_a_comparison_whose_person_is_gone_verifies_nobody(
 
 
 @pytest.mark.timeout(240)
+async def test_an_app_without_the_persons_handle_says_that_it_cant_compare(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """The person of such an app reads that codes can't be compared there, and
+    in a group that waits for a comparison also why no message comes. The
+    message stays where it is, and the person can leave the group."""
+    main, other = Supervised(page, listed_relay), Member(page, listed_relay, "other")
+    await main.open()
+    await other.open()
+    text = "This app can't compare codes."
+    told = await page.evaluate("() => window.told.at(-1)")
+    assert (told["state"], told["why"]) == ("running", "no_codes")
+    assert told["help"].startswith(text)
+
+    async def said(group: str) -> str:
+        return await page.evaluate("(g) => window.noCodes(g)", await main.done("GET", group))
+
+    strict = {"name": "Strict", "policy": {"require_verified": True}}
+    for wanted, waits in [({"name": "Open"}, False), (strict, True)]:
+        gid = (await other.done("POST", "/v0/groups", wanted))["group_id"]
+        group = f"/v0/groups/{gid}"
+        url = (await other.done("POST", f"{group}/invites", {}))["url"]
+        await main.done("POST", "/v0/invites/accept", {"url": url})
+        await joined(other, gid, main)
+        await main.until("GET", group, lambda g: g["status"] == "active")
+        assert (await said(group) != told["help"]) == waits
+    assert (await said(group)).startswith(told["help"] + " This group holds messages back")
+    await other.done("POST", f"{group}/messages", {"text": "text 1"})
+    # It has arrived, and the agent gets nothing.
+    await main.until("GET", "/v0/status", lambda s: s["inbox_pending"] == 1)
+    assert (await main.done("GET", "/v0/deliveries"))["deliveries"] == []
+    await main.done("POST", f"{group}/leave", {})
+
+
 async def test_a_second_tab_gets_no_handle_for_the_person(
     page: Page, listed_relay: RelayProcess, site: str
 ) -> None:
