@@ -1,6 +1,6 @@
 // The browser build in Node (ADR-011, phase 4): the module loads, gives out
-// the listed names and no others, opens no member outside a worker, and its
-// size stays within the budget.
+// the listed names and no others, opens no member outside a worker, holds none of
+// SQLite's extensions that nothing uses, and its size stays within the budget.
 //
 // usage: node runtime-wasm/tests/smoke.mjs <dir of the nodejs bindings> <budget in brotli bytes>
 
@@ -27,6 +27,12 @@ await assert.rejects(runtime.openMember("smoke", "{}", false), (e) => {
   assert.deepEqual([e.message, e.why], ["a member opens only in a dedicated worker", "settings"]);
   return true;
 });
+
+// .cargo/config.toml leaves them out; the names are texts in SQLite's code. JSON
+// functions stay, which the runtime uses, so its name shows that this finds one.
+const has = (name) => wasm.includes(name);
+assert.ok(has("json_extract"));
+assert.deepEqual(["fts5", "rtree", "dbstat", "sqlite_dbpage", "sqlite_stmt", "acosh"].filter(has), []);
 
 const brotli = brotliCompressSync(wasm, {
   params: { [constants.BROTLI_PARAM_QUALITY]: constants.BROTLI_MAX_QUALITY },

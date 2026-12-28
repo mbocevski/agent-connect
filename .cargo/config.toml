@@ -1,0 +1,20 @@
+# SQLite in the browser module without the extensions that nothing uses: the
+# crate sqlite-wasm-rs turns them all on, and they are 83 KB of what a visitor
+# downloads. Only that crate's build reads this, so the native SQLite stays as it
+# is. None of them changes the format of a database. runtime-wasm/tests/smoke.mjs
+# checks that they are gone.
+[env]
+SQLITE_WASM_RS_FLAGS = """
+-USQLITE_ENABLE_BYTECODE_VTAB
+-USQLITE_ENABLE_COLUMN_METADATA
+-USQLITE_ENABLE_DBPAGE_VTAB
+-USQLITE_ENABLE_DBSTAT_VTAB
+-USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_MATH_FUNCTIONS
+-USQLITE_ENABLE_OFFSET_SQL_FUNC
+-USQLITE_ENABLE_PREUPDATE_HOOK
+-USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_SESSION
+-USQLITE_ENABLE_STMTVTAB
+-USQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
+"""
