@@ -80,7 +80,8 @@ fn shown(view: &View, names: &Names) -> Json {
         "answered_by": names.person(answered),
         "heard": list(&view.kept.heard),
         "needed": view.needed as u64,
-        "others_can": view.others_can,
+        "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
+        "any_of": Json::Array(view.ways.any_of.iter().map(|i| names.person(i)).collect()),
         "compared": list(&view.kept.compared),
         "removing": Json::Array(view.barred().iter().map(|i| names.person(i)).collect()),
         "to_account_for": Json::Array(open.collect()),
@@ -165,13 +166,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     return Err(refused(409, "resync_unaccounted", message));
                 }
                 if !view.open.is_empty() {
-                    let open: Vec<&str> = view.open.iter().map(String::as_str).collect();
-                    let message = format!(
-                        "these were in the group and may not be in this one: {}. Compare codes \
-                         with one of them who didn't let this device back in, or else account \
-                         for each",
-                        open.join(", ")
-                    );
+                    let message = format!("not yet: {}", view.ways.by_hand());
                     return Err(refused(409, "resync_unaccounted", message));
                 }
                 confirm::by_hand(t, group_id, &view, &out).map_err(failed)?;

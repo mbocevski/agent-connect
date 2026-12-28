@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use super::ways::Ways;
 use agentconnect_core::group::{LastConfirmed, MemberInfo};
 use agentconnect_core::policy::GroupPolicy;
 
@@ -184,8 +185,9 @@ impl Return<'_> {
     /// themselves; nobody: they may. It goes by who was there before, never by
     /// who is in the group now, since whoever let this instance back in chose
     /// that. `compared`: the identities whose short codes matched since this
-    /// return, on a device that [`Self::vouches`]. `out`: those of whom the human says that they told them, outside
-    /// the group, that they left it; that isn't taken for somebody who is here.
+    /// return, on a device that [`Self::vouches`]. `out`: those of whom the
+    /// human says that they told them, outside the group, that they left it;
+    /// that isn't taken for somebody who is here.
     /// A member with every device to be removed is accounted for by that.
     #[must_use]
     pub fn unaccounted(
@@ -214,6 +216,33 @@ impl Return<'_> {
             }
         }
         open
+    }
+
+    /// The ways out for the human, who still has to account for `open`.
+    #[must_use]
+    pub fn ways(&self, open: &BTreeSet<String>, anchored: bool) -> Ways {
+        let answered = &self.last.answered_by.identity;
+        let here = |i: &String| self.members.iter().any(|m| m.identity == *i);
+        let vouch = self.last.roster.iter().map(|k| &k.member.identity);
+        let vouch = vouch.filter(|i| *i != answered);
+        let vouch =
+            vouch.filter(|i| (self.members.iter()).any(|m| m.identity == **i && self.vouches(m)));
+        let any_of: BTreeSet<String> = if open.is_empty() {
+            BTreeSet::new()
+        } else {
+            vouch.cloned().collect()
+        };
+        let (each_of, missing): (BTreeSet<_>, BTreeSet<_>) = open.iter().cloned().partition(here);
+        Ways {
+            others_can: self.others_can(anchored),
+            any_of,
+            answered: each_of.get(answered).cloned(),
+            each_of,
+            missing,
+            owner: [&self.last.policy, &self.last.own_policy]
+                .iter()
+                .any(|p| p.owner == self.me),
+        }
     }
 
     /// Whether so many are here who may confirm the group that they can do it

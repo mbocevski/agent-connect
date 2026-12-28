@@ -15,6 +15,7 @@ use crate::node::groups::GroupsHost;
 use crate::node::tx::InTx;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::resync::confirm::{Changes, Return, Verdict};
+use crate::resync::ways::Ways;
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{admissions, groups, membership};
 
@@ -152,8 +153,8 @@ pub(in crate::node) struct View {
     pub(in crate::node) last: LastConfirmed,
     pub(in crate::node) members: Vec<MemberInfo>,
     pub(in crate::node) needed: usize,
-    /// Whether the members can still confirm it without the person.
-    pub(in crate::node) others_can: bool,
+    /// What the person can do.
+    pub(in crate::node) ways: Ways,
     /// Whom the person has to account for first.
     pub(in crate::node) open: BTreeSet<String>,
     pub(in crate::node) changes: Changes,
@@ -203,7 +204,7 @@ pub(in crate::node) fn view<T: Transport + 'static, M: Timer + 'static>(
     Ok(Some(View {
         epoch: seen.epoch,
         needed: back.needed(),
-        others_can: back.others_can(anchored),
+        ways: back.ways(&open, anchored),
         changes: back.changes(),
         open,
         kept,

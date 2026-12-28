@@ -229,13 +229,13 @@ impl Trip {
     }
 
     /// The person gives up on removing `cat`.
-    fn abandons(&self, cat: &str) -> Result<(), String> {
+    fn abandons(&self, cat: &str) -> Result<(), (String, String)> {
         let proof = crate::tokens::HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let done = self
             .node
             .trust_revoke(&human, &self.group, Some(cat), false, true);
-        done.map(drop).map_err(|e| e.code)
+        done.map(drop).map_err(|e| (e.code, e.message))
     }
 
     /// The rule let `cat` in by an invite, not by a knock.
@@ -378,7 +378,16 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
     let mut w = trip();
     let cat = w.in_a_copy_without_cat();
     w.revokes(&cat, false);
-    assert_eq!(w.abandons(&cat), Err("resync_unconfirmed".into()));
+    let (code, message) = w.abandons(&cat).unwrap_err();
+    assert_eq!(code, "resync_unconfirmed");
+    // In the real group Cat stays with the others, whatever the copy says.
+    for part in [
+        format!("the connection with {cat} stays held"),
+        "compare short codes with ".into(),
+        format!("leave the group, in which {cat} stays"),
+    ] {
+        assert!(message.contains(&part), "{part}: {message}");
+    }
     assert!(w.held());
     assert_eq!(w.texts(QUEUED).len(), 1);
     w.back_in_the_real_group();
@@ -496,8 +505,8 @@ async fn a_return_that_fails_leaves_the_group_unconfirmed() {
         let verified = format!("SELECT SUM(verified) FROM members WHERE group_id = '{id}'");
         assert_eq!(w.texts(&verified), ["0"], "{what}");
         assert!(w.held(), "{what}");
-        let abandoned = w.abandons(&cat);
-        assert_eq!(abandoned, Err("resync_unconfirmed".into()), "{what}");
+        let (code, _) = w.abandons(&cat).unwrap_err();
+        assert_eq!(code, "resync_unconfirmed", "{what}");
 
         if leaves {
             assert_eq!(w.leaves_now(), Ok(()), "{what}");

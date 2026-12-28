@@ -12,6 +12,7 @@
 //! back. Waiting for it could take years, so what it holds up is due.
 
 pub mod confirm;
+pub mod ways;
 
 use crate::capabilities::CAPABILITIES;
 use crate::freshness::BEACON;

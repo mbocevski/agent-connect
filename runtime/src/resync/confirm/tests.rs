@@ -490,3 +490,37 @@ fn it_is_known_at_once_that_only_the_person_can() {
     assert!(c.view().others_can(true));
     assert!(!c.view().others_can(false));
 }
+
+/// Every way that is named ends, also for an owner whose only other member has
+/// left, and never by what only who let this instance in says.
+#[test]
+fn the_ways_fit_the_group() {
+    let ids = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|d| member(d).identity).collect() };
+    let none = BTreeSet::new();
+    let c = back(&["me", "ann", "bob"]);
+    let open = c.view().unaccounted(&none, &none);
+    let ways = c.view().ways(&open, false);
+    assert_eq!(ways.names(), ["wait", "confirm", "leave"]);
+    let answered = c.last.answered_by.identity.clone();
+    let mut others = ids(&["ann", "bob"]);
+    others.remove(&answered);
+    assert_eq!(ways.any_of, others);
+    assert_eq!(
+        (ways.each_of, ways.answered),
+        (ids(&["ann", "bob"]), Some(answered))
+    );
+
+    let mut c = back(&["me", "ann"]);
+    let me = member("me").identity;
+    c.policies(|p| p.owner.clone_from(&me));
+    c.members.retain(|m| m.identity == me);
+    let open = c.view().unaccounted(&none, &none);
+    let ways = c.view().ways(&open, false);
+    assert_eq!(ways.names(), ["confirm", "new_group"]);
+    assert_eq!(
+        (ways.any_of, ways.each_of, ways.missing),
+        (none.clone(), none.clone(), ids(&["ann"]))
+    );
+    assert_eq!(c.view().unaccounted(&none, &ids(&["ann"])), none);
+    assert_eq!(c.view().ways(&none, false).any_of, none);
+}
