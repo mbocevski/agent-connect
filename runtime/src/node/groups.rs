@@ -578,9 +578,11 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
         group_id: &str,
         members: &[(&str, &str, &Json)],
     ) -> Result<(Vec<String>, Vec<String>), GroupError> {
+        // The core's: after a return the store still has the one from before.
+        let epoch = MemberHost::epoch(self, group_id)?;
         self.stored(|tx| {
             let changed = membership::set_members(tx, group_id, members)?;
-            admissions::follow(tx, group_id, &self.mailbox)?;
+            admissions::follow(tx, group_id, &self.mailbox, epoch)?;
             Ok(changed)
         })
     }

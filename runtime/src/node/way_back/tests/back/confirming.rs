@@ -4,6 +4,8 @@
 
 use super::unconfirmed::answer_of;
 use super::*;
+use crate::node::sas::tests::shows_a_code;
+use crate::tokens::HumanDigest;
 
 const WAITS: &str = "SELECT key FROM kv WHERE key LIKE 'unconfirmed/%'";
 
@@ -41,6 +43,47 @@ impl Trip {
         );
         assert_eq!(self.texts(&state), ["done"]);
     }
+}
+
+/// A code that was shown before a return says nothing for the group that the
+/// node is in after it, also if its epochs are lower: "same" is refused then,
+/// and nobody counts as verified.
+#[tokio::test]
+async fn a_code_from_before_the_return_is_refused() {
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let mut w = trip();
+    let mut dan = w.dan_joins();
+    let missed = w.missed();
+    dan.group.process(&dan.client, &missed).unwrap();
+    w.returns();
+    for _ in 0..3 {
+        w.both_read(|policy| policy.max_members -= 1);
+    }
+    let cat = w.cat.client.instance().identity().to_owned();
+    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    let asked = w.asks();
+    let welcome = answer_of(&mut dan, &w, &asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    let same = |run: &str| {
+        w.node
+            .verify_member(&human, &w.group, &cat, true, (Some(run), None))
+    };
+    assert_eq!(same(&run).unwrap_err().code, "stale_epoch");
+    let verified = "SELECT identity FROM members WHERE verified = 1 AND identity != ''";
+    assert!(!w.texts(verified).contains(&cat));
+    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+    eprintln!(
+        "DBG {:?} {:?} {:?}",
+        w.texts("SELECT identity || instances FROM members"),
+        w.texts("SELECT identity||' '||instance_id||' '||in_group||' '||since FROM admissions"),
+        w.texts("SELECT CAST(epoch AS TEXT) FROM groups")
+    );
+    same(&run).unwrap();
+    assert!(w.texts(verified).contains(&cat));
 }
 
 /// Once two people who were there before were heard, the group is confirmed. One

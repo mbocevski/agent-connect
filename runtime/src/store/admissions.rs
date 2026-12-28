@@ -333,7 +333,12 @@ pub fn distrust(
 /// # Errors
 ///
 /// [`save`]'s.
-pub fn follow(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), StorageError> {
+pub fn follow(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    mailbox: &str,
+    epoch: i64,
+) -> Result<(), StorageError> {
     let known = load(tx, group_id)?;
     if !known.all().is_empty() {
         return mark(tx, group_id, &known);
@@ -347,7 +352,6 @@ pub fn follow(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), Stor
     let Some(me) = there.iter().find(|i| i.mailbox_id == mailbox) else {
         return Ok(()); // not in the group (any more): nobody is confirmed
     };
-    let epoch = super::groups::get(tx, group_id)?.map_or(0, |g| g.epoch);
     save(tx, group_id, &Admissions::welcomed(&there, me, epoch))
 }
 
