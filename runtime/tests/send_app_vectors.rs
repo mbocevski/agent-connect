@@ -145,7 +145,12 @@ impl SealTx for Tx<'_, '_> {
         }
     }
 
-    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
+    fn seal(
+        &mut self,
+        group_id: &str,
+        plaintext: &[u8],
+        _unconfirmed: bool,
+    ) -> Result<(Vec<u8>, u64), Stop> {
         self.0.call(format!(
             "seal:{group_id}:{}",
             String::from_utf8(plaintext.to_vec()).unwrap()

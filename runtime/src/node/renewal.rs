@@ -16,7 +16,7 @@ use crate::inbound::Failure;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::store::{GroupRow, groups, kv, outbox, running};
+use crate::store::{GroupRow, groups, kv, membership, outbox, running};
 
 /// What is stored for the group.
 ///
@@ -92,11 +92,15 @@ fn draw(rng: &Rng, low: i64, high: i64) -> i64 {
     (low + add).min(high)
 }
 
-/// Whether a commit or a leave of the group is queued.
+/// Whether a commit or a leave of the group is queued. Not one that waits for
+/// the group to be confirmed.
 fn queued(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let unconfirmed = membership::is_unconfirmed(tx, group_id)?;
     let rows = outbox::in_state(tx, "queued")?;
     Ok(rows.iter().any(|r| {
-        r.group_id.as_deref() == Some(group_id) && matches!(r.kind.as_str(), "commit" | "proposal")
+        r.group_id.as_deref() == Some(group_id)
+            && matches!(r.kind.as_str(), "commit" | "proposal")
+            && (!unconfirmed || crate::resync::goes_unconfirmed(r))
     }))
 }
 

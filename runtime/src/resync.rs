@@ -11,6 +11,12 @@
 //! A time that lies ahead of the clock was written before the clock was set
 //! back. Waiting for it could take years, so what it holds up is due.
 
+use crate::capabilities::CAPABILITIES;
+use crate::freshness::BEACON;
+use crate::pyjson::Json;
+use crate::store::outbox::OutboxRow;
+use crate::worker::truthy;
+
 /// The same request goes again after this long.
 pub const RESEND_SECS: i64 = 6 * 3600;
 /// On connecting it goes again only after this long, or a bad connection would
@@ -26,6 +32,40 @@ pub const EARLY: usize = 2;
 pub const LIFETIME_SECS: u64 = 7 * 24 * 3600;
 const DAY_SECS: i64 = 24 * 3600;
 const WEEK_SECS: i64 = 7 * DAY_SECS;
+
+/// The messages that go to a group before it is confirmed: they say nothing
+/// that the agent or the human wrote, or that the human leaves.
+const BEFORE_CONFIRMED: [&str; 3] = [BEACON, CAPABILITIES, "control.leave"];
+
+/// Whether the outbox row goes out although this instance came back to its
+/// group and nobody confirmed yet that it is the real one (ADR-014, "Until the
+/// group is confirmed"). Whatever isn't named here waits: a message would tell
+/// a false group what the agent says, and a change would be taken for done.
+#[must_use]
+pub fn goes_unconfirmed(row: &OutboxRow) -> bool {
+    let says = |inner: &Json| match inner.get("kind") {
+        Some(Json::String(kind)) => BEFORE_CONFIRMED.contains(&kind.as_str()),
+        _ => false,
+    };
+    match row.kind.as_str() {
+        // A leave, the only one there is.
+        "proposal" => true,
+        "commit" => row
+            .payload
+            .get("intent")
+            .is_some_and(commit_goes_unconfirmed),
+        // A short-code run's, by which the human checks the group.
+        "app" => truthy(row.payload.get("sas")) || row.payload.get("inner").is_some_and(says),
+        _ => false,
+    }
+}
+
+/// [`goes_unconfirmed`] for a commit, by its `intent`: only this instance's own
+/// new key, which changes nothing for anybody.
+#[must_use]
+pub fn commit_goes_unconfirmed(intent: &Json) -> bool {
+    intent.get("type") == Some(&Json::String("update".into()))
+}
 
 /// What was asked for one group so far, in unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
