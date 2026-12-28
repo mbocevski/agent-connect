@@ -171,7 +171,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let data = json_object! {
                         "since": since,
                         "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
-                        "hint": view.ways.by_hand(),
+                        "hint": view.ways.by_hand().map_or(Json::Null, Json::from),
                         "others_wait": view.others_wait,
                     };
                     t.emit(Some(&group_id), "group_unconfirmed", Some(&cause), &data)?;

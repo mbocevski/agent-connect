@@ -123,7 +123,7 @@ async fn matching_codes_are_kept_with_the_return() {
 
 impl Trip {
     /// What the person sees of the group.
-    fn looks(&self) -> Value {
+    pub(super) fn looks(&self) -> Value {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let seen = self.node.resync_view(&human, &self.group).unwrap();
@@ -132,7 +132,7 @@ impl Trip {
 
     /// The person confirms what they were `shown`, with those `out`: nothing, or
     /// the code of the refusal.
-    fn confirms(&self, shown: &Value, out: &[&str]) -> Result<(), String> {
+    pub(super) fn confirms(&self, shown: &Value, out: &[&str]) -> Result<(), String> {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let body = json!({"shown": shown["shown"], "out": out}).to_string();
@@ -233,7 +233,7 @@ async fn who_is_missing_has_to_say_so() {
     assert_eq!(shown["ways"], json!(["confirm", "leave"]));
     assert_eq!(named(&shown["changes"]["gone"]), [&cat]);
     let open = json!([{"identity": cat, "display_name": null, "in_group": false,
-        "answered": false}]);
+        "answered": false, "codes_count": false}]);
     assert_eq!(shown["to_account_for"], open);
     assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
     assert_eq!(w.texts(SAID), Vec::<String>::new());
@@ -432,4 +432,40 @@ async fn an_older_member_may_join_meanwhile() {
         group.seal(&core, &saying(w.node.instance())).unwrap()
     };
     olds.process(&old, &sealed).unwrap();
+}
+
+/// The person can take back that the codes matched after the member left the
+/// group, too, by their identity or by the device: their word counts no longer.
+#[tokio::test]
+async fn a_comparison_is_taken_back_after_the_member_left() {
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    for by_device in [false, true] {
+        let mut w = trip();
+        let cat = w.cat.client.instance().identity().to_owned();
+        let device = w.cat.client.instance().cert().instance_id_hex();
+        w.missed();
+        w.returns();
+        w.compares(w.cat.client.instance());
+        let ann = &mut w.ann;
+        let out = ann.group.remove(&ann.client, &cat).unwrap();
+        ann.group
+            .confirm_pending_commit(&ann.client, &out.msg_id)
+            .unwrap();
+        w.node_reads(&out.commit);
+        assert_eq!(w.looks()["compared"], json!([&cat]));
+        let takes_back = || {
+            let device = by_device.then_some(device.as_str());
+            let said = w
+                .node
+                .verify_member(&human, &w.group, &cat, false, (None, device));
+            said.map(|_| ()).map_err(|e| e.code)
+        };
+        assert_eq!(takes_back(), Ok(()), "by the device: {by_device}");
+        let shown = w.looks();
+        assert_eq!(shown["compared"], json!([]));
+        assert!(named(&shown["to_account_for"]).contains(&cat.as_str()));
+        let refused = w.confirms(&shown, &[]).unwrap_err();
+        assert_eq!(refused, "resync_unaccounted");
+    }
 }

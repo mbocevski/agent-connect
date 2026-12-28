@@ -340,6 +340,9 @@ pub fn revoke_introduced(
         for c in &live {
             connections::end_now(h, tx, c, "revoked", false)?;
         }
+        membership::end_marked(tx, "revoked", &|c| {
+            c.introducer.as_deref() == Some(introducer)
+        })?;
         h.void_introductions(tx, introducer)
     })?;
     let ending = live

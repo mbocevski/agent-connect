@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use super::ways::Ways;
+use super::ways::{Alone, Ways};
 use agentconnect_core::group::{LastConfirmed, MemberInfo};
 use agentconnect_core::policy::GroupPolicy;
 
@@ -90,24 +90,44 @@ impl Return<'_> {
     /// person's, and if nobody knows who let it in it is taken for barred. Those
     /// of other identities that a barred one invited aren't.
     fn is_barred(&self, member: &MemberInfo) -> bool {
+        self.let_in_by_barred(member) != LetIn::No
+    }
+
+    fn let_in_by_barred(&self, member: &MemberInfo) -> LetIn {
         let barred: Vec<&MemberInfo> = (self.last.roster.iter())
             .filter(|k| k.barred)
             .map(|k| &k.member)
             .collect();
         if !barred.iter().any(|b| b.identity == member.identity) {
-            return false;
+            return LetIn::No;
+        }
+        if barred
+            .iter()
+            .any(|b| b.signature_key == member.signature_key)
+        {
+            return LetIn::Yes;
         }
         let barred: Vec<Instance> = barred.into_iter().map(instance).collect();
-        self.admitted.let_in_by(&instance(member), &barred) != LetIn::No
+        self.admitted.let_in_by(&instance(member), &barred)
     }
 
     /// Whether a comparison of short codes with `member` says something for the
     /// group: a person has that device in their hand, so it needn't have been
     /// there before. Not one that this instance tried to remove, or that such a
-    /// one may have let in.
+    /// one let in, or may have; but if it was in the group that was last
+    /// confirmed, only if that is known.
     #[must_use]
     pub fn vouches(&self, member: &MemberInfo) -> bool {
-        member.identity != self.me && !self.is_barred(member)
+        let was_there = || {
+            let mut roster = self.last.roster.iter();
+            roster.any(|k| k.member.signature_key == member.signature_key)
+        };
+        member.identity != self.me
+            && match self.let_in_by_barred(member) {
+                LetIn::No => true,
+                LetIn::Unknown => was_there(),
+                LetIn::Yes => false,
+            }
     }
 
     /// How many identities have to be heard: by the stricter of the policy that
@@ -233,16 +253,48 @@ impl Return<'_> {
             vouch.cloned().collect()
         };
         let (each_of, missing): (BTreeSet<_>, BTreeSet<_>) = open.iter().cloned().partition(here);
+        let can_vouch =
+            |i: &String| (self.members.iter()).any(|m| m.identity == *i && self.vouches(m));
+        let stuck = if any_of.is_empty() {
+            each_of.iter().filter(|i| !can_vouch(i)).cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
         Ways {
             others_can: self.others_can(anchored),
             any_of,
             answered: each_of.get(answered).cloned(),
             each_of,
             missing,
+            stuck,
+            alone: self.alone(open),
             owner: [&self.last.policy, &self.last.own_policy]
                 .iter()
                 .any(|p| p.owner == self.me),
         }
+    }
+
+    /// What speaks for the group if the human accounted for everybody and nobody is
+    /// here who was in it before, other than those being removed.
+    fn alone(&self, open: &BTreeSet<String>) -> Option<Alone> {
+        let knows = |m: &MemberInfo| {
+            let mut roster = self.last.roster.iter();
+            roster.any(|k| k.member.identity == m.identity)
+        };
+        let mut here = self.members.iter();
+        if !open.is_empty() || here.any(|m| knows(m) && self.vouches(m)) {
+            return None;
+        }
+        let by = &self.last.answered_by;
+        if by.identity != self.me {
+            return Some(Alone::Nobody);
+        }
+        let device = by.instance_id_hex();
+        Some(if self.is_barred(by) {
+            Alone::Removing(device)
+        } else {
+            Alone::With(device)
+        })
     }
 
     /// Whether so many are here who may confirm the group that they can do it

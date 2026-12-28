@@ -1,7 +1,7 @@
 //! Whom the person was removing when the node fell out of sync goes first once
 //! the group is confirmed, with and without a rule's connection.
 
-use super::unconfirmed::{back_online, message, queues, sends};
+use super::unconfirmed::{answer_of, back_online, goes_online, message, queues, sends, takes_out};
 use super::*;
 use crate::json_object;
 use crate::tokens::HumanDigest;
@@ -53,6 +53,46 @@ async fn a_pending_removal_goes_first() {
     let members = w.texts("SELECT identity FROM members");
     assert!(!members.contains(&cat));
     assert_eq!(w.texts(WAITING), Vec::<String>::new());
+}
+
+/// Everybody else has left the group by what Cat says, who let the node back in and
+/// whom the person then revokes. Nobody is left to ask, and they are told so. If
+/// they confirm the group all the same, she is out before anything else goes, and
+/// never gets it.
+#[tokio::test]
+async fn the_only_other_member_is_out_before_anything_goes() {
+    let mut w = trip();
+    w.removes_members();
+    let dan = w.dan_joins();
+    let cat = w.ruled_cat();
+    w.missed();
+    let asked = w.asks();
+    let out = [&w.ann, &dan].map(|m| m.client.instance().identity().to_owned());
+    let mut cats = std::mem::replace(&mut w.cat, dan);
+    for who in &out {
+        takes_out(&mut cats, who);
+    }
+    let welcome = answer_of(&mut cats, &w, &asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    let mut peer = goes_online(&mut w).await;
+    w.revokes(&cat, true);
+    queues(&w, &[message(&w, "a2a.message", "agent")]);
+    assert_eq!(sends(&w, &mut peer).await, Vec::<String>::new());
+
+    let shown = w.looks();
+    let asks = shown["to_account_for"].as_array().unwrap();
+    assert_eq!(asks.len(), 2, "nobody else is left to ask: {asks:?}");
+    let out: Vec<&str> = out.iter().map(String::as_str).collect();
+    w.confirms(&shown, &out).unwrap();
+    // Nobody is left to read the message once she is out, and the agent hears it.
+    assert_eq!(sends(&w, &mut peer).await, ["commit"]);
+    let here = format!(
+        "SELECT identity FROM members WHERE group_id = '{}'",
+        w.group
+    );
+    assert_eq!(w.texts(&here), [w.node.me()]);
+    let told = "SELECT json_extract(data, '$.code') FROM events WHERE type = 'send_failed'";
+    assert_eq!(w.texts(told), ["no_recipients"]);
 }
 
 /// If the removal fails for good, the message stays where it is: the member can

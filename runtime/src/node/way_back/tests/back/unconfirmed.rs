@@ -3,10 +3,14 @@
 
 use super::decided::{CONNECTIONS, ENDS, QUEUED, TOLD};
 use super::*;
+use crate::commit::CommitHost as _;
 use crate::node::api::Caller;
 use crate::node::outbox::tests::incoming_peer;
 use crate::pyjson;
 use crate::receive::Dispatching as _;
+use crate::rules::DisableOptions;
+use crate::store::invites::Approval;
+use crate::tokens::HumanDigest;
 use agentconnect_core::policy::{InvitePermission, RemovePermission};
 
 /// `who` answers what the node asked, in the group as `who` has it.
@@ -29,7 +33,7 @@ pub(super) fn answer_of(who: &mut Member, w: &Trip, asked: &Live) -> Value {
 
 /// `who` takes the member `identity` out, in a copy of the group that nobody
 /// else follows. The policy needn't allow it.
-fn takes_out(who: &mut Member, identity: &str) {
+pub(super) fn takes_out(who: &mut Member, identity: &str) {
     let leaves: Vec<u32> = who
         .group
         .members()
@@ -309,6 +313,28 @@ impl Trip {
         assert_eq!(withdrawn, 1);
     }
 
+    /// Cat's Add landed, and her approval was taken back meanwhile.
+    fn undoes_the_join(&self, instance_id: Option<String>) {
+        let cat = self.cat.client.instance();
+        let approval = Approval {
+            request_id: "kn-1".into(),
+            invite_id: "i-1".into(),
+            group_id: self.group.clone(),
+            request: String::new(),
+            identity: cat.identity().to_owned(),
+            display_name: "cat".into(),
+            mailbox_id: cat.mailbox_id().clone(),
+            received_at: 0,
+            status: "approving".into(),
+            instance_id,
+        };
+        let get = |tx: &mut dyn crate::platform::Tx| crate::store::groups::get(tx, &self.group);
+        let group = self.node.outbox_stored(get).unwrap().unwrap();
+        crate::node::commits::Committer::new(&self.node)
+            .undo_join(7, &group, &crate::pyjson::Json::Null, &approval)
+            .unwrap();
+    }
+
     /// Ann, who has the real group, lets the node back in, and it is confirmed.
     fn back_in_the_real_group(&mut self) {
         self.clock.advance(Duration::from_hours(25));
@@ -355,6 +381,64 @@ async fn a_connection_that_the_person_was_wrong_about_goes_on() {
     }
 }
 
+/// What the person decided while the connection had ended holds when it goes on:
+/// it isn't live for a moment beyond its time limit, nor after its rule was
+/// disabled with its connections, or those of whoever introduced her revoked. It
+/// is held at once, and her removal queued.
+#[tokio::test]
+async fn a_connection_that_goes_on_lifts_no_decision() {
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    for how in ["lifetime", "rule_disabled", "revoked", "another rule's"] {
+        let mut w = trip();
+        let (cat, mut dan) = w.in_dans_copy();
+        write(
+            &w.node,
+            "INSERT INTO trust_rules VALUES ('od', 'pinned', 1, 0, 0, '{}', 'standard', NULL, '{}'), \
+             ('other', 'pinned', 1, 0, 0, '{}', 'standard', NULL, '{}')",
+        );
+        write(&w.node, "UPDATE auto_connections SET introducer = 'ivy'");
+        if how == "lifetime" {
+            let soon = w.node.now_secs() + 3600;
+            let limit = format!("UPDATE auto_connections SET expires_at = {soon}");
+            write(&w.node, &limit);
+        }
+        w.confirmed_by(true);
+        assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"], "{how}");
+        let disabled = match how {
+            "rule_disabled" => Some("od"),
+            "another rule's" => Some("other"),
+            _ => None,
+        };
+        if let Some(rule) = disabled {
+            let options = DisableOptions {
+                end_connections: true,
+                ..DisableOptions::default()
+            };
+            let said = w.node.trust_rule_disable(&human, rule, options).await;
+            said.unwrap();
+        }
+        if how == "revoked" {
+            let said = w.node.trust_revoke_introduced(&human, "ivy", &[]);
+            said.unwrap();
+        }
+        assert_eq!(w.texts(QUEUED), Vec::<String>::new(), "{how}");
+        w.cat_is_in_dans_copy(&mut dan);
+        w.back_through(&mut dan);
+        w.confirmed();
+        let held = how != "another rule's";
+        assert_eq!(w.held(), held, "{how}");
+        let ending = "SELECT COALESCE(ending, '') FROM auto_connections WHERE ended_at IS NULL";
+        assert_eq!(w.texts(ending), [if held { how } else { "" }]);
+        let removals = w.texts(QUEUED);
+        assert_eq!(removals.len(), usize::from(held), "{how}: {removals:?}");
+        assert!(removals.iter().all(|r| r.contains(&cat)), "{how}");
+        let told = "SELECT json_extract(data, '$.held') FROM events \
+                    WHERE type = 'auto_connection_resumed'";
+        assert_eq!(w.texts(told), [i32::from(held).to_string()], "{how}");
+    }
+}
+
 /// Somebody who was seen to be added again since joined anew, whether or not the
 /// group was confirmed at that time: their old connection doesn't go on.
 #[tokio::test]
@@ -387,7 +471,14 @@ async fn a_connection_of_somebody_added_again_has_ended() {
 /// goes again once the node is back. If she is gone there too, nothing is held.
 #[tokio::test]
 async fn an_admission_taken_back_in_a_false_copy_is_undone() {
-    for how in ["a join", "a block", "a knock", "a knock that can't be read"] {
+    let ways = [
+        "a join",
+        "a landed Add",
+        "a block",
+        "a knock",
+        "a knock that can't be read",
+    ];
+    for how in ways {
         for there in [true, false] {
             let what = format!("{how}, still there: {there}");
             let mut w = trip();
@@ -415,6 +506,9 @@ async fn an_admission_taken_back_in_a_false_copy_is_undone() {
                 w.node.transact(None, withdraw).unwrap();
             } else if how == "a block" {
                 w.blocks_a_joiner(&cat);
+            } else if how == "a landed Add" {
+                let cat = w.cat.client.instance().cert().instance_id_hex();
+                w.undoes_the_join(Some(cat));
             } else {
                 crate::node::knocks::add_failed(&w.node, "kn-1", "failed").unwrap();
             }
@@ -435,6 +529,20 @@ async fn an_admission_taken_back_in_a_false_copy_is_undone() {
             assert!(removals.iter().all(|r| r.contains(&cat)), "back, {what}");
         }
     }
+}
+
+/// The same without a word of which device was added: her connection is held, and
+/// the person hears that nothing is removed until they say whom.
+#[tokio::test]
+async fn an_unknown_device_that_stays_is_told() {
+    let mut w = trip();
+    let cat = w.in_a_copy_without_cat();
+    w.undoes_the_join(None);
+    assert!(w.held());
+    assert_eq!(w.texts(QUEUED), Vec::<String>::new());
+    let told = "SELECT json_extract(data, '$.identity') || ' ' || json_extract(data, '$.code') \
+                FROM events WHERE type = 'auto_connection_end_failed'";
+    assert_eq!(w.texts(told), [format!("{cat} no_instance")]);
 }
 
 /// Nobody is removed on a guess by who is in a false copy: if it can't be told
@@ -549,6 +657,11 @@ impl Trip {
 pub(super) async fn back_online(w: &mut Trip) -> Peer {
     w.missed();
     w.returns();
+    goes_online(w).await
+}
+
+/// The node, back in the group, is online and has nothing to send.
+pub(super) async fn goes_online(w: &mut Trip) -> Peer {
     let peer = incoming_peer(&w.node, &mut w.incoming).await;
     held_since_now(&w.node);
     w.clock.advance(Duration::from_secs(61));

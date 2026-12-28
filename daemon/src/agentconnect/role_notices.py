@@ -321,9 +321,15 @@ def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
         "This device lost track of the group and came back to it. Nobody has confirmed yet "
         "that it is the real group, so what you and your agent send there waits.",
     ]
-    if "wait" not in ways:
-        lines.append("The members who are there can't confirm it by themselves: it takes you.")
-    lines.append(f"You can {clean(data.get('hint'))}.")
+    if "confirm" not in ways:
+        lines.append(
+            "Short codes don't help here: the devices of those who are left are ones that you "
+            "were removing, or were let in by one."
+        )
+    else:
+        if "wait" not in ways:
+            lines.append("The members who are there can't confirm it by themselves: it takes you.")
+        lines.append(f"You can {clean(data.get('hint'))}.")
     if "leave" in ways:
         lines.append("Or leave the group.")
     if "new_group" in ways:

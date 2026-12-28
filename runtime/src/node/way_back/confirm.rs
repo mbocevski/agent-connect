@@ -92,7 +92,8 @@ pub(in crate::node) fn compared<T: Transport + 'static, M: Timer + 'static>(
     Ok(())
 }
 
-/// The person takes back that the codes of `identity` matched.
+/// The person takes back that the codes of `identity` matched, who may have left
+/// the group since. Whether that had been kept.
 ///
 /// # Errors
 ///
@@ -101,14 +102,15 @@ pub(in crate::node) fn not_compared(
     tx: &mut dyn Tx,
     group_id: &str,
     identity: &str,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let Some(mut kept) = membership::unconfirmed(tx, group_id)? else {
-        return Ok(());
+        return Ok(false);
     };
-    if kept.compared.remove(identity) {
+    let was = kept.compared.remove(identity);
+    if was {
         membership::set_unconfirmed(tx, group_id, &kept)?;
     }
-    Ok(())
+    Ok(was)
 }
 
 /// Confirms the group if enough speaks for it now.

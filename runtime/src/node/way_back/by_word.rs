@@ -1,14 +1,18 @@
 //! The connections that ended because their peer was missing from a group that
 //! only the human's word confirmed (ADR-014). They may have been wrong: if the
 //! peer is there after a later return, and nobody was seen to add them since,
-//! they had never left, and their connection goes on as it was.
+//! they had never left, and their connection goes on as it was. What the human
+//! decided meanwhile, and a time limit that ran out, end it in the same step.
 
 use std::collections::BTreeMap;
 
 use crate::inbound::Failure;
 use crate::json_object;
+use crate::node::groups::GroupsHost;
 use crate::node::tx::InTx;
 use crate::platform::{Timer, Transport};
+use crate::rules::connections;
+use crate::store::membership::EndedByWord;
 use crate::store::{admissions, members, membership, trust};
 
 /// The connections of the group that are live, by identity.
@@ -52,11 +56,11 @@ pub(in crate::node) fn resume<T: Transport + 'static, M: Timer + 'static>(
     })?;
     let returned_at = returned_at.map(|epoch| i64::try_from(epoch).unwrap_or(i64::MAX));
     let mut resumed = Vec::new();
-    marked.retain(|identity, (request_id, at)| {
+    marked.retain(|identity, mark| {
         let Some(c) = autos.get(identity) else {
             return false;
         };
-        if c.request_id != *request_id || c.ended_at != Some(*at) {
+        if c.request_id != mark.request_id || c.ended_at != Some(mark.at) {
             return false;
         }
         let is_theirs = |mailbox: &str| c.mailbox_id.as_deref().is_none_or(|m| m == mailbox);
@@ -72,18 +76,33 @@ pub(in crate::node) fn resume<T: Transport + 'static, M: Timer + 'static>(
                 && returned_at.is_some_and(|epoch| a.since > epoch)
         });
         if !added {
-            resumed.push(c.clone());
+            resumed.push((c.clone(), mark.then.clone()));
         }
         false
     });
     t.stored(|tx| membership::set_ended_by_word(tx, group_id, &marked))?;
-    for c in resumed {
-        t.stored(|tx| trust::resume_auto(tx, group_id, &c.identity))?;
+    let host = GroupsHost::new(t);
+    for (mut c, then) in resumed {
+        c.ended_at = None;
+        let held = host
+            .connections(|h, tx| {
+                trust::resume_auto(tx, group_id, &c.identity)?;
+                if c.ending.is_some() {
+                    return Ok(true);
+                }
+                let over = connections::ends_at(h, tx, &c)?.is_some_and(|ends| ends <= h.now());
+                let reason = then.or_else(|| over.then(|| "lifetime".to_owned()));
+                if let Some(reason) = &reason {
+                    connections::end_now(h, tx, &c, reason, false)?;
+                }
+                Ok(reason.is_some())
+            })
+            .map_err(|e| host.failure(group_id, e))?;
         let data = json_object! {
             "rule": c.rule.as_str(),
             "group_id": group_id,
             "identity": c.identity.as_str(),
-            "held": c.ending.is_some(),
+            "held": held,
         };
         t.emit(Some(group_id), "auto_connection_resumed", None, &data)?;
     }
@@ -107,7 +126,13 @@ pub(in crate::node) fn mark<T: Transport + 'static, M: Timer + 'static>(
         marked = t.stored(|tx| membership::ended_by_word(tx, group_id))?;
         for (identity, c) in t.stored(|tx| trust::autos(tx, group_id))? {
             if let Some(at) = c.ended_at.filter(|_| before.contains_key(&identity)) {
-                marked.insert(identity, (c.request_id, at));
+                let request_id = c.request_id;
+                let mark = EndedByWord {
+                    request_id,
+                    at,
+                    then: None,
+                };
+                marked.insert(identity, mark);
             }
         }
     }

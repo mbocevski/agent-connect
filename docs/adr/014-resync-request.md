@@ -827,7 +827,10 @@ Some of what stays is looked at again, as after any commit:
   human decided ends for good, and the removal waits like the agent's messages.
   If only the human confirmed the group, a connection that ended because its peer was
   missing is marked. It goes on as it was if the peer is there after a later return
-  and nobody was seen to add them.
+  and nobody was seen to add them. It lifts nothing that the human decided: a
+  connection that was revoked, one whose time limit has passed since, and one whose
+  rule was disabled with its connections or whose introducer's were revoked
+  meanwhile is held in the same step, and its removal queued.
 - **A removal under way** goes first once the group is confirmed, whether or not a
   rule made the connection: messages, changes and whoever is to be let in wait until
   the member is out. If it fails for good they go on waiting, and the human is told. They remove

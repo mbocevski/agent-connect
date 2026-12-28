@@ -169,7 +169,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     /// through the trust routes' host, as one store step: all of it or
     /// nothing, even if the caller goes on. A seam that host hit is this
     /// host's.
-    fn connections<R>(
+    pub(super) fn connections<R>(
         &self,
         f: impl FnOnce(&dyn ConnectionsHost, &mut dyn crate::platform::Tx) -> Result<R, StorageError>,
     ) -> Result<R, GroupError> {

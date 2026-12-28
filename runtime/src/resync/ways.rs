@@ -4,6 +4,17 @@
 
 use std::collections::BTreeSet;
 
+/// What speaks for a group in which nobody is left whom the human could ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Alone {
+    /// Nothing but the human.
+    Nobody,
+    /// Their own other device (its instance id), which let this one back in.
+    With(String),
+    /// The same, but they were removing that device.
+    Removing(String),
+}
+
 /// What the ways depend on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ways {
@@ -18,6 +29,11 @@ pub struct Ways {
     pub missing: BTreeSet<String>,
     /// Who let this instance back in, if they are among `each_of`.
     pub answered: Option<String>,
+    /// Those of `each_of` whose codes say nothing: every device they have here was
+    /// to be removed, or let in by one that was. So the human can't confirm it.
+    pub stuck: BTreeSet<String>,
+    /// Nobody has to be accounted for, and nobody is left to ask.
+    pub alone: Option<Alone>,
     /// The human owns the group, or did when it was last confirmed: their
     /// leave can't be ended by themselves.
     pub owner: bool,
@@ -34,12 +50,39 @@ impl Ways {
     pub fn names(&self) -> Vec<&'static str> {
         let wait = self.others_can.then_some("wait");
         let last = if self.owner { "new_group" } else { "leave" };
-        wait.into_iter().chain(["confirm", last]).collect()
+        let confirm = self.stuck.is_empty().then_some("confirm");
+        wait.into_iter().chain(confirm).chain([last]).collect()
     }
 
-    /// How the human confirms the group themselves.
+    /// How the human confirms the group themselves; `None` if they can't.
     #[must_use]
-    pub fn by_hand(&self) -> String {
+    pub fn by_hand(&self) -> Option<String> {
+        self.stuck.is_empty().then(|| self.steps())
+    }
+
+    fn steps(&self) -> String {
+        match &self.alone {
+            None => {}
+            Some(Alone::Nobody) => {
+                return "confirm the group yourself, though nothing else speaks for it: \
+                        everybody who was in it has left or is being removed. What waits goes \
+                        to whoever is in it now, so look at who that is"
+                    .to_owned();
+            }
+            Some(Alone::With(device)) => {
+                return format!(
+                    "confirm the group yourself, but only if you have your other device {device} \
+                     at hand and it shows the same members: it let this one back in, and nobody \
+                     else is left to ask"
+                );
+            }
+            Some(Alone::Removing(device)) => {
+                return format!(
+                    "confirm the group yourself, though nothing else speaks for it: your device \
+                     {device}, which let this one back in, is one that you were removing"
+                );
+            }
+        }
         let mut steps = Vec::new();
         if !self.any_of.is_empty() {
             let mut step = format!("compare short codes with {}", list(&self.any_of));
@@ -78,7 +121,7 @@ impl Ways {
         if self.others_can {
             ways.push("wait until other members confirm the group".to_owned());
         }
-        ways.push(self.by_hand());
+        ways.extend(self.by_hand());
         if self.owner {
             ways.push(format!("start a new group without {peer}"));
         } else {
@@ -146,6 +189,35 @@ mod tests {
         }
     }
 
+    /// Whoever is left can't speak for the group: confirming isn't named.
+    #[test]
+    fn nobody_is_sent_to_devices_that_dont_count() {
+        let bob = Ways {
+            each_of: ids(&["bob"]),
+            stuck: ids(&["bob"]),
+            ..Ways::default()
+        };
+        assert_eq!((bob.names(), bob.by_hand()), (vec!["leave"], None));
+        let text = bob.held("eve", &[]);
+        assert!(text.contains("You can: leave the group"), "{text}");
+    }
+
+    /// Nobody is left to ask: the human hears what, if anything, speaks for it.
+    #[test]
+    fn a_group_that_only_the_human_speaks_for() {
+        let with = |alone| {
+            let alone = Some(alone);
+            let ways = Ways {
+                alone,
+                ..Ways::default()
+            };
+            ways.by_hand().unwrap()
+        };
+        assert!(with(Alone::Nobody).contains("look at who that is"));
+        assert!(with(Alone::With("0a".into())).contains("your other device 0a at hand"));
+        assert!(with(Alone::Removing("0a".into())).contains("one that you were removing"));
+    }
+
     /// The rest of what confirming by hand may take.
     #[test]
     fn confirming_by_hand_is_described() {
@@ -154,10 +226,10 @@ mod tests {
             ..Ways::default()
         };
         assert_eq!(
-            one.by_hand(),
+            one.steps(),
             "confirm the group yourself: compare short codes with bob"
         );
-        let nobody_left = Ways::default().by_hand();
+        let nobody_left = Ways::default().steps();
         assert!(nobody_left.starts_with("look at what changed"));
         let ann = Ways {
             each_of: ids(&["ann"]),
@@ -165,7 +237,7 @@ mod tests {
             ..Ways::default()
         };
         assert_eq!(
-            ann.by_hand(),
+            ann.steps(),
             "confirm the group yourself: compare short codes with ann"
         );
     }

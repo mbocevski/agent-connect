@@ -158,9 +158,19 @@ pub fn set_removal_first(tx: &mut dyn Tx, group_id: &str, first: bool) -> Result
     }
 }
 
-/// The connections that ended because their peer was missing from a group that
-/// only the human confirmed, by identity: the request that made each, and when
-/// it ended.
+/// A connection that ended because its peer was missing from a group that only
+/// the human confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EndedByWord {
+    /// The request that made it.
+    pub request_id: String,
+    /// When it ended.
+    pub at: i64,
+    /// Why it is to end if it goes on, by what the human decided since.
+    pub then: Option<String>,
+}
+
+/// Those of the group, by identity.
 ///
 /// # Errors
 ///
@@ -168,12 +178,44 @@ pub fn set_removal_first(tx: &mut dyn Tx, group_id: &str, first: bool) -> Result
 pub fn ended_by_word(
     tx: &dyn Tx,
     group_id: &str,
-) -> Result<BTreeMap<String, (String, i64)>, StorageError> {
+) -> Result<BTreeMap<String, EndedByWord>, StorageError> {
     let kept = super::kv::get(tx, &format!("{ENDED_BY_WORD}/{group_id}"))?;
     let kept = kept.map(|text| {
         serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(ENDED_BY_WORD.into()))
     });
     Ok(kept.transpose()?.unwrap_or_default())
+}
+
+/// The human ends, for `reason`, what `which` picks of all connections: those
+/// that are marked are to end as well, if they go on.
+///
+/// # Errors
+///
+/// [`ended_by_word`]'s, or a corrupt connection row's.
+pub fn end_marked(
+    tx: &mut dyn Tx,
+    reason: &str,
+    which: &dyn Fn(&super::trust::AutoConnection) -> bool,
+) -> Result<(), StorageError> {
+    let ids = tx.query("SELECT group_id FROM groups", &[])?;
+    for id in ids {
+        let group_id = super::text(&id[0], "groups.group_id")?;
+        let mut marked = ended_by_word(tx, &group_id)?;
+        if marked.is_empty() {
+            continue;
+        }
+        let autos = super::trust::autos(tx, &group_id)?;
+        for (identity, mark) in &mut marked {
+            let same = autos.get(identity);
+            if mark.then.is_none()
+                && same.is_some_and(|c| c.request_id == mark.request_id && which(c))
+            {
+                mark.then = Some(reason.to_owned());
+            }
+        }
+        set_ended_by_word(tx, &group_id, &marked)?;
+    }
+    Ok(())
 }
 
 /// Keep [`ended_by_word`].
@@ -184,7 +226,7 @@ pub fn ended_by_word(
 pub fn set_ended_by_word(
     tx: &mut dyn Tx,
     group_id: &str,
-    ended: &BTreeMap<String, (String, i64)>,
+    ended: &BTreeMap<String, EndedByWord>,
 ) -> Result<(), StorageError> {
     if ended.is_empty() {
         return delete_keys(tx, group_id, &[ENDED_BY_WORD]);

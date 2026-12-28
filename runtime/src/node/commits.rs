@@ -287,8 +287,13 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
     /// Whatever the building said was of a group that may be a false copy, and
     /// nothing ends by that. A return after this makes the core drop the commit.
     fn build_known(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let waits = !crate::resync::commit_goes_unconfirmed(intent);
+        // Before too: building an Add may end a connection.
+        if waits && matches!(self.core(group_id, |c, g| g.unconfirmed(c)), Ok(Some(_))) {
+            return Err(NotBuilt::Retry(Stop::Transient));
+        }
         let built = self.build(group_id, intent);
-        if !crate::resync::commit_goes_unconfirmed(intent) {
+        if waits {
             let unconfirmed = self.core(group_id, |c, g| {
                 let unconfirmed = g.unconfirmed(c)?.is_some();
                 if unconfirmed && built.is_ok() {
@@ -983,6 +988,23 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             // Removing the identity would take its human-approved instances
             // too: the human removes it, if need be.
             tracing::warn!("join_withdrawn_no_instance");
+            // One that is held, in a group that isn't confirmed, stays so until
+            // the human acts: they hear it.
+            self.node
+                .transact(None, |t| {
+                    let host = super::api::hosts::ApiHost::new(t);
+                    t.stored(|tx| {
+                        let id = &group.group_id;
+                        crate::rules::connections::removal_failed(
+                            &host,
+                            tx,
+                            id,
+                            identity,
+                            "no_instance",
+                        )
+                    })
+                })
+                .map_err(stop_of)?;
         }
         if queued {
             self.node.wake_outbox();

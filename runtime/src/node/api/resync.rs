@@ -69,6 +69,7 @@ fn shown(view: &View, names: &Names) -> Json {
             "display_name": names.of(identity),
             "in_group": here(identity),
             "answered": identity == answered,
+            "codes_count": here(identity) && !view.ways.stuck.contains(identity),
         }
     });
     let changes = &view.changes;
@@ -81,6 +82,7 @@ fn shown(view: &View, names: &Names) -> Json {
         "heard": list(&view.kept.heard),
         "needed": view.needed as u64,
         "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
+        "hint": view.ways.by_hand().map_or(Json::Null, Json::from),
         "any_of": Json::Array(view.ways.any_of.iter().map(|i| names.person(i)).collect()),
         "compared": list(&view.kept.compared),
         "removing": Json::Array(view.barred().iter().map(|i| names.person(i)).collect()),
@@ -166,7 +168,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     return Err(refused(409, "resync_unaccounted", message));
                 }
                 if !view.open.is_empty() {
-                    let message = format!("not yet: {}", view.ways.by_hand());
+                    let message = match view.ways.by_hand() {
+                        Some(how) => format!("not yet: {how}"),
+                        None => format!(
+                            "short codes with these members say nothing for the group, since \
+                             their devices here are being removed or were let in by one that is: {}",
+                            view.ways.stuck.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                    };
                     return Err(refused(409, "resync_unaccounted", message));
                 }
                 confirm::by_hand(t, group_id, &view, &out).map_err(failed)?;

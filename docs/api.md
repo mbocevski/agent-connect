@@ -1517,7 +1517,7 @@ Response:
 
 ### `GET /v0/groups/{gid}/resync`
 
-Whether the group is confirmed since this instance came back to it by itself (ADR-014). `status` is `confirmed`, also for a group that it never came back to, or `unconfirmed`. Then the rest is there. `answered_by` let this instance back in, `heard` spoke for the group since, and `needed` is how many identities have to. `ways` names what you can do in this group: `wait` (only if the members who are there can still confirm it by themselves), `confirm` it yourself, `leave`, or, if you own it, start a `new_group`. `to_account_for` is whom you have to account for before you can confirm it yourself: compare short codes with each (`in_group`), or ask them outside the group whether they left it. If one of `any_of` has the same code as you, that is enough. `removing` is whom you were removing: that goes on after the confirmation. `changes` compares the group with the one that was last confirmed: who `joined` and is `gone`, new `devices` of those who were there, the `policy` settings that differ, and `lost`, those that differ from what this instance itself had set last. `shown` stands for what you see here and goes back with the confirmation.
+Whether the group is confirmed since this instance came back to it by itself (ADR-014). `status` is `confirmed`, also for a group that it never came back to, or `unconfirmed`. Then the rest is there. `answered_by` let this instance back in, `heard` spoke for the group since, and `needed` is how many identities have to. `ways` names what you can do in this group: `wait` (only if the members who are there can still confirm it by themselves), `confirm` it yourself, `leave`, or, if you own it, start a `new_group`. `hint` says how you confirm it, and is `null` if you can't. `to_account_for` is whom you have to account for before you can confirm it yourself: compare short codes with each (`in_group`), or ask them outside the group whether they left it. `codes_count` is false for one whose codes say nothing, because you were removing the devices they have here or one that let them in. If one of `any_of` has the same code as you, that is enough. `removing` is whom you were removing: that goes on after the confirmation. `changes` compares the group with the one that was last confirmed: who `joined` and is `gone`, new `devices` of those who were there, the `policy` settings that differ, and `lost`, those that differ from what this instance itself had set last. `shown` stands for what you see here and goes back with the confirmation.
 
 Needs the **human token**.
 
@@ -1535,6 +1535,7 @@ Response:
   "heard"?: [str],
   "needed"?: int,
   "ways"?: [str],
+  "hint"?: str | null,
   "any_of"?: [{
     "identity": str,
     "display_name": str | null
@@ -1548,7 +1549,8 @@ Response:
     "identity": str,
     "display_name": str | null,
     "in_group": bool,
-    "answered": bool
+    "answered": bool,
+    "codes_count": bool
   }],
   "changes"?: {
     "owner_before": str,

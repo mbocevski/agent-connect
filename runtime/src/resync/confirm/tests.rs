@@ -408,7 +408,8 @@ fn the_person_accounts_for_everybody_who_was_there() {
 }
 
 /// Codes compared on a device that this instance tried to remove say nothing,
-/// nor on one that such a one let in, or may have.
+/// nor on one that such a one let in, or may have
+/// since the group was last confirmed.
 #[test]
 fn no_code_of_a_barred_device_counts() {
     let mut c = back(&["me", "me-2", "ann", "bob", "bob-2", "bob-3", "cat"]);
@@ -523,6 +524,63 @@ fn the_ways_fit_the_group() {
     );
     assert_eq!(c.view().unaccounted(&none, &ids(&["ann"])), none);
     assert_eq!(c.view().ways(&none, false).any_of, none);
+}
+
+/// One of Bob's devices was to be removed. His other one, which was there before
+/// this instance knew who let it in, can still speak for the group; if it is
+/// known that the first let it in, no way through Bob is named.
+#[test]
+fn the_other_device_of_one_being_removed() {
+    let ids = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|d| member(d).identity).collect() };
+    for by_the_barred in [false, true] {
+        let mut c = back(&["me", "ann", "bob", "bob-2"]);
+        c.bars("bob");
+        if by_the_barred {
+            c.let_in("bob-2", "bob");
+        }
+        assert_eq!(c.view().vouches(&member("bob-2")), !by_the_barred);
+        assert!(!c.view().vouches(&member("bob")));
+        // His beacons don't count all the same.
+        assert!(!c.view().counts(&member("bob-2")));
+        let open = c.view().unaccounted(&ids(&["ann"]), &ids(&["bob"]));
+        assert_eq!(open, ids(&["bob"]), "he is here");
+        let ways = c.view().ways(&open, false);
+        let stuck = if by_the_barred {
+            ids(&["bob"])
+        } else {
+            ids(&[])
+        };
+        assert_eq!(ways.stuck, stuck);
+        assert_eq!(ways.names().contains(&"confirm"), !by_the_barred);
+        assert_eq!(ways.by_hand().is_some(), !by_the_barred);
+    }
+}
+
+/// Nobody is left to account for: the person hears who speaks for the group, if
+/// anybody does.
+#[test]
+fn the_person_hears_that_nobody_is_left_to_ask() {
+    let none = BTreeSet::new();
+    let alone = |c: &Case| {
+        assert!(c.view().unaccounted(&none, &none).is_empty());
+        c.view().ways(&none, false).alone
+    };
+    let mut c = back(&["me", "ann"]);
+    c.bars("ann");
+    assert_eq!(alone(&c), Some(Alone::Nobody));
+
+    let mut c = back(&["me", "me-2"]);
+    c.last.answered_by = member("me-2");
+    let device = member("me-2").instance_id_hex();
+    c.members.push(member("eve"));
+    assert_eq!(alone(&c), Some(Alone::With(device.clone())));
+    c.bars("me-2");
+    assert_eq!(alone(&c), Some(Alone::Removing(device)));
+
+    // Somebody who can be asked is still there.
+    let c = back(&["me", "ann"]);
+    let open = c.view().unaccounted(&none, &none);
+    assert_eq!(c.view().ways(&open, false).alone, None);
 }
 
 /// Everybody came back at once, so nobody sends a beacon: only whose group is

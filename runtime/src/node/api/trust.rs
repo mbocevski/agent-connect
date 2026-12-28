@@ -757,8 +757,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let of = (identity, instance);
                     let found = t
                         .stored(|tx| {
-                            way_back::confirm::not_compared(tx, group_id, identity)?;
-                            crate::store::admissions::distrust(tx, group_id, &mailbox, of)
+                            let was = way_back::confirm::not_compared(tx, group_id, identity)?;
+                            let there =
+                                crate::store::admissions::distrust(tx, group_id, &mailbox, of)?;
+                            Ok(was || there)
                         })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
@@ -780,8 +782,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 } else {
                     let found = t
                         .stored(|tx| {
-                            way_back::confirm::not_compared(tx, group_id, identity)?;
-                            crate::store::admissions::mismatch(tx, group_id, identity)
+                            let was = way_back::confirm::not_compared(tx, group_id, identity)?;
+                            let there = crate::store::admissions::mismatch(tx, group_id, identity)?;
+                            Ok(was || there)
                         })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
