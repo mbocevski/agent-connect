@@ -193,6 +193,21 @@ impl Trip {
         cat
     }
 
+    /// The human blocks `cat`, whose approved join isn't known to be in yet.
+    fn blocks_a_joiner(&self, cat: &str) {
+        write(&self.node, "DELETE FROM knock_requests");
+        let sql = format!(
+            "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+             display_name, mailbox_id, received_at, status) VALUES ('kn-1', 'i-1', '{}', '', \
+             '{cat}', 'cat', '{}', 0, 'approving')",
+            self.group,
+            self.cat.client.instance().mailbox_id(),
+        );
+        write(&self.node, &sql);
+        let withdrawn = crate::node::knocks::withdraw_joins(&self.node, cat).unwrap();
+        assert_eq!(withdrawn, 1);
+    }
+
     /// Ann, who has the real group, lets the node back in, and it is confirmed.
     fn back_in_the_real_group(&mut self) {
         self.clock.advance(Duration::from_hours(25));
@@ -209,7 +224,7 @@ impl Trip {
 /// goes again once the node is back. If she is gone there too, nothing is held.
 #[tokio::test]
 async fn an_admission_taken_back_in_a_false_copy_is_undone() {
-    for how in ["a join", "a knock", "a knock that can't be read"] {
+    for how in ["a join", "a block", "a knock", "a knock that can't be read"] {
         for there in [true, false] {
             let what = format!("{how}, still there: {there}");
             let mut w = trip();
@@ -235,6 +250,8 @@ async fn an_admission_taken_back_in_a_false_copy_is_undone() {
                     })
                 };
                 w.node.transact(None, withdraw).unwrap();
+            } else if how == "a block" {
+                w.blocks_a_joiner(&cat);
             } else {
                 crate::node::knocks::add_failed(&w.node, "kn-1", "failed").unwrap();
             }

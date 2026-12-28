@@ -1381,6 +1381,20 @@ pub(super) fn add_failed<T: Transport + 'static, M: Timer + 'static>(
     Ok(())
 }
 
+/// What a block of `identity` does to their approved joins.
+#[cfg(test)]
+pub(super) fn withdraw_joins<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    identity: &str,
+) -> Result<i64, Stop> {
+    let host = NodeKnockHost::new(node).ok_or(Stop::Transient)?;
+    after_commit::transaction(|| {
+        host.store
+            .transaction(|tx| owner::withdraw_joins(&host, tx, identity))
+    })
+    .map_err(stored)
+}
+
 /// The node's `knock_after_add`: [`owner::after_add`], then what its
 /// transactions left for after their commit. `payload` is the row's as
 /// stored once it returns.
