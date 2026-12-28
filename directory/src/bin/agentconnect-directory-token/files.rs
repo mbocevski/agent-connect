@@ -52,7 +52,7 @@ pub fn open_own(path: &Path, secret: bool, write: bool) -> Result<File, String> 
 fn owned(name: &str, owner: u32, me: u32, mode: u32, secret: bool) -> Result<(), String> {
     if owner != me {
         return Err(format!(
-            "{name} belongs to the user {owner}, and this runs as {me}: run it as the file's owner"
+            "{name} belongs to another user: run this as the file's owner"
         ));
     }
     let (others, what, fix) = if secret {
