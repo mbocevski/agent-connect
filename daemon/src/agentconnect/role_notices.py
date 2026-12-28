@@ -1,5 +1,6 @@
 """What ``agentconnect events`` tells the human below the events about who
-holds a role, about a removal that failed, about a member that has sent nothing
+holds a role, about a removal that failed, about a revoked connection that is
+still held, about a member that has sent nothing
 (docs/groups.md, "Departed roles" and "Membership events"), about a change that
 waits, may have failed, landed late or isn't seen to be followed, about a message
 that was never sent or that a rejoin leaves unread, about a request from a device
@@ -231,6 +232,30 @@ def _removal(data: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _still_held(data: Mapping[str, Any]) -> list[str]:
+    if data.get("hint"):
+        return [clean(data["hint"])]
+    code = clean(data.get("code"))
+    revoke = (
+        f"agentconnect trust revoke {clean(data.get('group_id'))} {clean(data.get('identity'))}"
+    )
+    if code == "no_instance":
+        why = "This node doesn't know which device the rule connected, so it removed none."
+        again = f"To remove the member with every device: `{revoke} --all-instances`."
+    else:
+        why = f"The removal of the member that a rule connected failed ({code})."
+        again = (
+            f"To try again: `{revoke} --all-instances` if you revoked every device of the "
+            f"member, or else `{revoke}`."
+        )
+    return [
+        why,
+        "The member is still held, and nothing is sent to the group until you act.",
+        again,
+        f"To let them go on as an ordinary member: `{revoke} --abandon`.",
+    ]
+
+
 def _failed_change(data: Mapping[str, Any]) -> list[str]:
     intent = data.get("intent")
     what = CHANGES.get(intent) if isinstance(intent, str) else None
@@ -259,6 +284,8 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return ["This message was never sent: nobody has it."]
     if kind == "commit_failed" and data.get("outcome") == "unknown":
         return _failed_change(data)
+    if kind == "auto_connection_end_failed":
+        return _still_held(data)
     if kind == "changes_unseen":
         return _unseen(data)
     if kind == "change_landed":

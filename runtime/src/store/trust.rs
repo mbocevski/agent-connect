@@ -448,7 +448,9 @@ pub fn end_auto(
 
 /// End at `at` the live connection that `request_id` made, as its admission is
 /// taken back. One that another request made with the same identity goes on: the
-/// human may have revoked it, and its hold lasts until its removal lands.
+/// human may have revoked it, and its hold lasts until its removal lands. So
+/// does one that holds every instance of the identity while one that the request
+/// didn't bring is there, or while it can't be told.
 ///
 /// # Errors
 ///
@@ -461,8 +463,17 @@ pub fn end_auto_of(
     at: i64,
 ) -> Result<(), StorageError> {
     tx.execute(
-        "UPDATE auto_connections SET ended_at = ? \
-         WHERE group_id = ? AND identity = ? AND request_id = ? AND ended_at IS NULL",
+        "UPDATE auto_connections AS c SET ended_at = ? \
+         WHERE group_id = ? AND identity = ? AND request_id = ? AND ended_at IS NULL \
+         AND NOT (ending IS NOT NULL AND COALESCE(instances, '') = '' AND EXISTS ( \
+         SELECT 1 FROM members m WHERE m.group_id = c.group_id AND m.identity = c.identity \
+         AND CASE WHEN json_valid(m.instances) THEN EXISTS ( \
+         SELECT 1 FROM json_each(m.instances) i \
+         WHERE CASE WHEN i.type = 'object' THEN json_extract(i.value, '$.mailbox_id') END \
+         IS NOT COALESCE(c.mailbox_id, \
+         (SELECT mailbox_id FROM approvals WHERE request_id = c.request_id), \
+         (SELECT mailbox_id FROM knock_requests WHERE request_id = c.request_id), '')) \
+         ELSE 1 END))",
         &[
             SqlValue::Integer(at),
             t(group_id),

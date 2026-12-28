@@ -486,14 +486,28 @@ pub fn removal_failed(
     if auto.ended_at.is_some() || auto.ending.is_none() {
         return Ok(());
     }
-    let data = object(vec![
+    end_failed(h, tx, auto, code, None)
+}
+
+/// Tell the human that the hold of the ending connection `auto` goes on
+/// (`auto_connection_end_failed`), and with `hint` what they can do.
+fn end_failed(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    auto: &AutoConnection,
+    code: &str,
+    hint: Option<&str>,
+) -> Result<(), StorageError> {
+    let (group_id, identity) = (&auto.group_id, &auto.identity);
+    let mut data = vec![
         ("rule", text(&auto.rule)),
         ("group_id", text(group_id)),
         ("identity", text(identity)),
         ("code", text(code)),
-    ]);
+    ];
+    data.extend(hint.map(|hint| ("hint", text(hint))));
     let cause = format!("auto/{group_id}/{identity}/end_failed/{}", h.now());
-    let events = h.told(tx, "auto_connection_end_failed", &cause, &data)?;
+    let events = h.told(tx, "auto_connection_end_failed", &cause, &object(data))?;
     h.notify_soon(events.into_iter().collect());
     Ok(())
 }
@@ -721,6 +735,24 @@ pub fn instances_gone(
             .iter()
             .any(|l| l.identity == identity && owns.holds(&l.instance));
         if mine && !member.instances.iter().any(|i| owns.holds(i)) {
+            if !member.instances.is_empty()
+                && connection.ending.is_some()
+                && auto_instances(connection)?.is_none()
+            {
+                // It holds every instance, and others are there. The human
+                // hears so, unless their removal is on its way.
+                if !removes_all(h, tx, group_id, identity)? {
+                    let revoke = format!("agentconnect trust revoke {group_id} {identity}");
+                    let hint = format!(
+                        "The device that the rule connected has left. The member's other \
+                         devices are still in the group and held, and nothing is sent to the \
+                         group. To remove the member: `{revoke} --all-instances`. To let \
+                         them go on as an ordinary member: `{revoke} --abandon`."
+                    );
+                    end_failed(h, tx, connection, "no_instance", Some(&hint))?;
+                }
+                continue;
+            }
             events.extend(connection_ended(h, tx, group_id, identity, "left")?);
         }
     }
@@ -769,6 +801,21 @@ pub fn end_after_return(
         end_now(h, tx, &c, "revoked", false)?;
     }
     Ok(())
+}
+
+/// Whether a removal of `identity` as a whole is queued.
+fn removes_all(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<bool, StorageError> {
+    let whole = object(vec![("type", text("remove")), ("identity", text(identity))]);
+    let whole = Value::from(&whole);
+    let queued = h.queued_commits(tx)?;
+    Ok(queued
+        .iter()
+        .any(|(group, intent)| group == group_id && Value::from(intent) == whole))
 }
 
 /// When a connection rule `rule` approves now ends under its lifetime
