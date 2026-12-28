@@ -40,6 +40,9 @@ export interface OpenOptions {
   readonly name: string;
   /** What the others in a group see. */
   readonly displayName: string;
+  /** The member that the application remembers. If it isn't what is stored here,
+   * nothing is opened and nothing new is made. Leave it out for a new member. */
+  readonly identity?: string;
   readonly onState?: (state: State) => void;
   /** Without it, messages wait in this browser: the newest 10,000. */
   readonly onMessage?: OnMessage;
@@ -51,6 +54,9 @@ export interface OpenOptions {
 export interface Member {
   /** Who this member is to everybody else: `ac:v0:…`. */
   readonly identity: string;
+  /** Whether the browser keeps what is stored also when it runs short of room;
+   * `null` if it doesn't say. Some ask the person first, so it can take long. */
+  readonly persisted: Promise<boolean | null>;
   groups(): Promise<readonly GroupSummary[]>;
   groupInfo(groupId: string): Promise<GroupInfo>;
   /** Reads the invite and uses nothing up. */
@@ -71,7 +77,8 @@ export interface Member {
 }
 
 const FUNCTIONS = ["onState", "onMessage", "onGroups", "onPerson"] as const;
-const OPTIONS = ["relay", "name", "displayName", ...FUNCTIONS];
+const OPTIONS = ["relay", "name", "displayName", "identity", ...FUNCTIONS];
+const IDENTITY = /^ac:v0:[A-Za-z0-9_-]{43}$/;
 // How often it is asked whether it has its relay: nothing tells by itself.
 const ASK_MS = 2000;
 // How long it may take to answer that before it is told as not answering.
@@ -95,10 +102,24 @@ function checked(options: OpenOptions): OpenOptions {
   if ([relay, name, displayName].some((text) => typeof text !== "string")) {
     refuse("relay, name and displayName have to be texts");
   }
+  // Also one that is there without a value: the application lost it, and a new
+  // member isn't what it wants.
+  if ("identity" in options && (typeof options.identity !== "string" || !IDENTITY.test(options.identity))) {
+    refuse("identity has to be what `identity` of a member gave; leave it out for a new one");
+  }
   for (const one of FUNCTIONS) {
     if (options[one] !== undefined && typeof options[one] !== "function") refuse(`${one} has to be a function`);
   }
   return { ...options };
+}
+
+// Only a page can ask for it, no worker.
+async function persist(): Promise<boolean | null> {
+  try {
+    return (await globalThis.navigator?.storage?.persist?.()) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function told(state: Told, connected: boolean, answers: boolean): State {
@@ -120,9 +141,11 @@ function told(state: Told, connected: boolean, answers: boolean): State {
  * Fails if it gives up before it was open once; by then it has tried several
  * times, for up to a minute and a half, unless trying again changes nothing. */
 export async function openMember(options: OpenOptions): Promise<Member> {
-  const { relay, name, displayName, onState, onMessage, onGroups, onPerson } = checked(options);
+  const { relay, name, displayName, identity: remembered, onState, onMessage, onGroups, onPerson } = checked(options);
   return new Promise((resolve, reject) => {
-    let identity: string | undefined;
+    let identity = remembered;
+    // Asked for when it is open for the first time: a start that fails asks nobody.
+    let persisted: Promise<boolean | null> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running: Told | undefined;
     let connected = false;
@@ -203,12 +226,13 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       // `onState` can stop it or start it anew.
       if (mine !== running) return;
       if (running) {
+        persisted ??= persist();
         resolve(member);
         messages?.start();
         // One call for all that happened before.
         changed = true;
         void ask();
-      } else if (state.state === "gave_up" && identity === undefined) {
+      } else if (state.state === "gave_up" && !persisted) {
         person?.close();
         stopping = supervisor.stop();
         reject(new AgentConnectError(state.why, state.help));
@@ -222,9 +246,9 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         start: () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
         open: async (call) => {
           const settings = { relay: { url: relay }, daemon: { display_name: displayName } };
-          const opened = (await call("open", name, settings, person !== undefined)) as string;
-          // The browser deleted everything meanwhile, and this is a new member.
-          if (opened !== (identity ??= opened)) throw Object.assign(new Error("another member"), { why: "lost" });
+          // From the first start on it names the member: the browser can delete
+          // everything meanwhile, and a new one isn't what goes on here.
+          identity = (await call("open", name, settings, person !== undefined, identity)) as string;
         },
         tell,
         human: person ? (handle) => person.got(handle) : null,
@@ -237,6 +261,9 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     const member: Member = Object.freeze({
       get identity() {
         return identity as string;
+      },
+      get persisted() {
+        return persisted as Promise<boolean | null>;
       },
       ...groupCalls(call),
       restart() {

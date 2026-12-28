@@ -98,14 +98,15 @@ export function run({ openMember, onEnd }, scope = globalThis) {
   const own = {
     // The member `name`, opened or made: its identity. `person` says that the
     // page wants the person's calls, for which it has to have sent the port.
-    async open(name, settings, person) {
+    // With `identity` it opens that member or none, and makes none.
+    async open(name, settings, person, identity) {
       if (person !== port) {
         throw Object.assign(
           new Error(port ? "a port for the person came, but nobody asked for it" : "no port for the person came"),
           { why: "settings" },
         );
       }
-      const made = await openMember(name, JSON.stringify(settings), person);
+      const made = await openMember(name, JSON.stringify(settings), person, identity);
       [agent, human] = [made.takeAgent(), made.takeHuman()];
       opened = made;
       return made.identity;

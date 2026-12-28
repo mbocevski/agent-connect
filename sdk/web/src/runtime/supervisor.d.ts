@@ -8,6 +8,8 @@ export type Why =
   | "damaged"
   | "held"
   | "lost"
+  | "gone"
+  | "another"
   | "version"
   | "settings"
   | "worker"

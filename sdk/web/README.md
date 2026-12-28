@@ -32,8 +32,22 @@ once before that.
   (`held`), and takes over if the first is closed within about a minute and a
   half. After that, `openMember` fails with `held`.
 - **Remember `identity`** outside the browser, such as in the user's account, and
-  compare it after each start. A browser can delete all that a site has stored;
-  the next start then makes a new member, and nothing here can tell.
+  give it to `openMember` at each later start. A browser can delete all that a
+  site has stored. Without `identity` the next start then makes a new member, and
+  nothing here can tell.
+- **With `identity`** that member is opened or none, and nothing new is stored.
+  `gone` means that nothing is stored here: ask the person before you open a new
+  member without `identity`. `another` means that a different member is stored.
+  Don't leave `identity` out then: that opens the other member, with its groups
+  and messages.
+- **Leave `identity` out** only for a new member. If it is there without a value,
+  `openMember` fails with `bad_request`.
+- **Make `name` part of the account** if several accounts of your site can share a
+  browser. Otherwise the second one opens the member of the first.
+- **`persisted`** says whether the browser keeps the data when it runs short of
+  room. It is asked for when the member is open for the first time. Firefox asks
+  the person then, so the promise can stay open for long. Also with `true`, the
+  person can delete the site's data.
 - **If the worker ends,** the next one starts by itself and goes on with what is
   stored. After several failures in a row it gives up until `restart()`.
   `onState` gives the reason and a text for the person.

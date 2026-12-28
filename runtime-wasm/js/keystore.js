@@ -161,14 +161,26 @@ class MemoryRecords {
   }
 }
 
-export async function ksOpen(name, inMemory) {
-  if (inMemory) return new MemoryRecords(name);
+// With `make` false, null if there is none, and none is made then.
+export async function ksOpen(name, inMemory, make) {
+  if (inMemory) return make || memory.has(name) ? new MemoryRecords(name) : null;
   const request = globalThis.indexedDB.open(name, 1);
+  let none = false;
   request.onupgradeneeded = () => {
+    if (!make) {
+      // The browser deletes again what it was about to make.
+      none = true;
+      return request.transaction.abort();
+    }
     request.result.createObjectStore(WRAPPING);
     request.result.createObjectStore(SECRETS);
   };
-  return new IdbRecords(await done(request));
+  try {
+    return new IdbRecords(await done(request));
+  } catch (e) {
+    if (none) return null;
+    throw e;
+  }
 }
 
 export async function ksNewKey() {

@@ -139,6 +139,7 @@ const refused = (call, code) =>
 // "other". A person can still ask.
 {
   for (const [why, state, as] of [["lost", "gave_up", "lost"], ["version", "gave_up", "version"],
+    ["gone", "gave_up", "gone"], ["another", "gave_up", "another"],
     ["settings", "gave_up", "settings"], ["toString", "restarting", "other"], [undefined, "restarting", "other"]]) {
     const { supervisor, workers, told } = made({ open: async () => { throw Object.assign(new Error("no"), { why }); } });
     await workers[0].say("ready");

@@ -1437,6 +1437,118 @@ async def test_the_shipped_module_opens_only_in_a_dedicated_worker(page: Page) -
     assert await page.evaluate(STORED) == [[], []]
 
 
+# One start of the shipped module, in a worker that is ended afterwards: the
+# identity it opened, or the word it refused with.
+START = """([name, settings, ...identity]) => new Promise((done) => {
+  const worker = new Worker("./shipped/member.js", { type: "module" });
+  worker.onmessage = ({ data: [what, right, said, why] }) => {
+    if (what === "ready") worker.postMessage([1, "open", [name, settings, false, ...identity]]);
+    else if (what === 1) { window.said = right ? said : why; worker.postMessage([2, "stop", []]); }
+    else if (what === 2) { worker.terminate(); done(window.said); }
+  };
+})"""
+
+# All that is stored, to the byte: the files on OPFS and the key stores' records.
+PICTURE = """async () => {
+  const hex = async (data) =>
+    new Uint8Array(await crypto.subtle.digest("SHA-256", data)).join(".");
+  const seen = [];
+  const walk = async (dir, at) => {
+    for await (const [name, entry] of dir.entries()) {
+      const path = `${at}${name}`;
+      if (entry.kind === "directory") {
+        seen.push(`${path}/`);
+        await walk(entry, `${path}/`);
+      } else seen.push(`${path} ${await hex(await (await entry.getFile()).arrayBuffer())}`);
+    }
+  };
+  await walk(await navigator.storage.getDirectory(), "");
+  const done = (r) => new Promise((ok, no) => {
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+  for (const { name } of await indexedDB.databases()) {
+    const db = await done(indexedDB.open(name));
+    for (const store of db.objectStoreNames) {
+      const all = db.transaction(store).objectStore(store);
+      for (const key of await done(all.getAllKeys())) {
+        const { ct } = await done(db.transaction(store).objectStore(store).get(key));
+        seen.push(`${name}/${store}/${key} ${ct ? await hex(ct) : ""}`);
+      }
+      seen.push(`${name}/${store}`);
+    }
+    db.close();
+  }
+  return seen.sort();
+}"""
+
+# What a first start that never finished leaves: its database key's mark.
+UNFINISHED = """async (name) => {
+  const done = (r) => new Promise((ok, no) => {
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+  const db = await done(indexedDB.open(name));
+  const key = await done(db.transaction("wrapping").objectStore("wrapping").get("key"));
+  const mark = "db_key_first_start", iv = crypto.getRandomValues(new Uint8Array(12));
+  const wraps = { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(mark) };
+  const ct = new Uint8Array(await crypto.subtle.encrypt(wraps, key, new TextEncoder().encode("1")));
+  await done(db.transaction("secrets", "readwrite").objectStore("secrets").put({ iv, ct }, mark));
+  db.close();
+}"""
+
+NO_FILES = """async (name) =>
+  (await navigator.storage.getDirectory()).removeEntry(name, { recursive: true })"""
+NO_KEYS = """(name) => new Promise((done, fail) => {
+  const gone = indexedDB.deleteDatabase(name);
+  gone.onsuccess = () => done();
+  gone.onerror = gone.onblocked = () => fail(new Error("not deleted"));
+})"""
+
+
+@pytest.mark.timeout(120)
+async def test_a_member_that_isnt_stored_is_not_made_when_it_is_asked_for(page: Page) -> None:
+    """A start that names its member opens that one or none. Whatever is there
+    instead stays as it is, to the byte, and nothing new is stored."""
+    settings = {"relay": {"url": "ws://127.0.0.1:9"}}
+
+    async def start(name: str, *identity: str) -> str:
+        return await page.evaluate(START, [name, settings, *identity])
+
+    async def refused(why: str, name: str, identity: str) -> None:
+        before = await page.evaluate(PICTURE)
+        assert await start(name, identity) == why
+        assert await page.evaluate(PICTURE) == before
+
+    nobody = "ac:v0:" + "A" * 43
+    await refused("gone", "main", nobody)
+    assert await page.evaluate(STORED) == [[], []]
+
+    # The one that is stored opens, and no other.
+    main, more = await start("main"), await start("more")
+    assert main.startswith("ac:v0:")
+    assert await start("main", main) == main
+    await refused("another", "main", more)
+    await refused("another", "main", "main")
+
+    # A first start that stopped before its end told nobody an identity.
+    await page.evaluate(UNFINISHED, "agentconnect-more")
+    await refused("gone", "more", more)
+
+    # One part is missing: that isn't an empty browser.
+    await page.evaluate(NO_FILES, ".agentconnect-storage-main")
+    await refused("lost", "main", main)
+    await page.evaluate(NO_KEYS, "agentconnect-more")
+    await refused("lost", "more", more)
+
+    # The browser deleted the rest too. Only a start that names nobody makes one.
+    await page.evaluate(NO_KEYS, "agentconnect-main")
+    await page.evaluate(NO_FILES, ".agentconnect-storage-more")
+    await refused("gone", "main", main)
+    assert await page.evaluate(STORED) == [[], []]
+    assert await start("main") not in ("gone", main)
+
+
 # -- the person compares codes -------------------------------------------------
 
 

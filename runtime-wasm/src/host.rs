@@ -56,6 +56,13 @@ pub enum HostError {
     /// while it goes away.
     #[error("{0}")]
     Held(String),
+    /// The member that was asked for isn't stored, or its first start never
+    /// finished.
+    #[error("the member that was asked for isn't stored here")]
+    Gone,
+    /// Another member than the one that was asked for is stored.
+    #[error("another member is stored here")]
+    Another,
     /// The storage refused (see [`BrowserDataDir`]).
     #[error(transparent)]
     Storage(#[from] agentconnect_runtime::platform::StorageError),

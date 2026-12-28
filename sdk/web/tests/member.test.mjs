@@ -7,7 +7,7 @@ import { beforeEach, mock, test } from "node:test";
 import { DELAYS_MS, HELP, SLOW_MS } from "../../../runtime-wasm/js/supervisor.js";
 import { AgentConnectError, openMember } from "../dist/index.js";
 
-const ME = "ac:v0:me";
+const ME = `ac:v0:${"m".repeat(43)}`;
 const ok = (body) => ({ status: 200, body });
 const settled = () => new Promise((done) => setImmediate(done));
 
@@ -91,6 +91,7 @@ test("it opens the member in a worker of its own", async () => {
     "main",
     { relay: { url: "wss://relay.example.org" }, daemon: { display_name: "Ada" } },
     false,
+    undefined,
   ]);
   assert.deepEqual(told.map((t) => t.state), ["starting", "running"]);
   assert.equal(told[1].connected, false);
@@ -172,16 +173,76 @@ test("where no worker can be made, it is an error", async () => {
   await refused(openMember(OPTIONS), "worker");
 });
 
-test("a worker that opens another member isn't taken for this one", async () => {
+const ofOpen = (worker) => worker.calls.find(([name]) => name === "open");
+
+test("each start names the member that the first one opened", async () => {
   const { member, told, worker } = await opened();
+  assert.equal(ofOpen(worker)[4], undefined, "the application named none");
   worker.say("ended", "panicked");
-  identity = "ac:v0:another";
   await after(DELAYS_MS[0]);
   workers[1].say("ready");
   await settled();
-  assert.equal(told.at(-1).state, "gave_up");
-  assert.equal(told.at(-1).reason, "lost");
+  assert.equal(ofOpen(workers[1])[4], ME);
+  // The browser deleted everything meanwhile.
+  workers[1].say("ended", "gone");
+  assert.deepEqual(told.at(-1), { state: "gave_up", reason: "gone", help: HELP.gone });
+  await after(600_000);
+  assert.equal(workers.length, 2);
   assert.equal(member.identity, ME);
+});
+
+test("an identity that the application remembers is the one that is opened", async () => {
+  const { worker } = await opened({ identity: ME });
+  assert.equal(ofOpen(worker)[4], ME);
+  for (const why of ["gone", "another"]) {
+    const { member } = opening({ identity: ME });
+    workers.at(-1).say("ended", why);
+    await refused(member, why);
+  }
+  assert.equal(workers.length, 3, "trying again changes nothing");
+});
+
+test("an identity that got lost on the way is no wish for a new member", async () => {
+  for (const wrong of [undefined, null, "", "main", ME.slice(0, -1), `${ME}\n`, [ME], { toString: () => ME }]) {
+    await refused(openMember({ ...OPTIONS, identity: wrong }), "bad_request");
+  }
+  assert.equal(workers.length, 0);
+});
+
+test("the browser is asked once to keep what is stored, when the member is open", async () => {
+  let asked = 0;
+  const cases = [
+    [{ persist: async () => (asked++, true) }, true],
+    [{ persist: async () => (asked++, false) }, false],
+    [{ persist: async () => { throw new Error("no"); } }, null],
+    [{ persist: () => { throw new Error("no"); } }, null],
+    [{}, null],
+    [undefined, null],
+  ];
+  try {
+    for (const [storage, kept] of cases) {
+      Object.defineProperty(globalThis.navigator, "storage", { value: storage, configurable: true });
+      const { member } = opening();
+      await settled();
+      assert.equal(asked, 0, "not before it is open");
+      workers.at(-1).say("ready");
+      const it = await member;
+      assert.equal(await it.persisted, kept);
+      workers.at(-1).say("ended", "panicked");
+      await after(DELAYS_MS[0]);
+      workers.at(-1).say("ready");
+      await settled();
+      assert.equal(asked, kept === null ? 0 : 1);
+      asked = 0;
+    }
+    // Firefox asks the person, who may take their time.
+    Object.defineProperty(globalThis.navigator, "storage", { value: { persist: () => new Promise(() => {}) }, configurable: true });
+    const { member } = opening();
+    workers.at(-1).say("ready");
+    assert.equal((await member).identity, ME);
+  } finally {
+    delete globalThis.navigator.storage;
+  }
 });
 
 test("stop ends the member tidily and for good", async () => {

@@ -529,6 +529,17 @@ calling:
   - **A person who goes away confirms nothing.** With the port closed, a run under
     way times out; with the page or the worker gone, the run is gone too. Nobody
     is verified by either.
+- **A start can name its member.** Nothing inside an origin tells an empty browser
+  from a first start, so the application remembers the identity elsewhere and
+  gives it to the next start. Under the member's lock, and before a file or a key
+  is made, the module looks for the keystore and the directory. With neither, or
+  with a first start that never finished, it refuses with `gone`; with one alone,
+  with `lost`. Then it compares the identity in the keystore: another member's
+  databases are never opened (`another`). The package names the member that its
+  first start opened at every later one, so a worker that starts after the browser
+  deleted everything makes no new member. The two words are apart because they need
+  opposite answers: after `gone` a new member can be made, after `another` the same
+  call would open somebody else's.
 - **The person's events go to the human's handle only,** and so does the code.
   "Same code" names the run it was compared in, with the limits every host has.
   - **A closed list, by type** (`BROWSER_EVENTS`): a comparison and what ends its

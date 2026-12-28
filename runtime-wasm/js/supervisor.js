@@ -26,6 +26,8 @@ export const HELP = {
   damaged: `Stored data is damaged. Restart the browser and try again. If it stays like this, this member can't go on: ask to be invited again as a new one. ${KEEP}`,
   held: "Another tab or window runs this member. Go on there, or close it and try again. If that doesn't help, close the browser completely and open it again.",
   lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. ${KEEP}`,
+  gone: "This member isn't in this browser any more, so it can't go on: ask to be invited again as a new one. If it runs in another browser or on another device, go on there.",
+  another: `Another member is stored here, such as somebody else's who uses this browser. It stays as it is. Go on where your own member is, or ask to be invited again as a new one. ${KEEP}`,
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
   settings: "The application's settings are refused: they have to be corrected.",
   worker: "The member's program didn't load. Check the connection, then reload the page.",
@@ -33,7 +35,7 @@ export const HELP = {
   other: "Try again. If it goes on, reload the page.",
 };
 // Trying again by itself changes nothing about these.
-const HOPELESS = ["lost", "version", "settings"];
+const HOPELESS = ["lost", "gone", "another", "version", "settings"];
 
 // What a person reads whose application didn't ask for their handle (`human`
 // below), so that nobody can compare codes with them here, and nobody shows

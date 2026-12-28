@@ -80,8 +80,8 @@ const settings = { relay: { url: "wss://relay.example.org" } };
     const [done, { status, body }] = await who(name);
     assert.deepEqual([done, status, body.code], [true, 503, "not_running"]);
   }
-  assert.deepEqual(await ask("open", "main", settings, true), [true, PEER]);
-  assert.deepEqual(made, [["main", JSON.stringify(settings), true]]);
+  assert.deepEqual(await ask("open", "main", settings, true, PEER), [true, PEER]);
+  assert.deepEqual(made, [["main", JSON.stringify(settings), true, PEER]]);
   assert.deepEqual(await ask("groups"), [true, { status: 200, body: { who: "agent" } }]);
   assert.deepEqual(await person("stay", GROUP), [true, { status: 200, body: { who: "human" } }]);
   assert.deepEqual(called, [["agent", "GET", "/v0/groups", ""], ["human", "POST", `/v0/groups/${GROUP}/stay`, ""]]);

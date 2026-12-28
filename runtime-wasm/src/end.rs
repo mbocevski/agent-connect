@@ -41,6 +41,10 @@ pub enum Why {
     Held,
     /// Part of what was stored is gone.
     Lost,
+    /// The member that was asked for isn't stored.
+    Gone,
+    /// Another member than the one that was asked for is stored.
+    Another,
     /// The databases are of another version of the runtime.
     Version,
     /// The settings are refused.
@@ -51,13 +55,15 @@ pub enum Why {
 
 impl Why {
     /// Every one, for the test that the page's script knows them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Panicked,
         Self::Full,
         Self::Storage,
         Self::Damaged,
         Self::Held,
         Self::Lost,
+        Self::Gone,
+        Self::Another,
         Self::Version,
         Self::Settings,
         Self::Other,
@@ -73,6 +79,8 @@ impl Why {
             Self::Damaged => "damaged",
             Self::Held => "held",
             Self::Lost => "lost",
+            Self::Gone => "gone",
+            Self::Another => "another",
             Self::Version => "version",
             Self::Settings => "settings",
             Self::Other => "other",
@@ -110,6 +118,8 @@ impl From<&HostError> for Why {
     fn from(e: &HostError) -> Self {
         match e {
             HostError::Held(_) => Self::Held,
+            HostError::Gone => Self::Gone,
+            HostError::Another => Self::Another,
             HostError::Storage(e) | HostError::Node(NodeError::Storage(e)) => e.into(),
             HostError::Node(NodeError::Core(agentconnect_core::Error::StorageKey)) => Self::Damaged,
             HostError::Node(
