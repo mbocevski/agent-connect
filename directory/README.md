@@ -402,13 +402,15 @@ agentconnect-directory-token() {
 ```
 
 For a machine that is never online, check the image on one that is, and carry
-it over:
+it over. The release notes give its digest: name that, so that what you pull is
+what you checked.
 
 ```sh
-gh attestation verify --repo mbocevski/agent-connect \
-    oci://ghcr.io/mbocevski/agentconnect-directory:<version>
-docker pull ghcr.io/mbocevski/agentconnect-directory:<version>
-docker save -o directory.tar ghcr.io/mbocevski/agentconnect-directory:<version>
+image=ghcr.io/mbocevski/agentconnect-directory
+gh attestation verify --repo mbocevski/agent-connect "oci://$image@sha256:<digest>"
+docker pull "$image@sha256:<digest>"
+docker tag "$image@sha256:<digest>" "$image:<version>"
+docker save -o directory.tar "$image:<version>"
 sha256sum directory.tar     # compare it on the other machine
 docker load -i directory.tar
 ```
