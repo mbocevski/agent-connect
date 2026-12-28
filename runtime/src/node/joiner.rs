@@ -177,7 +177,11 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     fn journal_consume(&self, key: &str) -> Result<(), Failure> {
         self.node.consume_entry(key, None)
     }
+    /// One that answers a request to come back is no knock's.
     fn knock_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
+        if let Some(group_id) = self.node.welcome_back(env, wrapped)? {
+            return Ok(Some(group_id));
+        }
         self.node.knock_welcome(env, wrapped)
     }
     /// The body in a node transaction under `scope`: its events are told,
@@ -213,6 +217,20 @@ pub(super) struct NodeJoinTx<'b, 'a, T: Transport + 'static, M: Timer + 'static>
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> NodeJoinTx<'_, '_, T, M> {
+    /// [`rejoin::returned`], in this transaction.
+    pub(super) fn returned(&self, group_id: &str, meta: &GroupMeta) -> Result<(), Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::returned(host, group_id, &meta.name, &meta.purpose))
+        })
+    }
+
+    /// [`rejoin::leave_again`], in this transaction.
+    pub(super) fn leave_again(&self, group_id: &str) -> Result<bool, Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::leave_again(host, group_id))
+        })
+    }
+
     /// A groups' step, each ready at once, run to its end.
     fn groups<R>(
         &self,

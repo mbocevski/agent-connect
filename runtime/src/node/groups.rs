@@ -990,6 +990,31 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
         self.stored(|tx| crate::store::introductions::forget_group(tx, group_id).map(drop))
     }
 
+    fn drop_for_return(&self, group_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| membership::drop_for_return(tx, group_id))
+    }
+
+    fn replace_later(&self, seq: i64) -> Result<(), GroupError> {
+        self.stored(|tx| outbox::update(tx, seq, None, Some("failed")))
+    }
+
+    fn succession_after_return(
+        &self,
+        group_id: &str,
+        old_owner: Option<&str>,
+    ) -> Result<(), GroupError> {
+        super::succession::after_return_on(self.t, group_id, old_owner)
+            .map_err(|stop| self.stopped(stop))
+    }
+
+    fn end_connections_again(&self, group_id: &str) -> Result<(), GroupError> {
+        self.connections(|h, tx| connections::end_after_return(h, tx, group_id))
+    }
+
+    fn requeue(&self, seq: i64, payload: &Json) -> Result<(), GroupError> {
+        self.stored(|tx| outbox::update(tx, seq, Some(payload), None))
+    }
+
     fn welcome_sender(&self, group_id: &str) -> Result<Option<String>, GroupError> {
         let gid = b64_decode(group_id, "group_id").map_err(|e| Self::core(&e))?;
         self.with_group(group_id, |_, client| client.welcome_sender(&gid))

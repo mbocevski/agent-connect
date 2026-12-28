@@ -23,8 +23,10 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// The version this code leaves a file at. Version 5 added `sas_held`, which
 /// [`SCHEMA`] makes in an older file: there is nothing to migrate. Version 6
 /// added its column `names`: a commitment held before is taken as one of a
-/// peer that names none. Version 7 added `admissions`.
-pub const SCHEMA_VERSION: i64 = 7;
+/// peer that names none. Version 7 added `admissions`,
+/// version 8 `resyncs` ([`super::resyncs`]) and `admissions_confirmed`
+/// ([`super::admissions::keep_confirmed`]).
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).

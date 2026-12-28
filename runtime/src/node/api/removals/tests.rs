@@ -420,8 +420,8 @@ async fn a_removal_taken_back_before_its_build_isnt_built() {
     }
 }
 
-/// The store or the core fails: the human hears of it, and neither the note
-/// nor the removal is gone.
+/// The store or the core fails: the human hears of it, and the removal isn't
+/// gone. Nor is the note, which can only be read while the core works.
 #[tokio::test]
 async fn a_take_back_that_fails_changes_nothing() {
     let w = world();

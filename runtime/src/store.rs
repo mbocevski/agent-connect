@@ -277,6 +277,7 @@ pub mod outbox;
 pub mod owner_domains;
 pub mod policy;
 pub mod queue;
+pub mod resyncs;
 pub mod running;
 pub mod sas;
 pub mod schema;

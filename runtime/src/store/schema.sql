@@ -576,3 +576,28 @@ CREATE TABLE IF NOT EXISTS admissions (
     since INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, id)
 );
+CREATE TABLE IF NOT EXISTS resyncs (
+    group_id TEXT PRIMARY KEY,
+    epoch INTEGER,
+    ct BLOB,
+    digest BLOB,
+    expires_at INTEGER,
+    made INTEGER NOT NULL DEFAULT 0,
+    made_at INTEGER,
+    sent_at INTEGER,
+    replaced_at INTEGER,
+    early TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS admissions_confirmed (
+    group_id TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    identity TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    let_in_by INTEGER,
+    before INTEGER NOT NULL DEFAULT 0,
+    in_group INTEGER NOT NULL DEFAULT 1,
+    since INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, id)
+);

@@ -72,10 +72,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(self.rejoined_groups()?.iter().any(|g| g == group_id))
     }
 
-    /// The groups the pending joins name to rejoin.
+    /// The groups the pending joins name to rejoin, and those with a request to
+    /// come back that can still be answered.
     pub(super) fn rejoined_groups(&self) -> Result<Vec<String>, Failure> {
+        let now = self.now_secs();
         self.tx(|tx| {
-            let mut named = Vec::new();
+            let mut named = crate::store::resyncs::live_groups(tx, now)?;
             for join in invites::pending_joins(tx)? {
                 match crate::welcome::rejoin_target(tx, &join.invite_id) {
                     Ok(target) => named.extend(target.map(|t| b64(&t.group_id))),
@@ -215,6 +217,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
 
     fn hold(&self, group_id: &str, env: &Value, make_room: bool) {
         Node::hold(self, group_id, env, make_room);
+        self.note_replaced(group_id, env);
     }
 
     fn group_message<'a>(

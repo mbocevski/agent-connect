@@ -626,6 +626,37 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// What a relay may take beyond the rest of SPEC §8.2, as its `ready` names
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// The `resync_request` envelope (SPEC §8.3).
+    ResyncRequest,
+    /// The [`PING_FRAME`].
+    Ping,
+}
+
+impl Feature {
+    const ALL: [Self; 2] = [Self::ResyncRequest, Self::Ping];
+
+    /// Its name on the wire.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ResyncRequest => "resync_request",
+            Self::Ping => "ping",
+        }
+    }
+
+    /// The known ones that `ready` names. The rest is left out here, so a
+    /// name the relay makes up gets no further.
+    fn named_in(ready: &Value) -> Vec<Self> {
+        let named = ready.get("features").and_then(Value::as_array);
+        let is_named = |f: &Self| named.is_some_and(|n| n.iter().any(|v| v == f.name()));
+        Self::ALL.into_iter().filter(is_named).collect()
+    }
+}
+
 #[derive(Default)]
 struct Link {
     /// The current connection's writer, while it is up.
@@ -645,6 +676,8 @@ struct Link {
     patience: Option<u32>,
     /// A [`PING_FRAME`] waits for its own answer.
     asked: bool,
+    /// What the relay takes on this connection ([`RelayLink::supports`]).
+    features: Vec<Feature>,
 }
 
 /// Where a frame from the relay goes.
@@ -928,6 +961,13 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         self.connected.subscribe()
     }
 
+    /// Whether the relay takes `feature` on the connection that is up. No
+    /// connection, no feature: the next relay may be an older one.
+    #[must_use]
+    pub fn supports(&self, feature: Feature) -> bool {
+        self.link().features.contains(&feature)
+    }
+
     /// How many connections the link has made.
     #[must_use]
     pub fn connections(&self) -> u64 {
@@ -1030,9 +1070,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             r = self.authenticate(&mut conn) => r,
             () = until_stopped(&mut stopped) => return Down::Stopped,
         };
-        let Ok(names_ping) = authed else {
+        let Ok(features) = authed else {
             return Down::HandshakeFailed;
         };
+        let names_ping = features.contains(&Feature::Ping);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut kicked = self.kick.subscribe();
         kicked.mark_unchanged();
@@ -1042,6 +1083,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             link.draining = true;
             link.asked = false;
             link.connections += 1;
+            link.features = features;
             link.heard = conn.traffic().map(|_| self.timer.now());
             link.connections
         };
@@ -1215,9 +1257,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     }
 
     /// SPEC §8.2: the challenge, the signed answer and `ready` for this
-    /// mailbox. Anything else ends the connection (it reconnects). Whether
-    /// the relay's `features` name `ping`.
-    async fn authenticate(&self, conn: &mut T::Conn) -> Result<bool, RelayError> {
+    /// mailbox. Anything else ends the connection (it reconnects). The
+    /// features that the relay names.
+    async fn authenticate(&self, conn: &mut T::Conn) -> Result<Vec<Feature>, RelayError> {
         let bad = |what: &str| RelayError::NotConnected(what.to_owned());
         let challenge = self.handshake_frame(conn).await?;
         if challenge.get("t").and_then(Value::as_str) != Some("challenge") {
@@ -1251,10 +1293,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         {
             return Err(bad("relay authentication failed"));
         }
-        Ok(ready
-            .get("features")
-            .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name == "ping")))
+        Ok(Feature::named_in(&ready))
     }
 
     async fn handshake_frame(&self, conn: &mut T::Conn) -> Result<Value, RelayError> {
@@ -1328,6 +1367,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let pending = {
             let mut link = self.link();
             link.outbound = None;
+            link.features.clear();
             std::mem::take(&mut link.pending)
         };
         self.connected.send_replace(false);

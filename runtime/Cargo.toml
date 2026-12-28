@@ -78,7 +78,7 @@ native = [
 # are sqlite-wasm-rs's (ADR-011 phase 4a).
 sqlite = ["agentconnect-core/sqlite", "dep:futures-util", "dep:rusqlite"]
 # Seeded keys (identity::Seeded): test builds only, never production.
-testing = []
+testing = ["agentconnect-core/test-hooks"]
 # The adapter boundary's stand-in engine (delivery::memory), for core-py
 # until the Rust engine is assembled. Nothing else enables it.
 stand-in = []

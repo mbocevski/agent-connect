@@ -20,6 +20,7 @@ fn as_json(step: Step) -> Value {
             invite_id,
             sender,
         } => json!({"welcome": {"env": env, "invite_id": invite_id, "sender": sender}}),
+        Step::Return { .. } => unreachable!("the Python wrote none"),
         Step::Message {
             env,
             from_relay,

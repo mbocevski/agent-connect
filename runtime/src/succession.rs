@@ -1073,6 +1073,30 @@ pub fn after_commit(
     })
 }
 
+/// This instance came back into the group by re-sync, which had `old_owner`
+/// before: the kept votes are checked again, and the human is told of an own
+/// one that no longer counts, unless the owner is another now.
+///
+/// # Errors
+///
+/// The store's.
+pub fn after_return(
+    h: &dyn SuccessionHost,
+    group_id: &str,
+    old_owner: Option<&str>,
+) -> Result<(), StorageError> {
+    let (_, policy) = policy(h, group_id)?;
+    let same =
+        matches!(policy.get("owner"), Some(Json::String(o)) if Some(o.as_str()) == old_owner);
+    let round = round_of(&policy)?;
+    h.transaction(&mut |tx| {
+        end_own(h, tx, group_id, round, !same)?;
+        valid_votes(h, tx, group_id).map(drop)
+    })?;
+    h.wake_groups();
+    Ok(())
+}
+
 /// Forget this identity's votes from before `round`, and tell the human of
 /// each unless a succession ended it: an owner's commit did, and nobody else
 /// tells them that the vote no longer counts.

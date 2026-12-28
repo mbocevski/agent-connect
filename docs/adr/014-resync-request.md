@@ -104,7 +104,9 @@ with a new KeyPackage, is made after 24 hours, and once a week after the first
 seven. There is one exception. The relay delivers the instance the commit that
 replaces its leaf, and its `routing` shows that. If no Welcome the instance can
 use follows within 10 minutes, it asks again at once, naming the new leaf, at
-most twice in 24 hours.
+most twice in 24 hours. These early requests neither count towards the seven nor
+move the time of the next daily one, or a member that answers and never sends the
+Welcome could slow the instance down.
 
 ### The seal
 
@@ -742,8 +744,54 @@ is possible 24 hours after the last one, or at once when the human asks for it.
   a view that is out of date.
 - **Missed messages** are lost. The human and the agent get `application_gap`.
 - **Messages behind the Welcome** wait for it, as in a rejoin (SPEC §6.3).
-- **Everything else** the instance recorded about the group is replaced as in
-  a rejoin: open invites, introductions, short-code runs, connections.
+- **A request that the relay refuses** with `not_member` or `unknown_group`: the
+  messages stop waiting and fail with `out_of_sync`. The instance goes on
+  asking, since the relay may be wrong.
+
+### What a return drops
+
+A rejoin is the human's: they accept an invite. A return comes by itself, at a
+time that a member or the relay can choose, so it must undo nothing that the human
+decided and nothing that limits the agent. It replaces the group's cryptographic
+state and what follows from it. **Everything else that the instance keeps about
+the group stays**, but for this list:
+
+| Dropped | Why |
+|---|---|
+| Epoch, policy, name, purpose, the members' roles and instances | Read again from the group as it is now |
+| Who is verified, and who let whom in | Compared with anew. The record of the last confirmed state is kept apart, as it says whose word confirms the group |
+| Short-code runs, and their queued messages | A run ends with its epoch |
+| Who has the floor | Said in messages that may have been missed |
+| Queued commits and proposals | Decided on a view that is out of date. The human is told |
+| When this instance commits a succession, and whether it did | That commit fails with the others |
+| Open invites, and the requests to join by them | Whoever takes one would join a group that nobody confirmed yet |
+| The marks of the old leaf: when its key is due, who followed its last commit, who has sent nothing yet, an unfinished step | The leaf and the epoch are new |
+| The request that was answered | It is used up |
+
+**What hangs on an open invite** ends with it. A join request that waits for the
+human is dropped, since approving it could only be refused. One that they approved
+already fails with the queued commits, and they are told. Whoever asked needs a new
+invite. **Knocks** go on: they come through the instance's listing and not through
+an invite, and approving one makes a group of its own.
+
+Some of what stays is looked at again, as after any commit:
+
+- **A leave** under way goes on: the instance proposes it again, and its time
+  counts from the return.
+- **A connection that a rule made** goes on with its time limit. One that was
+  revoked stays held, and its removal is queued again. One whose peer is gone has
+  ended, and the human is told.
+  **Not while the group is unconfirmed:** a member may be missing there only
+  because the group is a false copy. Until the group is confirmed, nothing that the
+  human decided ends for good, and the removal waits like the agent's messages.
+  This has to hold before any release lets an instance come back; the runtime
+  doesn't do it yet.
+- **Introductions** by a member who is gone are void.
+- **Votes for a new owner** stay while they count. The human is told of one of
+  theirs that no longer does, unless the group has another owner by now.
+
+A test goes through the store's tables and fails for one that names a group and is
+neither among those that are kept nor among those that are dropped.
 
 ### What the humans see
 

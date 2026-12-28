@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::platform::{StorageError, Tx};
-use crate::pyjson::Json;
+use crate::pyjson::{self, Json};
 use crate::store::trust::{self as store, AutoConnection};
 use crate::store::{open_times, running};
 use crate::trust::{INTRODUCTION_ANCHOR, OWNER_DOMAIN, PINNED, identity_fingerprint, lifetime};
@@ -725,6 +725,50 @@ pub fn instances_gone(
         }
     }
     Ok(events)
+}
+
+/// This instance came back into the group by re-sync, and its members are read
+/// again: the instances that an ending connection brought in are to be removed
+/// still, as far as they are there. That can't have been done while this
+/// instance was out of the group. The removal of a whole identity waits
+/// itself, or else the human was told that it failed. In the caller's
+/// transaction.
+///
+/// # Errors
+///
+/// The store's, or a corrupt connection row's.
+pub fn end_after_return(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let members = h.members(tx, group_id)?;
+    for (identity, mut c) in store::autos(tx, group_id)? {
+        if c.ended_at.is_some() || c.ending.is_none() {
+            continue;
+        }
+        let Some(recorded) = auto_instances(&c)? else {
+            continue;
+        };
+        let still: Vec<String> = members
+            .iter()
+            .filter(|m| m.identity == identity)
+            .flat_map(|m| &m.instances)
+            .filter(|i| recorded.contains(&i.instance_id))
+            .map(|i| i.instance_id.clone())
+            .collect();
+        if still.is_empty() {
+            let events = connection_ended(h, tx, group_id, &identity, "left")?;
+            h.notify_soon(events);
+            continue;
+        }
+        store::set_instances(tx, group_id, &identity, Some(&still))?;
+        c.instances = Some(pyjson::dumps(&Json::Array(
+            still.iter().map(|i| text(i)).collect(),
+        )));
+        end_now(h, tx, &c, "revoked", false)?;
+    }
+    Ok(())
 }
 
 /// When a connection rule `rule` approves now ends under its lifetime

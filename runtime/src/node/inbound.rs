@@ -550,10 +550,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         !lock(&self.inbound.parked).is_empty() || !lock(&self.inbound.rejoining).is_empty()
     }
 
-    /// Drop every parked frame (`_parked.clear()`): no join can come.
+    /// The groups that frames are held for until this node is back in them.
+    #[cfg(test)]
+    pub(super) fn held_groups(&self) -> Vec<String> {
+        let kept = lock(&self.inbound.rejoining).kept();
+        kept.into_iter().map(|(group, _)| group).collect()
+    }
+
+    /// Drop every parked frame (`_parked.clear()`): no join can come. What a
+    /// group sent stays while it can still answer a request to come back.
     pub(super) fn clear_parked(&self) {
         lock(&self.inbound.parked).clear();
-        lock(&self.inbound.rejoining).clear();
+        // If the store can't say, they stay until the next look.
+        if let Ok(awaited) = self.rejoined_groups() {
+            lock(&self.inbound.rejoining).keep_only(&awaited);
+        }
     }
 
     /// The frames parked for `group_id`, joined now, queued to follow the

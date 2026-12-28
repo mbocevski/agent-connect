@@ -352,6 +352,15 @@ impl Parked {
         frames.into_iter().map(|(env, _)| env).collect()
     }
 
+    /// Drop what is held for any group but `groups`, and what is remembered of
+    /// it.
+    pub fn keep_only(&mut self, groups: &[String]) {
+        self.missed.retain(|m| groups.contains(&m.group_id));
+        self.groups.retain(|(g, _)| groups.contains(g));
+        let frames = self.groups.iter().flat_map(|(_, frames)| frames);
+        self.bytes = frames.map(|(_, size)| size).sum();
+    }
+
     /// Whether nothing is parked, or remembered of what was.
     #[must_use]
     pub fn is_empty(&self) -> bool {

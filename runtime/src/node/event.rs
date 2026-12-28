@@ -62,6 +62,10 @@ fn summary(kind: &str, s: &CommitSummary) -> Map<String, Value> {
     d
 }
 
+/// In a `removed` event: the commit answers this instance's own request to come
+/// back (ADR-014).
+pub(super) const RETURNS: &str = "returns";
+
 /// `event`, as core-py's `event()` gives it, with `replayed`.
 #[must_use]
 pub fn event_value(event: &Event, replayed: bool) -> Value {
@@ -76,7 +80,14 @@ pub fn event_value(event: &Event, replayed: bool) -> Value {
         }
         Event::Commit(s) => summary("commit", s),
         Event::OwnCommitConfirmed(s) => summary("own_commit_confirmed", s),
-        Event::Removed(s) => summary("removed", s),
+        Event::Removed(s) => {
+            let mut d = summary("removed", s);
+            if s.resynced.as_ref().is_some_and(|r| r.own_request) {
+                // Out until the Welcome comes that goes with the commit.
+                d.insert(RETURNS.into(), true.into());
+            }
+            d
+        }
         Event::LeaveProposed(m) => {
             let mut d = Map::new();
             d.insert("type".into(), "leave_proposed".into());

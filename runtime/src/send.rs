@@ -180,6 +180,13 @@ pub trait AppHost: Sync {
     /// The core's.
     fn epoch(&self, group_id: &str) -> Result<u64, Stop>;
 
+    /// Whether this instance, out of sync with `group_id`, may still come back
+    /// into it by re-sync (ADR-014): its messages wait for that.
+    fn may_return(&self, group_id: &str) -> bool {
+        let _ = group_id;
+        false
+    }
+
     /// Whether the cadence Update is due before the next send (SPEC §3.1,
     /// `GroupService.update_due`).
     fn update_due(&self, group: &GroupRow) -> bool;
@@ -520,6 +527,23 @@ fn check_sealable<H: AppHost + ?Sized>(
 /// message: they never fail it.
 pub(crate) const MAX_OVERTAKEN: u32 = 8;
 
+/// What is left of a queued message that waits for this instance to be back in
+/// its group: its content, to be sealed for the group as it is then. `None`
+/// for what doesn't wait: a message of a short-code run, which is over by
+/// then, and a row of another kind.
+pub(crate) fn to_seal_again(row: &OutboxRow) -> Option<Json> {
+    if row.kind != "app" || truthy(row.payload.get("sas")) {
+        return None;
+    }
+    let mut payload = row.payload.clone();
+    if payload.get("env").is_some() {
+        pop(&mut payload, "env");
+        // It may have reached the group all the same.
+        set(&mut payload, SENT_BEFORE, Json::Bool(true));
+    }
+    Some(payload)
+}
+
 /// Seal and send an application message's row (`_run_app`).
 ///
 /// # Errors
@@ -533,6 +557,10 @@ pub async fn run_app<H: AppHost + ?Sized>(
     mut group: GroupRow,
 ) -> Result<Ran, Stop> {
     if group.out_of_sync {
+        if let Some(payload) = to_seal_again(row).filter(|_| host.may_return(&group.group_id)) {
+            host.update_outbox(row.seq, Some(&payload), None)?;
+            return Err(Stop::ProposalPending);
+        }
         return Ok(Ran::Failed("out_of_sync".into()));
     }
     let mut overtaken = 0;
@@ -629,6 +657,9 @@ pub async fn run_app<H: AppHost + ?Sized>(
                         return Ok(Ran::Failed("failed".into()));
                     };
                     if now.out_of_sync {
+                        if sas.is_none() && host.may_return(&now.group_id) {
+                            return Err(Stop::ProposalPending);
+                        }
                         return Ok(Ran::Failed("out_of_sync".into()));
                     }
                     group = now;

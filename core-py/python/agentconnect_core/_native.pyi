@@ -327,6 +327,15 @@ class Node:
         """**Tests only**: the API server's sleeps waiting on its test
         clock: the certificate's renewal and each open connection's
         deadline."""
+    def _enable_resync_for_testing(self) -> None:
+        """**Tests only**: have the node ask its groups for a way back when it
+        is out of sync, as no release does yet. Between the open and the
+        start, each time the node is opened. No release may do it before a
+        node that came back sends nothing of its agent's until the group is
+        confirmed (ADR-014).
+
+        Raises `RuntimeError` for a node that was started, and for one that
+        is in a group which it joined without this."""
     def _arm_node_failpoint_for_testing(self, name: str, action: str) -> None:
         """**Tests only**: make the next pass of a failpoint fail
         (``"raise"``), cut the node off (``"crash"``) or kill the process

@@ -386,3 +386,41 @@ def test_the_main_agents_groups_do_not_exist_on_the_restricted_socket(running: R
     for handler, body in (("_group_info", None), ("_send", b'{"text": "hi"}'), ("_leave", None)):
         status, answer = running.call(handler, params=group, body=body, **asked)
         assert (status, answer["code"]) == (404, "not_found"), handler
+
+
+async def test_coming_back_is_switched_on_for_a_test_node_before_its_start(tmp_path: Path) -> None:
+    """Between the open and the start, and again after a restart. A node that
+    is in a group it made without it is refused."""
+    data = tmp_path / "data"
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
+    }
+
+    def opened() -> ac.Node:
+        config = tmp_path / "config.toml"
+        return ac.Node.open(json.dumps(tables), config_path=config, root_owned=False, environ={})
+
+    for on, refused in ((True, None), (False, None), (True, "without re-sync")):
+        node = opened()
+        try:
+            if refused is not None:
+                with pytest.raises(RuntimeError, match=refused):
+                    node._enable_resync_for_testing()
+                continue
+            if on:
+                node._enable_resync_for_testing()
+            node.start()
+            with pytest.raises(RuntimeError, match="started already"):
+                node._enable_resync_for_testing()
+            running = Running(node, data)
+            status, _ = running.call("_create_group", running.agent, body=b'{"name": "Ops"}')
+            assert status == 200
+        finally:
+            await node.stop()
+        if on:
+            again = opened()
+            again._enable_resync_for_testing()
+            await again.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        node._enable_resync_for_testing()

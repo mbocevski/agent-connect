@@ -319,12 +319,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
     }
 
     /// Judged by the core's own state; a group the store or the core can't
-    /// give, one out of sync or one that ended waits for no commit.
+    /// give, one out of sync or one that ended waits for no commit. One that
+    /// this instance fell out of and may come back into waits for that.
     fn awaits_commit(&self, group_id: &str) -> bool {
-        self.in_sync(group_id)
-            && App::new(self.node)
-                .has_pending_proposals(group_id)
-                .unwrap_or(false)
+        if !self.in_sync(group_id) {
+            let group = self.read(|tx| store::groups::get(tx, group_id));
+            let fell_out = matches!(group, Ok(Some(g)) if g.status == "active" && g.out_of_sync);
+            return fell_out && self.node.may_return(group_id);
+        }
+        App::new(self.node)
+            .has_pending_proposals(group_id)
+            .unwrap_or(false)
     }
 
     /// Judged as [`Queue::awaits_commit`] is.
@@ -800,6 +805,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
 
     fn now(&self) -> i64 {
         self.node.now_secs()
+    }
+
+    fn may_return(&self, group_id: &str) -> bool {
+        self.node.may_return(group_id)
     }
 
     fn epoch(&self, group_id: &str) -> Result<u64, Stop> {
@@ -1591,6 +1600,45 @@ pub(super) mod tests {
                 "{change}"
             );
         }
+    }
+
+    /// The commit that overtakes a message puts the group out of sync, and a
+    /// request to come back can still be answered: the message waits.
+    #[tokio::test]
+    async fn a_message_overtaken_as_its_group_falls_out_waits_for_the_return() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let asked = store::resyncs::Resync {
+            live: Some(store::resyncs::Live {
+                epoch: 1,
+                ct: Vec::new(),
+                digest: [0; 32],
+                expires_at: i64::MAX,
+            }),
+            ..Default::default()
+        };
+        node.tx(|tx| store::resyncs::put(tx, &group, &asked))
+            .unwrap();
+        commit_after_each_epoch_read(&node, &group, 1);
+        let commit = lock(&node.outbox.epoch_read).take().unwrap();
+        let weak = Arc::downgrade(&node);
+        *lock(&node.outbox.epoch_read) = Some(Box::new(move || {
+            commit();
+            write(
+                &weak.upgrade().unwrap(),
+                "UPDATE groups SET out_of_sync = 1",
+            );
+        }));
+        {
+            let run = step(&node);
+            tokio::pin!(run);
+            tokio::select! {
+                () = &mut run => {}
+                frame = next(&mut peer) => panic!("sent {frame}"),
+            }
+        }
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));
     }
 
     /// Commits that merge before every seal don't keep the run going for
