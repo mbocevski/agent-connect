@@ -2741,6 +2741,13 @@ def _parse_setting(text: str) -> tuple[str, Any]:
     return name, value
 
 
+def _no_effect(answer: dict[str, Any], name: str) -> str:
+    """What to add to ``name`` if the daemon says that nobody can have it."""
+    if name not in answer.get("no_effect", []):
+        return ""
+    return "  NO EFFECT: this isn't an identity, so it applies to nobody. Remove it."
+
+
 def _print_safety(info: dict[str, Any]) -> None:
     settings = dict(info["settings"])
     senders = settings.pop("senders", {})
@@ -2750,7 +2757,7 @@ def _print_safety(info: dict[str, Any]) -> None:
         mark = "*" if name in overrides else " "
         typer.echo(f"  {mark} {name:<26} {json.dumps(value)}")
     for sender, values in senders.items():
-        typer.echo(f"  for {sender}:")
+        typer.echo(f"  for {clean(sender)}:{_no_effect(info, sender)}")
         for name, value in values.items():
             typer.echo(f"      {name:<24} {json.dumps(value)}")
 
@@ -2792,8 +2799,13 @@ def safety_set(
         info = api.request("POST", f"/v0/groups/{gid}/safety", body)
         if as_json:
             emit_json(info)
-        else:
-            _print_safety(info)
+            return
+        _print_safety(info)
+        for who in info.get("unknown_here", []):
+            typer.echo(
+                f"No member of this group has the identity {clean(who)}: check it for a typo. "
+                "The limits wait for whoever joins with it."
+            )
 
 
 @app.command(
@@ -3142,6 +3154,8 @@ def _print_rule(rule: dict[str, Any], *, as_json: bool = False) -> None:
     )
     if rule["purpose"]:
         _say(f"  purpose  {clean(rule['purpose'])}", as_json=as_json)
+    for who in rule.get("no_effect", []):
+        _say(f"  {clean(who)}{_no_effect(rule, who)}", as_json=as_json)
 
 
 @trust_rule_app.command("list", help=f"List the standing rules. {HUMAN_ONLY_HELP}")
@@ -3208,6 +3222,12 @@ def _commit_rule_moves(
         )
     for note in preview.get("notes", []):
         _say(f"  note  {clean(note)}", as_json=as_json)
+    for who in preview.get("unknown_here", []):
+        _say(
+            f"  note  Nobody here has {clean(who)}: no member of your groups, and nobody who "
+            "asked to be let in. Check it for a typo.",
+            as_json=as_json,
+        )
     if preview["widens"]:
         _say("This lets in more than the rule does now.", as_json=as_json)
     moves = list(preview.get("moves", []))
@@ -3695,7 +3715,8 @@ def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_js
     ]
     path = "/v0/trust/connections/revoke-introduced"
     if not live:
-        # Asked all the same: it voids the introductions not used yet.
+        # Asked all the same: it refuses what is no identity, and voids the
+        # introductions not used yet.
         out = api.request("POST", path, {"introducer": introducer, "expect": []})
         if as_json:
             emit_json(out)
@@ -3861,15 +3882,17 @@ def trust_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     with guard(as_json):
         rule = _pinned_rule(connect(config, human=True))
         pins = [] if rule is None else list(rule["fields"]["entries"])
+        dead = [] if rule is None else rule.get("no_effect", [])
         if as_json:
-            emit_json({"pins": pins})
+            marked = [{**p, "no_effect": True} if p.get("identity") in dead else p for p in pins]
+            emit_json({"pins": marked})
             return
         if not pins:
             typer.echo("Nothing is pinned.")
         for pin in pins:
             who = pin.get("identity") or pin.get("fingerprint")
             label = f"  {clean(pin['label'])}" if pin.get("label") else ""
-            typer.echo(f"{who}{label}")
+            typer.echo(f"{who}{label}{_no_effect(rule or {}, who)}")
         if rule is not None and not rule["enabled"]:
             typer.echo("The pinned rule is disabled: these approve nothing until it is enabled.")
 

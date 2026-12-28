@@ -25,6 +25,7 @@ mod invites;
 pub mod journal;
 pub mod knocks;
 mod listing;
+mod named;
 mod removals;
 mod safety;
 mod send;

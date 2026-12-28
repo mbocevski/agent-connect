@@ -616,6 +616,7 @@ async fn a_cancelled_long_poll_frees_its_place() {
 #[tokio::test]
 async fn the_introduction_routes_check_their_bodies() {
     let (_dir, node, tokens) = node();
+    let me = node.me();
     let router = Router::new(node);
     let post = async |path: &str, body: &str| {
         let request = head(&format!(
@@ -645,10 +646,13 @@ async fn the_introduction_routes_check_their_bodies() {
         let (status, code, _) = post(path, body).await;
         assert_eq!((status, code), (400, Some("bad_request".into())), "{body}");
     }
-    let (status, _, out) = post(revoke, r#"{"introducer": "x", "expect": []}"#).await;
+    let nobodys = r#"{"introducer": "x", "expect": []}"#;
+    assert_eq!(post(revoke, nobodys).await.0, 400, "no identity");
+    let body = serde_json::json!({"introducer": me, "expect": []}).to_string();
+    let (status, _, out) = post(revoke, &body).await;
     assert_eq!(
         (status, out),
-        (200, serde_json::json!({"introducer": "x", "ending": []}))
+        (200, serde_json::json!({"introducer": me, "ending": []}))
     );
 }
 

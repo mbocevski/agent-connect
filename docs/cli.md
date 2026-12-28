@@ -2251,13 +2251,14 @@ There is no group-wide short code: each pair of members compares its own with `a
 
 ### `safety show`
 
-`settings` is what applies (its `senders` holds per-member limits); `overrides` is what this group sets over the `[policy]` defaults.
+`settings` is what applies (its `senders` holds per-member limits); `overrides` is what this group sets over the `[policy]` defaults. `no_effect` names senders whose limits apply to nobody, because no identity can read like that.
 
 ```text
 {
   "group_id": str,
   "settings": object,
-  "overrides": object
+  "overrides": object,
+  "no_effect"?: [str]
 }
 ```
 
@@ -2267,7 +2268,9 @@ There is no group-wide short code: each pair of members compares its own with `a
 {
   "group_id": str,
   "settings": object,
-  "overrides": object
+  "overrides": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2560,7 +2563,9 @@ There is no group-wide short code: each pair of members compares its own with `a
     },
     "profile": str,
     "purpose": str | null,
-    "fields": object
+    "fields": object,
+    "no_effect"?: [str],
+    "unknown_here"?: [str]
   },
   "moved": [{
     "group_id": str,
@@ -2591,7 +2596,9 @@ There is no group-wide short code: each pair of members compares its own with `a
     },
     "profile": str,
     "purpose": str | null,
-    "fields": object
+    "fields": object,
+    "no_effect"?: [str],
+    "unknown_here"?: [str]
   } | null
 }
 ```
@@ -2603,7 +2610,8 @@ There is no group-wide short code: each pair of members compares its own with `a
   "pins": [{
     "identity"?: str,
     "fingerprint"?: str,
-    "label": str | null
+    "label": str | null,
+    "no_effect"?: bool
   }]
 }
 ```
@@ -2660,7 +2668,9 @@ There is no group-wide short code: each pair of members compares its own with `a
     },
     "profile": str,
     "purpose": str | null,
-    "fields": object
+    "fields": object,
+    "no_effect"?: [str],
+    "unknown_here"?: [str]
   }]
 }
 ```
@@ -2682,7 +2692,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2703,7 +2715,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2725,6 +2739,8 @@ There is no group-wide short code: each pair of members compares its own with `a
   "profile": str,
   "purpose": str | null,
   "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str],
   "withdrawal"?: object | null
 }
 ```
@@ -2755,7 +2771,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2776,7 +2794,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2798,6 +2818,8 @@ There is no group-wide short code: each pair of members compares its own with `a
   "profile": str,
   "purpose": str | null,
   "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str],
   "notes": [str]
 }
 ```
@@ -2827,7 +2849,9 @@ There is no group-wide short code: each pair of members compares its own with `a
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 

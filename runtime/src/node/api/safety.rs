@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use super::super::Node;
 use super::super::events::{flags, hidden};
-use super::{ApiError, Caller, Stop, refuse};
+use super::{ApiError, Caller, Stop, named, refuse};
 use crate::inbound::Failure;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
@@ -111,7 +111,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 ))),
             })
         })?;
-        answered(answer)
+        let mut answer = answered(answer)?;
+        let senders = senders(&answer);
+        if !senders.is_empty() {
+            let known = self.api_tx(|tx| named::members(tx, group_id))?;
+            named::say_no_effect(&mut answer, senders.iter().map(String::as_str), &known);
+        }
+        Ok(answer)
     }
 
     /// `POST /v0/groups/{gid}/safety` (`ApiServer._set_safety`,
@@ -154,18 +160,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         self.route(|t| {
             let mut tx = t.lend();
-            let host = SafetyView::new(self, &mut **tx);
-            let answer = safety::update_safety(&host, human, group_id, &changes, sender).map_err(
-                |e| match e {
-                    SafetyError::Refused(e) => Stop::Refused(e),
-                    SafetyError::Failed(failure) => {
-                        Stop::Storage(StorageError::Backend(failure.reason))
-                    }
-                },
-            );
+            let answer = (|| {
+                let known = named::members(&**tx, group_id)?;
+                let before = Value::Object(policy::safety_overrides(&**tx, group_id)?);
+                let host = SafetyView::new(self, &mut **tx);
+                let mut answer = safety::update_safety(&host, human, group_id, &changes, sender)
+                    .map_err(|e| match e {
+                        SafetyError::Refused(e) => Stop::Refused(e),
+                        SafetyError::Failed(failure) => {
+                            Stop::Storage(StorageError::Backend(failure.reason))
+                        }
+                    })?;
+                // What an earlier version stored for no identity can be cleared.
+                let clears = changes.values().all(Value::is_null)
+                    && sender.is_some_and(|s| !before["senders"][s].is_null());
+                if !clears {
+                    named::check(sender, &known, Some("sender"))?;
+                }
+                let senders = senders(&answer);
+                named::say_no_effect(&mut answer, senders.iter().map(String::as_str), &known);
+                if !clears {
+                    named::say_unknown(&mut answer, sender, &known);
+                }
+                Ok(answer)
+            })();
             (answer, None)
         })
     }
+}
+
+/// The senders an answer's overrides hold limits for.
+fn senders(answer: &Json) -> Vec<String> {
+    let overrides = answer.get("overrides").map_or(Value::Null, Value::from);
+    overrides["senders"]
+        .as_object()
+        .map_or_else(Vec::new, |s| s.keys().cloned().collect())
 }
 
 #[cfg(test)]
@@ -330,6 +359,15 @@ mod tests {
                     s[1].as_array().unwrap().iter().map(sql_value).collect();
                 tx.execute(s[0].as_str().unwrap(), &params)?;
             }
+            // Whom the recording sets limits for: no identity could be called
+            // this, so it is taken for a member's only.
+            for group in ["gA", "gB"] {
+                let named = [group, "ac:v0:alice"].map(|s| SqlValue::Text(s.into()));
+                tx.execute(
+                    "INSERT INTO members (group_id, identity) VALUES (?, ?)",
+                    &named,
+                )?;
+            }
             Ok(())
         })
         .unwrap();
@@ -367,6 +405,7 @@ mod tests {
     #[tokio::test]
     async fn a_change_answers_what_the_read_then_shows() {
         let (_dir, node, group) = node();
+        let me = node.me();
         let proof = human_token();
         let human = proof.admit("human token").unwrap();
         let changed = node
@@ -380,7 +419,9 @@ mod tests {
             .update_safety(
                 &human,
                 &group,
-                &body(r#"{"set": {"sender_per_minute": 3}, "sender": "ac:v0:bob"}"#),
+                &body(&format!(
+                    r#"{{"set": {{"sender_per_minute": 3}}, "sender": "{me}"}}"#
+                )),
             )
             .unwrap();
         let read = node
@@ -390,10 +431,7 @@ mod tests {
         assert_ne!(changed, read, "the second change shows");
         let read = Value::from(&read);
         assert_eq!(read["overrides"]["max_message_bytes"], 2048);
-        assert_eq!(
-            read["overrides"]["senders"]["ac:v0:bob"]["sender_per_minute"],
-            3
-        );
+        assert_eq!(read["overrides"]["senders"][&me]["sender_per_minute"], 3);
     }
 
     /// A store that fails after the change was written answers 500 and

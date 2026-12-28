@@ -3620,6 +3620,63 @@ def test_trust_revoke_introduced_by_shows_then_ends_them(fake: Fake) -> None:
     assert fake.posts("/revoke-introduced")[-1] == (True, {"introducer": BOB, "expect": []})
 
 
+def test_revoking_what_is_no_identity_fails(fake: Fake) -> None:
+    refused = ApiClientError(400, "bad_request", "introducer must be a whole identity")
+    fake.routes |= {
+        "GET /v0/trust/connections": {"connections": [CONNECTION]},
+        "POST /v0/trust/connections/revoke-introduced": refused,
+    }
+    out = fake.run("trust", "revoke", "--introduced-by", "bob")
+    assert out.exit_code != 0
+    assert "whole identity" in out.output
+    assert "No live connection" not in out.output
+
+
+def test_names_that_nobody_has_are_shown(fake: Fake) -> None:
+    entries = [{"identity": "ac:v0:old", "label": None}, {"identity": BOB, "label": None}]
+    rule = {**PINNED_RULE, "fields": {"entries": entries}, "no_effect": ["ac:v0:old"]}
+    fake.routes |= {
+        "GET /v0/trust/rules": {"rules": [rule]},
+        "GET /v0/trust/rules/pinned": rule,
+        "POST /v0/trust/rules/preview": {
+            "action": "change",
+            "name": "pinned",
+            "before": PINNED_RULE,
+            "after": PINNED_RULE,
+            "widens": True,
+            "moves": [],
+            "hash": "h1",
+            "notes": [],
+            "unknown_here": [CAROL],
+        },
+        "POST /v0/trust/rules": {**PINNED_RULE, "unknown_here": [CAROL]},
+        f"POST /v0/groups/{GID}/safety": {
+            "group_id": GID,
+            "settings": {"senders": {"bob": {"sender_per_minute": 1}, CAROL: {}}},
+            "overrides": {},
+            "no_effect": ["bob"],
+            "unknown_here": [CAROL],
+        },
+    }
+    listed = fake.run("trust", "list").stdout.splitlines()
+    assert ["NO EFFECT" in line for line in listed] == [True, False]
+    code, data = fake.json("trust", "list")
+    assert (code, conforms(data, SCHEMAS["trust list"])) == (0, True)
+    assert [p.get("no_effect", False) for p in data["pins"]] == [True, False]
+    assert "NO EFFECT" in fake.run("trust", "rule", "list").stdout
+    out = fake.run("trust", "pin", CAROL, "--yes").stdout
+    assert f"Nobody here has {CAROL}" in out
+    code, data = fake.json("trust", "pin", CAROL, "--yes")
+    assert (code, data["rule"]["unknown_here"]) == (0, [CAROL])
+    assert conforms(data, SCHEMAS["trust pin"])
+    args = ("safety", "set", GID[:6], "sender_per_minute=1", "--sender", CAROL)
+    out = fake.run(*args).stdout
+    assert "for bob:  NO EFFECT" in out
+    assert f"No member of this group has the identity {CAROL}" in out
+    code, data = fake.json(*args)
+    assert (code, conforms(data, SCHEMAS["safety set"])) == (0, True)
+
+
 def test_introduction_cli_edges(fake: Fake) -> None:
     preview = {
         "action": "create",

@@ -1491,7 +1491,7 @@ Response:
 
 ### `GET /v0/groups/{gid}/safety`
 
-The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`.
+The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`. `no_effect`, if it is there, names senders whose limits apply to nobody, because no identity can read like that: an earlier version stored them. Clear them with `null`.
 
 Accepts the api token or the human token.
 
@@ -1501,13 +1501,14 @@ Response:
 {
   "group_id": str,
   "settings": object,
-  "overrides": object
+  "overrides": object,
+  "no_effect"?: [str]
 }
 ```
 
 ### `POST /v0/groups/{gid}/safety`
 
-Change the group's safety policy. `set` maps setting names to values; `null` clears the group's override. With `sender`, the changes apply to that member only (limits only). See [safety.md](safety.md#settings).
+Change the group's safety policy. `set` maps setting names to values; `null` clears the group's override. With `sender`, the changes apply to that member only (limits only). It must be a whole identity (`ac:v0:…`), `400 bad_request` otherwise; `unknown_here` names it if no member of this group has it, and the limits then wait for whoever joins with it. See [safety.md](safety.md#settings).
 
 Needs the **human token**.
 
@@ -1526,7 +1527,9 @@ Response:
 {
   "group_id": str,
   "settings": object,
-  "overrides": object
+  "overrides": object,
+  "no_effect"?: [str],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -1639,7 +1642,7 @@ Response:
 
 ### `GET /v0/trust/rules`
 
-The standing rules (ADR-007), with their kinds, caps and fields. Human only, reads too: a rule says whose identity or which domain gets through.
+The standing rules (ADR-007), with their kinds, caps and fields. Human only, reads too: a rule says whose identity or which domain gets through. `no_effect`, if it is there, names those of a rule's identities that nobody can have: an earlier version stored them, and they match nobody.
 
 Needs the **human token**.
 
@@ -1661,7 +1664,8 @@ Response:
     },
     "profile": str,
     "purpose": str | null,
-    "fields": object
+    "fields": object,
+    "no_effect"?: [str]
   }]
 }
 ```
@@ -1689,13 +1693,14 @@ Response:
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "no_effect"?: [str]
 }
 ```
 
 ### `POST /v0/trust/rules/preview`
 
-What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `moves` are the connections other rules made that the `pinned` rule takes over, with when each ends now and the lifetime it gets, and whether its group becomes visible to the main agent (`reveals_group`). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).
+What a change to a rule would do (`action`: `create`, `change` or `enable`), and the `hash` that commits it. Changes nothing. An identity that the change adds must be a whole one that a key can have (`400 bad_request`). `unknown_here` names the identities and fingerprints it adds that nobody here has: no member of a group, and nobody who asked to be let in. A change that widens a rule answers `409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). `moves` are the connections other rules made that the `pinned` rule takes over, with when each ends now and the lifetime it gets, and whether its group becomes visible to the main agent (`reveals_group`). `notes` says what the human should know beyond the fields (for `owner_domain`: what each listed domain sees, and how long a revocation can take to count). A rule with the restricted profile may change that profile's values in `caps.restricted`, each up to its ceiling ([safety.md](safety.md#the-restricted-profile)).
 
 Needs the **human token**.
 
@@ -1731,7 +1736,8 @@ Response:
     "ends_before": int | null,
     "lifetime_after_secs": int | null,
     "reveals_group": bool
-  }]
+  }],
+  "unknown_here"?: [str]
 }
 ```
 
@@ -1773,7 +1779,8 @@ Response:
   },
   "profile": str,
   "purpose": str | null,
-  "fields": object
+  "fields": object,
+  "unknown_here"?: [str]
 }
 ```
 
@@ -2049,7 +2056,7 @@ Response:
 
 ### `POST /v0/trust/connections/revoke-introduced`
 
-End every live connection that `introducer`'s introductions made (ADR-007 Decision 5), as a revoke ends one, and void its pending introductions. `expect` is the groups the human was shown (the connections whose `introducer` it is): `409 stale_preview` if they changed since. Revoking an introducer's own connection leaves these; its answer lists them under `introduced`.
+End every live connection that `introducer`'s introductions made (ADR-007 Decision 5), as a revoke ends one, and void its pending introductions. `introducer` must be a whole identity (`400 bad_request`). `expect` is the groups the human was shown (the connections whose `introducer` it is): `409 stale_preview` if they changed since. Revoking an introducer's own connection leaves these; its answer lists them under `introduced`.
 
 Needs the **human token**.
 

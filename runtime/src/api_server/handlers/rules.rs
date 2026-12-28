@@ -28,6 +28,7 @@ pub(super) const NAMES: &[&str] = &[
 #[cfg(test)]
 pub(super) const VECTORS: &[&str] = &[
     "runtime-api-routes-rules.json",
+    "runtime-api-routes-named.json",
 ];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it

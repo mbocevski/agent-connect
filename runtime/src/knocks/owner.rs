@@ -8,7 +8,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentconnect_core::encoding::{b64, b64_decode};
-use agentconnect_core::identity::parse_identity;
 use agentconnect_core::knock::VerifiedKnock;
 use agentconnect_core::ledger::MemoryLedger;
 use agentconnect_core::rng::Rng;
@@ -33,7 +32,7 @@ use crate::store::Store;
 use crate::store::knocks::{self, KnockRequestRow};
 use crate::store::{doors, inbox, knockers};
 use crate::tokens::Human;
-use crate::trust::{Introduced, OPEN, Request, identity_fingerprint};
+use crate::trust::{Introduced, OPEN, Request, identity_fingerprint, require_identity};
 
 pub(crate) mod add;
 mod approve;
@@ -1316,9 +1315,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         let bad = |why| OwnerError::from(ApiError::new(400, "bad_request", why));
         // In full, as a knock's is compared with it: the key alone, which
         // `identity_fingerprint` takes, would block nobody.
-        if parse_identity(identity).is_err() {
-            return Err(bad(knockers::NOT_AN_IDENTITY));
-        }
+        require_identity(identity, "identity")?;
         if identity == self.host.me() {
             return Err(bad("that is this runtime's own identity"));
         }

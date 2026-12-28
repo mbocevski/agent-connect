@@ -24,10 +24,6 @@ pub const KEPT_SECS: i64 = 90 * DAY;
 /// The most identities kept that aren't blocked.
 pub const MAX_PAUSED: i64 = 4_096;
 
-/// Why something is no identity that can be blocked.
-pub const NOT_AN_IDENTITY: &str = "identity must be a whole identity (ac:v0: and 43 characters), \
-     not a fingerprint or a key alone";
-
 /// What this runtime remembers of an identity that knocked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Knocker {

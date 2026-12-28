@@ -1,0 +1,7 @@
+{
+  "description": "What the local API answers when the human names somebody in a group's limits for one sender, in a standing rule or in a revoke of whom somebody introduced, on a copy of testdata/data-dir with no relay, after the file's setup rows (a member, somebody who once asked to join, and a limit and a pin that an earlier version stored for what can't be an identity): the status and JSON answered. runtime/tests/api_routes_vectors.rs replays them through the router and writes the answer of a case that is new or changed (TESTING.md).",
+  "suites": [
+    "rust"
+  ],
+  "written_by": "runtime/tests/api_routes_vectors.rs"
+}
