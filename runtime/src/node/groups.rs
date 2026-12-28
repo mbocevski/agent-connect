@@ -466,6 +466,10 @@ impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '
         self.stored(|tx| groups::get(tx, group_id))
     }
 
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
+        self.stored(|tx| membership::is_unconfirmed(tx, group_id))
+    }
+
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
         let text: Vec<u8> = self.with_group(group_id, |g, _| g.policy()?.to_json())?;
         pyjson::loads(&text, crate::limits::MAX_DEPTH)

@@ -62,6 +62,10 @@ fn relay_refusal(e: &RelayError) -> GroupError {
     }
 }
 
+/// Refuses a new invite by its group, as it is stored, and by whether that
+/// isn't confirmed after a return.
+pub type Allowed<'a> = dyn Fn(Option<&GroupRow>, bool) -> Result<(), GroupError> + 'a;
+
 /// What creating, revoking and accepting invites ask of the rest of the
 /// runtime, beyond revoking them ([`InviteRevokeHost`]).
 pub trait InviteApiHost: InviteRevokeHost {
@@ -119,17 +123,22 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// inside one, as a rollback would leave a working invite at the relay.
     fn in_transaction(&self) -> bool;
 
+    /// Whether this instance came back to the group, and it isn't confirmed yet
+    /// that it is the real one (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError>;
+
     /// Add an invite created now (`store.add_invite`), unless `allowed` refuses
-    /// its group as it is stored in the same transaction.
+    /// its group as it is stored in the same transaction, and whether that one
+    /// isn't confirmed ([`InviteApiHost::is_unconfirmed`]).
     ///
     /// # Errors
     ///
     /// `allowed`'s refusal, or the store's.
-    fn add_invite(
-        &self,
-        invite: &NewInvite<'_>,
-        allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
-    ) -> Result<(), GroupError>;
+    fn add_invite(&self, invite: &NewInvite<'_>, allowed: &Allowed<'_>) -> Result<(), GroupError>;
 
     /// Forget an invite (`store.delete_invite`).
     ///
@@ -416,7 +425,12 @@ fn no_such_group() -> GroupError {
 
 /// Whether `me` may create an invite for the active `group`; a `replica` one, for
 /// another instance of its own, needs no permission (SPEC 9.2).
-fn takes_invites(group: &GroupRow, replica: bool, me: &str) -> Result<(), GroupError> {
+fn takes_invites(
+    group: &GroupRow,
+    unconfirmed: bool,
+    replica: bool,
+    me: &str,
+) -> Result<(), GroupError> {
     if group.out_of_sync {
         // Its commits can't land, so no one could join through it.
         let reason = group.out_of_sync_reason.as_deref().unwrap_or("None");
@@ -424,6 +438,9 @@ fn takes_invites(group: &GroupRow, replica: bool, me: &str) -> Result<(), GroupE
             "out_of_sync",
             format!("the group is out of sync ({reason}): start a new group"),
         ));
+    }
+    if unconfirmed {
+        return Err(crate::groups::resync_unconfirmed().into());
     }
     if !replica && !may_invite(&Json::from(&group.policy), me) {
         return Err(refused(
@@ -634,7 +651,8 @@ async fn create<H: InviteApiHost + ?Sized>(
     let group = active_group(host, &new.group_id)?;
     check_pinned_only(host, &group, new)?;
     let me = host.me();
-    takes_invites(&group, new.replica, &me)?;
+    let unconfirmed = host.is_unconfirmed(&group.group_id)?;
+    takes_invites(&group, unconfirmed, new.replica, &me)?;
     check_reserve(host, new.max_uses)?;
     let invite = host.new_invite(new.ttl_secs)?;
     let members = host.member_count(&new.group_id)?;
@@ -693,9 +711,14 @@ async fn create<H: InviteApiHost + ?Sized>(
     };
     // A commit since the check above closed the invites that it found, and this
     // one would stay open.
-    host.add_invite(&row, &|group| {
+    host.add_invite(&row, &|group, unconfirmed| {
         let group = group.filter(|g| g.status == "active");
-        takes_invites(group.ok_or_else(no_such_group)?, new.replica, &me)
+        takes_invites(
+            group.ok_or_else(no_such_group)?,
+            unconfirmed,
+            new.replica,
+            &me,
+        )
     })?;
     host.put_secret(&format!("invite/{invite_id}"), invite.secret().secret())?;
     // The relay and the caller hear of an invite only once its secret can't

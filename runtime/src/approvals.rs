@@ -310,6 +310,10 @@ fn approved(
             let msg = "the request didn't come from the mailbox it names";
             return Ok(Err(refuse("expired", msg)));
         }
+        if store::membership::is_unconfirmed(&*tx, &approval.group_id)? {
+            // The request stays: it can be approved once the group is confirmed.
+            return Ok(Err(crate::groups::resync_unconfirmed().into()));
+        }
         let now = h.now();
         if join_request_lapsed(&*tx, now, &approval)? {
             invites::set_approval_status(tx, request_id, "expired")?;
