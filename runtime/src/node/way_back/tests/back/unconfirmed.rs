@@ -793,7 +793,7 @@ async fn a_failed_return_that_cant_be_recorded_is_tried_again() {
     let unconfirmed = "SELECT COUNT(*) FROM kv WHERE key LIKE 'unconfirmed/%'";
     for revoked_before in [true, false] {
         let mut w = trip();
-        let (cat, welcome) = w.answered_without_cat();
+        let (cat, welcome, _) = w.answered_without_cat();
         if revoked_before {
             w.revokes(&cat, false);
         }
