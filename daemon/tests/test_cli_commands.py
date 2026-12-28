@@ -1936,6 +1936,32 @@ def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
     assert "The removal goes first" in lines[2]
 
 
+def test_events_say_what_became_of_the_way_back(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "resync_requested", {"since": 0})
+    assert "asked the members for a way back" in lines[1]
+    data = {"since": 0, "owner": False, "reason": "no_answer", "members": []}
+    said = {}
+    for reason in ("no_answer", "given_up", "not_member", "old_member", "no_room", "other"):
+        lines, _ = shown_event(fake, "resync_unanswered", {**data, "reason": reason})
+        said[reason] = " ".join(lines[1:])
+    assert "It keeps asking" in said["no_answer"]
+    assert "has stopped asking" in said["given_up"]
+    # Out of the group already, by the relay: nobody has to remove it first.
+    assert "remove this device" not in said["not_member"]
+    assert "A new invite" in said["not_member"]
+    for reason in ("no_answer", "given_up", "old_member", "no_room", "other"):
+        assert "remove this device from the group" in said[reason]
+    # Nobody but the owner's other devices can remove an owner's.
+    owner = {**data, "owner": True, "reason": "given_up"}
+    lines, _ = shown_event(fake, "resync_unanswered", owner)
+    assert "start a new group" in lines[2]
+    assert not any("admin" in line for line in lines)
+    old = {**data, "reason": "old_member", "members": ["ac:v0:bob", "ac:v0:\x1b[31m"]}
+    lines, _ = shown_event(fake, "resync_unanswered", old)
+    assert lines[2].strip().startswith("Ask them to update first: ac:v0:bob, ")
+    assert "\x1b" not in lines[2]
+
+
 def test_events_say_that_a_connection_goes_on(fake: Fake) -> None:
     lines, _ = shown_event(fake, "auto_connection_resumed", {"held": False})
     assert "had not ended after all" in lines[1]

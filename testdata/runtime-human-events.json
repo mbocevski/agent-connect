@@ -24,6 +24,8 @@
     "queue_unserved",
     "removal_failed",
     "repeated_violations",
+    "resync_requested",
+    "resync_unanswered",
     "sas_aborted",
     "sas_code",
     "sas_paired",

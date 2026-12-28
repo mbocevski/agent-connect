@@ -47,6 +47,7 @@ pub const GROUP_KEYS: [&str; 28] = [
     CONFIRMED_AT,
     REMOVAL_FIRST,
     ENDED_BY_WORD,
+    super::asking::ASKING,
 ];
 
 /// The `kv` key of a group that this instance came back to by re-sync and that
@@ -377,7 +378,9 @@ pub(crate) const TABLES_DROPPED_ON_RETURN: [&str; 7] = [
 ];
 
 /// Those of [`GROUP_KEYS`] that a return drops, as [`TABLES_DROPPED_ON_RETURN`].
-pub(crate) const KEYS_DROPPED_ON_RETURN: [&str; 9] = [
+pub(crate) const KEYS_DROPPED_ON_RETURN: [&str; 10] = [
+    // The way back that was asked for is found.
+    super::asking::ASKING,
     // Who followed this instance's last commit, and how that went.
     "fork-watch",
     "no-winner",

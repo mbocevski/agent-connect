@@ -47,8 +47,8 @@ use crate::retention::{self, Forgetting, Trimmed, Trimming};
 use crate::store::held_times::Ran;
 use crate::store::trusted::Trusted;
 use crate::store::{
-    attempts, clocks, events, held_times, inbox, invites, kv, leaves, open_times, policy, running,
-    savepoint, settled, trusted,
+    asking, attempts, clocks, events, held_times, inbox, invites, kv, leaves, open_times, policy,
+    running, savepoint, settled, trusted,
 };
 use crate::violations::{self, Purging};
 
@@ -424,6 +424,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 unsaved: if stored { 0 } else { unsaved },
             };
             leaves::pass(tx, secs)?;
+            asking::pass(tx, secs)?;
             clocks::pass(tx, secs)?;
             let stored = match last {
                 Some(c) => Some((c.trusted, c.saved)),

@@ -309,9 +309,51 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return _still_held(data)
     if kind == "changes_unseen":
         return _unseen(data)
-    if kind in ("change_waiting", "messages_waiting", "group_unconfirmed"):
+    if kind in _WAITS:
         return _waiting(kind, data)
     return _AFTER_ALL.get(str(kind), [])
+
+
+# Why a way back that was asked for doesn't come, by `reason`.
+_NO_WAY_BACK = {
+    "no_answer": "No member has let this device back in for a day. It keeps asking, and comes "
+    "back as soon as one does. Messages to the group wait until then.",
+    "given_up": "No member has let this device back in for 30 days. It has stopped asking, and "
+    "the messages that waited were not sent.",
+    "not_member": "The relay says that this device isn't in the group any more. The messages "
+    "that waited were not sent.",
+    "old_member": "This device can't ask for a way back: a member's version is too old for "
+    "it. The messages that waited were not sent.",
+    "no_room": "This device can't ask for a way back any more: it has changed its key too "
+    "often since the others last confirmed it. The messages that waited were not sent.",
+    "not_possible": "This device can't ask for a way back. The messages that waited were not sent.",
+}
+
+
+def _asking(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind == "resync_requested":
+        return [
+            "This device lost track of the group and asked the members for a way back. Messages "
+            "to the group wait until one of them lets it in again. You don't have to do anything."
+        ]
+    reason = data.get("reason")
+    lines = [_NO_WAY_BACK.get(str(reason), _NO_WAY_BACK["not_possible"])]
+    members = data.get("members")
+    if reason == "old_member" and isinstance(members, list) and members:
+        lines.append(f"Ask them to update first: {', '.join(clean(m) for m in members)}.")
+    if reason == "not_member":
+        lines.append("A new invite from a member you trust brings it back.")
+    elif data.get("owner") is True:
+        lines.append(
+            "You own this group, so only another device of yours can remove this one and invite "
+            "it again. Without one, start a new group."
+        )
+    else:
+        lines.append(
+            "Another way back: ask an admin you trust to remove this device from the group and "
+            "to send you a new invite."
+        )
+    return lines
 
 
 def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
@@ -343,7 +385,13 @@ def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+_ASKING = ("resync_requested", "resync_unanswered")
+_WAITS = ("change_waiting", "messages_waiting", "group_unconfirmed", *_ASKING)
+
+
 def _waiting(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind in _ASKING:
+        return _asking(kind, data)
     if kind == "group_unconfirmed":
         return _unconfirmed(data)
     if kind == "messages_waiting" and data.get("reason") == "removal_first":

@@ -12,6 +12,7 @@ use crate::node::outbox::tests::{Memory, held_since_now, next, query, say, write
 use crate::node::test_support::node_with;
 use crate::platform::{FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError};
 
+mod asking;
 mod back;
 
 type Incoming = tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>;
@@ -319,7 +320,7 @@ async fn a_group_that_cant_answer_isnt_asked() {
         w.pass(&mut peer, true, accepted).await,
         (Some(24 * HOUR), None)
     );
-    assert_eq!(*events.lock().unwrap(), ["resync_not_possible"]);
+    assert_eq!(*events.lock().unwrap(), ["resync_not_possible", "event"]);
     assert_eq!(w.rows(), 0);
 }
 

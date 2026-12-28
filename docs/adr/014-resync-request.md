@@ -880,11 +880,19 @@ neither among those that are kept nor among those that are dropped.
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_waits` | They own the group and `succession` is set: nobody can come back until they change something |
-| | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
+| | `resync_unanswered` | After 24 hours: no answer, with the other ways back. At once if the relay says that this instance isn't in the group any more, or if no request can be made. And after 30 days, when it [stops asking](#when-it-stops-asking) |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
 | Every other member's human | `member_resynced` | Whose instance came back, its role, who answered, and that it shows as not verified ([text](#what-member_resynced-says)) |
 | | `resync_repeated` | An instance came back 3 times in a day and asks again; it isn't answered |
 | The human of an instance that was replaced and didn't ask | `instance_replaced` | Someone else holds this instance's keys |
+
+#### When it stops asking
+
+After 30 days the instance makes no more requests, and what waited for the way back
+fails. Only the time in which the runtime runs counts, so a device that was off for
+a month still asks. The count outlasts a restart, and nothing that the relay says
+begins it again: otherwise a relay could keep an agent waiting for good. Only its
+human can have it ask again, or a new invite brings it back.
 
 #### What `member_resynced` says
 
