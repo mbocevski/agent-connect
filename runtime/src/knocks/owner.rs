@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::identity::parse_identity;
 use agentconnect_core::knock::VerifiedKnock;
 use agentconnect_core::ledger::MemoryLedger;
 use agentconnect_core::rng::Rng;
@@ -1295,7 +1296,8 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
 
     /// **Human-only.** Block `identity`: its knocks are dropped from now on, no
     /// standing rule approves it, and the ones that wait are rejected, as
-    /// [`Self::reject`] does it. The groups shared with it stay, and are
+    /// [`Self::reject`] does it. Its approvals that aren't carried out yet are
+    /// withdrawn, the human's own too. The groups shared with it stay, and are
     /// answered.
     ///
     /// ```compile_fail,E0061
@@ -1312,26 +1314,41 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// the store's.
     pub fn block(&self, _human: &Human<'_>, identity: &str) -> Result<Json, OwnerError> {
         let bad = |why| OwnerError::from(ApiError::new(400, "bad_request", why));
-        if identity_fingerprint(identity).is_err() {
-            return Err(bad("identity isn't an ac:v0 identity"));
+        // In full, as a knock's is compared with it: the key alone, which
+        // `identity_fingerprint` takes, would block nobody.
+        if parse_identity(identity).is_err() {
+            return Err(bad(knockers::NOT_AN_IDENTITY));
         }
         if identity == self.host.me() {
             return Err(bad("that is this runtime's own identity"));
         }
-        let (rejected, groups) = in_tx(&self.host, |tx, batch| {
+        let (rejected, withdrawn, groups) = in_tx(&self.host, |tx, batch| {
             knockers::block(tx, identity, self.host.now())?;
             let mut rejected = 0;
-            for row in knocks::in_states(tx, &UNDECIDED)? {
-                if row.identity == identity {
+            let mut withdrawn = crate::approvals::withdraw_of(tx, identity, self.host.now())?;
+            // By id: a row of somebody else that can't be read stops no block.
+            for id in knocks::ids_in_states(tx, &["pending", "auto", "checking", "approving"])? {
+                if knocks::knocker_of(tx, &id)?.as_deref() != Some(identity) {
+                    continue;
+                }
+                let row = match knocks::get(tx, &id) {
+                    Err(StorageError::Corrupt(_)) => None,
+                    row => row?.filter(|r| r.status != "approving"),
+                };
+                if let Some(row) = row {
                     self.decide_in(tx, batch, &row, "rejected", "knock_rejected")?;
                     rejected += 1;
+                } else {
+                    add_failed(&self.host, tx, &id, "blocked")?;
+                    withdrawn += 1;
                 }
             }
-            Ok((rejected, approve::shared(tx, identity)?))
+            Ok((rejected, withdrawn, approve::shared(tx, identity)?))
         })?;
         Ok(obj(vec![
             ("identity", s(identity)),
             ("rejected", n(rejected)),
+            ("withdrawn", n(withdrawn)),
             (
                 "groups",
                 Json::Array(groups.iter().map(|g| s(&g.group_id)).collect()),

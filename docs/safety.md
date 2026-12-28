@@ -988,8 +988,11 @@ policy treats it more strictly than a message:
   it forgets those that only lapsed first.
 - **You can block an identity.** `agentconnect trust block <identity>` drops its
   knocks until `agentconnect trust unblock <identity>`, and rejects those that
-  wait. No standing rule approves a blocked identity: its request to join
-  through an invite waits for you. Groups that you share with it already stay,
+  wait. An approval that isn't carried out yet is withdrawn, your own too: a
+  knock's fails (`knock_approval_failed`, code `blocked`), a join's expires. If
+  the Add was on its way already, the member is removed again. Neither a standing rule nor `policy.auto_approve` approves a blocked
+  identity: its request to join through an invite waits for you. Nor does the
+  introductions rule let in whom a blocked identity introduces. Groups that you share with it already stay,
   and the command lists them: `agentconnect remove` takes it out.
   `agentconnect trust blocked` lists who is blocked or paused. All three need
   the human token. A stranger can make a new identity at no cost, so a block

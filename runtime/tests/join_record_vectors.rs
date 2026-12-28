@@ -316,6 +316,11 @@ impl RecordHost for Host<'_> {
         Ok(answer)
     }
 
+    /// Not in the vectors: the Python had no blocks.
+    fn blocked(&self, _: &dyn Tx, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     /// Not in the vectors: the Python doesn't ask.
     fn listed(&self, _: &dyn Tx, _: &str, _: &str) -> Result<bool, GroupError> {
         Ok(false)

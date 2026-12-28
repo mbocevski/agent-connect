@@ -1603,13 +1603,14 @@
     "method": "POST",
     "path": "/v0/trust/blocks",
     "handler": "_block",
-    "summary": "Block an identity: its knocks are dropped from now on, those that wait are rejected (`rejected` says how many), and no standing rule approves it, for a join either. Such a join waits for you. The groups you share with it stay: `groups` lists them.",
+    "summary": "Block an identity: its knocks are dropped from now on, those that wait are rejected (`rejected` says how many), its approvals that aren't carried out yet are withdrawn, yours too (`withdrawn`), and neither a standing rule nor `policy.auto_approve` approves it: its request to join waits for you. An introduction by it approves nobody. The groups you share with it stay: `groups` lists them.",
     "request": {
       "identity": "str"
     },
     "response": {
       "identity": "str",
       "rejected": "int",
+      "withdrawn": "int",
       "groups": [
         "str"
       ]
@@ -1622,7 +1623,7 @@
     "method": "DELETE",
     "path": "/v0/trust/blocks/{identity}",
     "handler": "_unblock",
-    "summary": "End the block and the pause of an identity, and forget how many of its knocks were rejected or lapsed. `404 not_found` if there is nothing to end or forget.",
+    "summary": "End the block and the pause of an identity, and forget how many of its knocks were rejected or lapsed. `404 not_found` if there is nothing to end or forget. Both routes take the whole identity (`ac:v0:…`), not a fingerprint.",
     "request": null,
     "response": {
       "identity": "str"

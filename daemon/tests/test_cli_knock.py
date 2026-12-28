@@ -494,7 +494,7 @@ def test_an_approval_says_how_earlier_knocks_ended(fake: Fake) -> None:
 
 
 def test_a_block_names_the_groups_that_stay(fake: Fake) -> None:
-    done = {"identity": "ac:v0:bob", "rejected": 1, "groups": [GID]}
+    done = {"identity": "ac:v0:bob", "rejected": 1, "withdrawn": 2, "groups": [GID]}
     fake.routes["POST /v0/trust/blocks"] = done
     code, data = fake.json("trust", "block", "ac:v0:bob")
     assert (code, data) == (0, done)
@@ -502,8 +502,9 @@ def test_a_block_names_the_groups_that_stay(fake: Fake) -> None:
     assert fake.calls[-1] == (True, "POST /v0/trust/blocks", {"identity": "ac:v0:bob"})
     said = fake.run("trust", "block", "ac:v0:bob").stdout
     assert "Rejected 1 of its knocks" in said
+    assert "Withdrew 2 approvals" in said
     assert f"agentconnect remove {GID} ac:v0:bob" in said
-    fake.routes["POST /v0/trust/blocks"] = {**done, "rejected": 0, "groups": []}
+    fake.routes["POST /v0/trust/blocks"] = {**done, "rejected": 0, "withdrawn": 0, "groups": []}
     said = fake.run("trust", "block", "ac:v0:bob").stdout
     assert said.strip() == "Blocked ac:v0:bob."
 

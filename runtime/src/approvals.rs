@@ -580,6 +580,31 @@ pub(crate) fn end_requests_of(
     Ok(())
 }
 
+/// Withdraw the approved joins of `identity` whose Add isn't in yet, whoever
+/// approved them; how many. Each approval expires, which gives its use of the
+/// invite back, and a rule's connection ends. An Add that is on its way is
+/// undone once it lands ([`join_withdrawn`]).
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn withdraw_of(tx: &mut dyn Tx, identity: &str, now: i64) -> Result<i64, StorageError> {
+    let mut withdrawn = 0;
+    for a in invites::approvals(&*tx, "approving")? {
+        if a.identity != identity {
+            continue;
+        }
+        invites::set_approval_status(tx, &a.request_id, "expired")?;
+        let auto = store::trust::autos(&*tx, &a.group_id)?.remove(identity);
+        if auto.is_some_and(|c| c.request_id == a.request_id && c.ended_at.is_none()) {
+            store::trust::end_auto(tx, &a.group_id, identity, now)?;
+        }
+        outbox::fail_queued_add(tx, &a.request_id)?;
+        withdrawn += 1;
+    }
+    Ok(withdrawn)
+}
+
 /// Whether the Add of an approved request isn't waiting to be built any
 /// more: its queued row has the commit, or is gone.
 fn built(tx: &dyn Tx, approval: &Approval) -> Result<bool, StorageError> {

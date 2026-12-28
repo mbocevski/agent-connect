@@ -88,6 +88,13 @@ pub trait RecordHost: ApproveHost {
     /// The store's.
     fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError>;
 
+    /// Whether the human blocks `identity` (`knockers::blocked`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn blocked(&self, tx: &dyn Tx, identity: &str) -> Result<bool, GroupError>;
+
     /// The group, as stored.
     ///
     /// # Errors
@@ -474,6 +481,7 @@ fn body<H: RecordHost + ?Sized>(
         && holds.is_none()
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only
+        && !host.blocked(tx, &verified.identity)?
     {
         // Joins only. In this transaction, so a failure can't leave the
         // approval pending until it lapses.

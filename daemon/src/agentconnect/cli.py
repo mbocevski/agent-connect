@@ -3867,9 +3867,10 @@ def trust_list(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     "block",
     cls=IdArgsCommand,
     help="Block an identity (the `identity` line of its knock in `agentconnect approvals`): "
-    "its knocks are dropped from now on, those that wait are rejected, and no standing rule "
-    "approves it. A request to join through an invite waits for you. Groups you share with it "
-    f"already stay: remove it there with `agentconnect remove`. {HUMAN_ONLY_HELP}",
+    "its knocks are dropped from now on, those that wait are rejected, and approvals that "
+    "aren't carried out yet are withdrawn, yours too. No standing rule and no setting approves "
+    "it: a request to join through an invite waits for you. Groups you "
+    f"share with it already stay: remove it there with `agentconnect remove`. {HUMAN_ONLY_HELP}",
 )
 def trust_block(
     identity: Annotated[str, typer.Argument(help="An identity (ac:v0:...).")],
@@ -3885,6 +3886,8 @@ def trust_block(
         typer.echo(f"Blocked {out['identity']}.")
         if out["rejected"]:
             typer.echo(f"Rejected {out['rejected']} of its knocks that waited.")
+        if out["withdrawn"]:
+            typer.echo(f"Withdrew {out['withdrawn']} approvals that weren't carried out yet.")
         if out["groups"]:
             typer.echo("It is still in these groups with you:")
             for group_id in out["groups"]:

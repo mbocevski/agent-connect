@@ -851,6 +851,20 @@ impl World {
         self.node.unblock(&by, identity).unwrap();
     }
 
+    /// Whether the rule behind the one knock still approves it.
+    fn stands(&self) -> bool {
+        let owner = OwnerKnocks::new(NodeKnockHost::new(&self.node).unwrap()).unwrap();
+        let id = self.knocks("request_id").remove(0);
+        let databases = self.node.databases().unwrap();
+        databases
+            .store()
+            .transaction(|tx| {
+                let row = crate::store::knocks::get(tx, &id)?.unwrap();
+                owner.rule_stands(tx, &row)
+            })
+            .unwrap()
+    }
+
     /// The one knock that waits, as the human's list shows it.
     fn waiting(&self) -> Value {
         let proof = human();
@@ -1014,33 +1028,6 @@ async fn a_block_has_no_end_and_no_rule_gets_past_it() {
     assert_eq!(ended[0], ended[1]);
 }
 
-/// A rule's approval that is on its way when the human blocks the knocker isn't
-/// carried out.
-#[tokio::test]
-async fn a_block_stops_a_rules_approval_on_its_way() {
-    let w = world(&["alice"]);
-    let bob = w.knocker("bob");
-    w.pinned("friends", 5, &[&bob.identity]);
-    w.knock(&w.doors[0], &bob, None).await;
-    assert_eq!(w.knocks("status"), ["approving"]);
-    let host = NodeKnockHost::new(&w.node).unwrap();
-    let owner = OwnerKnocks::new(host).unwrap();
-    let stands = |w: &World| {
-        let store = w.node.databases().unwrap();
-        let id = w.knocks("request_id").remove(0);
-        store
-            .store()
-            .transaction(|tx| {
-                let row = crate::store::knocks::get(tx, &id)?.unwrap();
-                owner.rule_stands(tx, &row)
-            })
-            .unwrap()
-    };
-    assert!(stands(&w));
-    w.block(&bob.identity);
-    assert!(!stands(&w));
-}
-
 /// What a knocker, the relay and the agent see of a knock that is dropped for a
 /// pause or a block is what they see of any other dropped one.
 #[tokio::test]
@@ -1084,16 +1071,97 @@ async fn a_paused_or_blocked_knock_looks_like_any_other_dropped_one() {
     assert_eq!(after[0], after[2]);
 }
 
-/// Only an identity can be blocked, and not one's own.
+/// Only an identity as `status` shows it can be blocked, and not one's own. The
+/// key alone would be taken for one that never knocks.
 #[tokio::test]
 async fn what_isnt_a_strangers_identity_cant_be_blocked() {
     let w = world(&["alice"]);
+    let bob = w.knocker("bob").identity;
     let proof = human();
     let by = proof.admit("human token").unwrap();
-    for who in ["", "bob", &w.node.me()] {
+    let me = w.node.me();
+    let key = |id: &str| id.strip_prefix("ac:v0:").unwrap().to_owned();
+    let fingerprint = crate::trust::identity_fingerprint(&bob).unwrap();
+    for who in ["", "bob", &me, &key(&me), &key(&bob), &fingerprint] {
         let refused = w.node.block(&by, who).unwrap_err();
-        assert_eq!((refused.status, &*refused.code), (400, "bad_request"));
+        assert_eq!(
+            (refused.status, &*refused.code),
+            (400, "bad_request"),
+            "{who}"
+        );
     }
-    let nobody = w.node.unblock(&by, &w.knocker("bob").identity);
+    assert_eq!(w.blocks(), json!([]));
+    let nobody = w.node.unblock(&by, &bob);
     assert_eq!(nobody.unwrap_err().code, "not_found");
+    w.block(&bob);
+    let refused = w.node.unblock(&by, &key(&bob)).unwrap_err();
+    assert_eq!(refused.code, "bad_request");
+    assert_eq!(w.blocks()[0]["identity"], *bob);
+}
+
+/// An introduction by somebody the human blocks approves nobody, nor does it
+/// keep up an approval on its way.
+#[tokio::test]
+async fn a_blocked_introducers_word_counts_for_nothing() {
+    for (blocked, late) in [(false, false), (true, false), (true, true)] {
+        let w = world(&["alice"]);
+        let carol = w.knocker("carol");
+        let introducer = w.knocker("peer").identity;
+        let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
+        let instance = peer_instances(&w, &introducer, &blob, true);
+        let fields = json!({"from": [introducer], "require_verified": true, "accept_agent": false});
+        w.rule("intros", "introductions", 10, &fields);
+        introduced(&w, &introducer, &instance, &carol.identity, &blob);
+        if blocked && !late {
+            w.block(&introducer);
+        }
+        w.knock(&w.doors[0], &carol, None).await;
+        let status = if blocked && !late {
+            "pending"
+        } else {
+            "approving"
+        };
+        assert_eq!(w.knocks("status"), [status], "{blocked} {late}");
+        if status == "approving" {
+            assert!(w.stands());
+        }
+        if late {
+            w.block(&introducer);
+            assert!(!w.stands());
+        }
+    }
+}
+
+/// A block also ends an approval whose Add is still on its way, the human's own
+/// as a rule's: the group is gone, and the answer says that there was one.
+#[tokio::test]
+async fn a_block_withdraws_an_approval_on_its_way() {
+    for by_rule in [false, true] {
+        let w = world(&["alice"]);
+        let (bob, carol) = (w.knocker("bob"), w.knocker("carol"));
+        if by_rule {
+            w.pinned("friends", 5, &[&bob.identity]);
+        }
+        w.knock(&w.doors[0], &bob, None).await;
+        if !by_rule {
+            let id = w.waiting()["request_id"].as_str().unwrap().to_owned();
+            let proof = human();
+            let by = proof.admit("human token").unwrap();
+            w.node.approve(&by, &id, None).unwrap();
+        }
+        assert_eq!(w.knocks("status"), ["approving"]);
+        w.block(&carol.identity);
+        assert_eq!(w.knocks("status"), ["approving"], "somebody else's block");
+        let done = w.block(&bob.identity);
+        let of = |key: &str| done[key].clone();
+        assert_eq!((of("rejected"), of("withdrawn")), (json!(0), json!(1)));
+        assert_eq!(of("groups"), json!([]), "{by_rule}");
+        assert_eq!(w.knocks("status"), ["failed"]);
+        let told: Value = serde_json::from_str(&w.events("knock_approval_failed")[0]).unwrap();
+        assert_eq!(told["code"], "blocked");
+        w.pass().await;
+        assert_eq!(w.knocks("status"), ["failed"]);
+        let live = "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL";
+        assert_eq!(w.rows(live), [[SqlValue::Integer(0)]]);
+    }
 }

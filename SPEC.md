@@ -975,8 +975,8 @@ this order:
    dropped. Local policy (§10.6) may only tighten these limits. It MAY drop
    the knocks of an identity for a while after the human rejected one or
    one lapsed, and those of an identity that the human blocks. A block is
-   set and ended only through a human-only surface, and no standing rule
-   approves an identity while it is blocked.
+   set and ended only through a human-only surface. While it lasts, nothing
+   but the human approves that identity, for a join (§6.2) either.
 8. Apply the owner's standing rules, if any (§6.6.4). Otherwise, queue a
    **human** approval. It shows the listing name, the knocker's display
    name and note as unverified text, the knocker's fingerprint (§2), and

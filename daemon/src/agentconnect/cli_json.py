@@ -500,7 +500,12 @@ SCHEMAS: dict[str, Any] = {
     "trust pin": {"rule": RULE, "moved": [MOVE]},
     "trust unpin": {"rule": Opt(RULE)},
     "trust list": {"pins": [PIN]},
-    "trust block": {"identity": "str", "rejected": "int", "groups": ["str"]},
+    "trust block": {
+        "identity": "str",
+        "rejected": "int",
+        "withdrawn": "int",
+        "groups": ["str"],
+    },
     "trust unblock": {"identity": "str"},
     "trust blocked": {
         "blocks": [
