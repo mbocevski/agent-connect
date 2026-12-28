@@ -11,6 +11,7 @@ from typing import Any
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import WAIT, Node
+from agentconnect_harness.waits import limit_running
 
 
 async def stored(node: Node, *tables: str) -> dict[str, list[dict[str, Any]]]:
@@ -29,7 +30,7 @@ async def kept_until(
     started again to go on, and runs longer each time, so the stop can't cut
     the same work off for ever. The node is left stopped."""
     runs = 0.01
-    async with asyncio.timeout(WAIT):
+    async with limit_running(WAIT):
         while not predicate(kept := await stored(node, *tables)):
             await node.start()
             await asyncio.sleep(runs)

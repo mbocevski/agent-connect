@@ -24,6 +24,7 @@ from agentconnect_harness.cluster import (
     on_the_store,
 )
 from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.waits import limit_running, limited
 
 Advance = Callable[..., Awaitable[None]]
 
@@ -53,7 +54,7 @@ async def until(predicate: Callable[[], bool]) -> None:
         while not predicate():  # noqa: ASYNC110 - nothing to wait on after a crash
             await asyncio.sleep(0.001)
 
-    await asyncio.wait_for(loop(), WAIT)
+    await limited(loop(), WAIT)
 
 
 async def members(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node], str]:
@@ -82,7 +83,7 @@ async def cut_off(node: Node, point: str) -> int:
     it stored untold; how many the agent had heard before."""
     await until(lambda: fired(node, point))
     await node.stop()
-    await asyncio.wait_for(node.proxy.wait_no_sessions(), WAIT)
+    await limited(node.proxy.wait_no_sessions(), WAIT)
     on_the_store(node, "UPDATE events SET notified = 0")
     heard = len(node.adapter.events)
     await node.start()
@@ -150,7 +151,7 @@ async def retried(node: Node, advance: Advance, done: Callable[[], bool]) -> Non
     wait for an answer, whose deadline is on the same clock: it gets
     :data:`QUIET` seconds before each advance (harness/CONTRACT.md)."""
     loop = asyncio.get_running_loop()
-    async with asyncio.timeout(WAIT):
+    async with limit_running(WAIT):
         while not done():
             settled = loop.time() + QUIET
             while not done() and loop.time() < settled:  # noqa: ASYNC110 - any state

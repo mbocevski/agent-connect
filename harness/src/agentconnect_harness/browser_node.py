@@ -23,6 +23,7 @@ from typing import Any, override
 import agentconnect.runtime  # noqa: F401 - before the adapters' module: they import each other
 from agentconnect_harness.binaries import REPO
 from agentconnect_harness.rust_node import OK, RustNode, _wait, delivery_of
+from agentconnect_harness.waits import limited
 
 #: The directory of runtime-wasm's bindings for Node, built with the
 #: ``testing`` feature: ``scripts/wasm.sh`` builds them and sets it.
@@ -107,7 +108,7 @@ class BrowserNode(RustNode):
     async def _answered(self, asked: int) -> None:
         assert self._process is not None  # noqa: S101
         assert self._process.stdout is not None  # noqa: S101
-        line = await asyncio.wait_for(self._process.stdout.readline(), _wait())
+        line = await limited(self._process.stdout.readline(), _wait())
         answer = json.loads(line) if line else {"error": "its process ended"}
         if answer != {"id": asked, "ok": True}:
             msg = f"browser member {self.name}: {answer.get('error', answer)}"
@@ -130,7 +131,7 @@ class BrowserNode(RustNode):
             if recording is not None:
                 # Its call ends with the node. Waited for, not cancelled: an
                 # ack that went through is still to be recorded.
-                await asyncio.wait_for(recording, _wait())
+                await limited(recording, _wait())
         finally:
             if recording is not None:
                 recording.cancel()

@@ -4,7 +4,6 @@ one that a well-behaved node wouldn't send."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 from typing import Any
@@ -13,6 +12,7 @@ from websockets.asyncio.client import connect
 
 import agentconnect_core as ac
 from agentconnect_harness.relay import RelayProcess
+from agentconnect_harness.waits import limit_running
 
 # Real seconds the relay may take to connect and answer.
 ANSWER_WITHIN = 10.0
@@ -30,7 +30,7 @@ async def relay_request(
     the mailbox meanwhile is left unacknowledged, so it stays queued there."""
     msg_id = (frame.get("env") or frame)["msg_id"]
     async with (
-        asyncio.timeout(ANSWER_WITHIN),
+        limit_running(ANSWER_WITHIN),
         connect(f"{relay.ws_url}/v0/ws", compression=None, proxy=None) as ws,
     ):
         nonce = json.loads(await ws.recv())["nonce"]

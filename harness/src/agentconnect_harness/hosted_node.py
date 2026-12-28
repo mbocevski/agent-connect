@@ -24,6 +24,7 @@ from agentconnect.sockets import bind_path
 from agentconnect.tasks import cancel_and_wait
 from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.rust_node import RustNode, _wait
+from agentconnect_harness.waits import limited
 from agentconnect_sdk import AgentConnect
 from agentconnect_sdk.embedded import EmbeddedHost
 
@@ -60,7 +61,7 @@ class HostedNode(RustNode):
         """Start again with the local API on a free loopback port, over TLS
         (``config.api_tcp_port``), as the host reads it from its config."""
         await self.stop()
-        await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
+        await limited(self.proxy.wait_no_sessions(), _wait())
 
         async def start(port: int) -> None:
             self.config = self.config.with_overrides(api_tcp_port=port)
@@ -133,7 +134,7 @@ class HostedNode(RustNode):
         self.sdk, self.runtime = sdk, runtime
         ready = asyncio.Event()
         self._serving = asyncio.ensure_future(sdk.serve(ready=ready))
-        await asyncio.wait_for(ready.wait(), _wait())
+        await limited(ready.wait(), _wait())
 
     async def _stop_serving(self) -> None:
         if self._serving is not None:
@@ -157,7 +158,7 @@ class HostedNode(RustNode):
     async def restart(self) -> None:
         """Stop without any flush and start again on the same state."""
         await self.stop()
-        await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
+        await limited(self.proxy.wait_no_sessions(), _wait())
         await self.start()
 
 
