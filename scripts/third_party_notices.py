@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Write the licence texts of the third-party code compiled into a crate.
 
-usage: third_party_notices.py <package> <target> <records.toml> <out-file>
+usage: third_party_notices.py <package>[,<package>] <target> <records.toml> <out-file>
 
 Covered are the crates that `cargo tree` lists for the workspace's package on
 the target, in the versions of Cargo.lock, C code that a crate brings, and
-Rust's standard library, whose notices the toolchain carries. A crate's texts
-are the files beside its Cargo.toml. What they don't say is in the records:
+Rust's standard library, whose notices the toolchain carries. Several packages
+count as one `cargo build` of them links them. A crate's texts are the files
+beside its Cargo.toml. What they don't say is in the records:
 
 [[text]]           a crate that ships no text, and the file that has it
 [[part]]           other people's code inside a crate, with its text
@@ -189,16 +190,16 @@ def unmet(crate: str, licence: str, texts: list[str], policy: Policy) -> str:
 
 
 class Records:
-    """The records that count for a build of `package`."""
+    """The records that count for a build of `packages`."""
 
-    def __init__(self, data: dict[str, Any], folder: Path, package: str) -> None:
-        self.data, self.folder, self.package = data, folder, package
+    def __init__(self, data: dict[str, Any], folder: Path, packages: list[str]) -> None:
+        self.data, self.folder, self.packages = data, folder, set(packages)
 
     def of(self, kind: str, name: str) -> list[dict[str, Any]]:
         return [
             row
             for row in self.data.get(kind, [])
-            if name in row["crates"] and self.package in row.get("packages", [self.package])
+            if name in row["crates"] and self.packages & set(row.get("packages", self.packages))
         ]
 
     def stale(self, locked: set[tuple[str, str]], library: set[str]) -> list[str]:
@@ -368,13 +369,14 @@ def run(*command: str) -> str:
     return done.stdout
 
 
-def compiled(package: str, target: str) -> list[Crate]:
-    """The third-party crates that a build of `package` links, and those that
+def compiled(packages: list[str], target: str) -> list[Crate]:
+    """The third-party crates that a build of `packages` links, and those that
     build scripts use."""
 
     def tree(edges: str) -> set[tuple[str, str]]:
         out = run(
-            *("cargo", "tree", "--locked", "--package", package, "--target", target),
+            *("cargo", "tree", "--locked", "--target", target),
+            *(word for package in packages for word in ("--package", package)),
             *("--edges", edges, "--prefix", "none", "--format", "{p}"),
         )
         rows = (line.split() for line in out.splitlines() if line.strip())
@@ -409,12 +411,14 @@ def main(argv: list[str]) -> int:
     if len(argv) != ARGS:
         print(__doc__, file=sys.stderr)
         return 2
-    package, target, records, out = argv[1:]
+    names, target, records, out = argv[1:]
+    packages = names.split(",")
+    package = " and ".join(packages)
     path = Path(records)
-    known = Records(tomllib.loads(path.read_text(encoding="utf-8")), path.parent, package)
+    known = Records(tomllib.loads(path.read_text(encoding="utf-8")), path.parent, packages)
     policy = Policy(tomllib.loads((ROOT / "deny.toml").read_text(encoding="utf-8")))
     try:
-        found, problems = entries(compiled(package, target), known, policy, read(ROOT / "LICENSE"))
+        found, problems = entries(compiled(packages, target), known, policy, read(ROOT / "LICENSE"))
         sysroot = Path(run("rustc", "--print", "sysroot").strip())
         library, more, left_out = standard_library(sysroot, target, known)
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))

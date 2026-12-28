@@ -65,4 +65,11 @@ for v in cp37-cp37m cp38-cp38 cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312; do
 	PATH="$PATH:/opt/python/$v/bin"
 done
 export PATH
+
+# The licence texts of what is compiled in, from the toolchain that compiles it.
+"$root/scripts/core-wheel-licences.sh" python3.12
+if [ "$BINARIES" = true ]; then
+	(cd "$root" && scripts/binary-licences.sh "$OUT_DIR/agentconnect-licences.txt" python3.12)
+fi
+trap 'rm -f "$root/core-py/third-party-licences/THIRD-PARTY-LICENCES.txt"' EXIT
 /usr/local/bin/maturin build --manylinux "$MANYLINUX" --release --locked --out "../$OUT_DIR"

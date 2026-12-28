@@ -50,7 +50,7 @@ def _crate(
 def _entries(
     tmp: Path, crates: list[Any], **records: list[dict[str, Any]]
 ) -> tuple[list[Any], list[str]]:
-    return notices.entries(crates, notices.Records(records, tmp, "ours"), POLICY, APACHE)
+    return notices.entries(crates, notices.Records(records, tmp, ["ours"]), POLICY, APACHE)
 
 
 def test_a_crates_own_files_are_its_texts(tmp_path: Path) -> None:
@@ -103,6 +103,8 @@ def test_a_recorded_text_counts_for_the_version_it_names(tmp_path: Path) -> None
     row = {"crates": ["bare 1.0.0"], "file": "bare.txt"}
     found, problems = _entries(tmp_path, crates, text=[row])
     assert (found[0].texts, problems) == ([MIT], [])
+    known = notices.Records({"text": [row | {"packages": ["ours"]}]}, tmp_path, ["ours", "theirs"])
+    assert notices.entries(crates, known, POLICY, APACHE)[1] == []
     for other in ({"crates": ["bare 0.9.0"]}, {"packages": ["theirs"]}):
         _, problems = _entries(tmp_path, crates, text=[row | other])
         assert problems == ["bare 1.0.0: the text of 'MIT' is missing"]
@@ -114,7 +116,7 @@ def test_a_record_for_what_is_gone_is_named(tmp_path: Path) -> None:
         "not_compiled": [{"crates": ["bare", "gone"], "why": "x"}],
         "library": [{"crates": ["debug 1.0.0", "debug 0.9.0"], "file": "debug.txt"}],
     }
-    known = notices.Records(rows, tmp_path, "ours")
+    known = notices.Records(rows, tmp_path, ["ours"])
     assert known.stale({("bare", "1.0.0")}, {"debug 1.0.0"}) == [
         "[[text]] bare 0.9.0: nothing uses this record",
         "[[not_compiled]] gone: nothing uses this record",
@@ -238,7 +240,7 @@ def test_the_standard_library_is_the_targets_own(tmp_path: Path) -> None:
         _notice("two-words-1.2.0", "<pre>\nit&#39;s B&#38;C\n</pre>")
         + _notice("windows-9.0.0", "<pre>another platform's</pre>"),
     )
-    known = notices.Records({}, tmp_path, "ours")
+    known = notices.Records({}, tmp_path, ["ours"])
     found, problems, left_out = notices.standard_library(root, "wasm", known)
     assert (problems, left_out) == ([], set())
     assert [(e.name, e.texts) for e in found] == [
@@ -253,7 +255,7 @@ def test_what_the_toolchains_notices_leave_out_is_named(tmp_path: Path) -> None:
     empty = "the toolchain has no text for empty-1.0.0, of its standard library"
     no_notice = "of Rust's standard library, isn't in the toolchain's notices"
 
-    known = notices.Records({}, tmp_path, "ours")
+    known = notices.Records({}, tmp_path, ["ours"])
     _, problems, _ = notices.standard_library(root, "wasm", known)
     assert problems == [empty, f"new_one of an unknown version, {no_notice}"]
 
@@ -264,14 +266,14 @@ def test_what_the_toolchains_notices_leave_out_is_named(tmp_path: Path) -> None:
 
     (tmp_path / "new.txt").write_text(MIT, encoding="utf-8")
     row = {"crates": ["new_one 1.2.3"], "licence": "MIT", "file": "new.txt"}
-    known = notices.Records({"library": [row]}, tmp_path, "ours")
+    known = notices.Records({"library": [row]}, tmp_path, ["ours"])
     found, problems, _ = notices.standard_library(root, "wasm", known)
     assert problems == [empty]
     assert (found[-1].name, found[-1].texts) == ("new_one 1.2.3, in Rust's standard library", [MIT])
 
 
 def test_a_toolchain_without_its_notices_or_the_target_is_refused(tmp_path: Path) -> None:
-    known = notices.Records({}, tmp_path, "ours")
+    known = notices.Records({}, tmp_path, ["ours"])
     with pytest.raises(notices.NoticeError, match="the toolchain has no"):
         notices.standard_library(tmp_path, "wasm", known)
     root = _toolchain(tmp_path, ["std"], _notice("a-1.0.0", ""))
