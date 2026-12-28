@@ -144,6 +144,18 @@ async fn malformed_frames_get_bad_request_and_keep_the_connection() {
     assert_eq!(c.group_create(&fresh_id()).await["t"], "accepted");
 }
 
+/// A page in a browser can't send a WebSocket ping, so it asks with a frame.
+/// The answer names no message, and nothing else changes.
+#[tokio::test]
+async fn a_ping_frame_is_answered_with_a_pong() {
+    let h = Harness::start().await;
+    let mut c = h.client(1).await;
+    for _ in 0..2 {
+        assert_eq!(c.request(&json!({"t": "ping"})).await, json!({"t": "pong"}));
+    }
+    assert_eq!(c.group_create(&fresh_id()).await["t"], "accepted");
+}
+
 #[tokio::test]
 async fn oversized_frames_get_too_large() {
     let h = Harness::start().await;

@@ -31,7 +31,7 @@ pub const MAX_WELCOME_CT: usize = 256 * 1024;
 pub const MAX_RESYNC_CT: usize = 32 * 1024;
 /// What this relay takes beyond the frames every v0 relay does, as it says
 /// in `ready` (SPEC §8.2).
-pub const FEATURES: [&str; 1] = ["resync_request"];
+pub const FEATURES: [&str; 2] = ["resync_request", "ping"];
 /// Largest `ct` of a commit that may use the storage reserve above the
 /// high-water mark (it adds nobody), in decoded bytes (128 KiB). An Update
 /// in a 50-member group whose tree is sparse sends a path secret to every
@@ -380,6 +380,10 @@ pub enum ClientFrame {
         /// The acknowledged `msg_id`.
         msg_id: String,
     },
+    /// Ask for a sign of life, from a client that can't send a WebSocket
+    /// ping (a page in a browser). Answered with [`ServerFrame::Pong`].
+    #[serde(rename = "ping")]
+    Ping,
     /// Register a group.
     #[serde(rename = "group.create")]
     GroupCreate {
@@ -432,11 +436,11 @@ impl ClientFrame {
     /// envelope's, or for `group.create`, `group.delete` and
     /// `invite.consume` the optional `msg_id` and else the group or invite
     /// id. `None` for `auth` and
-    /// `ack`, which get no reply.
+    /// `ack`, which get no reply, and for `ping`, whose reply names nothing.
     #[must_use]
     pub fn correlation(&self) -> Option<String> {
         match self {
-            ClientFrame::Auth { .. } | ClientFrame::Ack { .. } => None,
+            ClientFrame::Auth { .. } | ClientFrame::Ack { .. } | ClientFrame::Ping => None,
             ClientFrame::Send { env }
             | ClientFrame::Join { env, .. }
             | ClientFrame::Knock { env, .. } => Some(env.msg_id.clone()),
@@ -501,6 +505,9 @@ pub enum ServerFrame {
     /// has been sent (SPEC §8.2): the end of the reconnect drain.
     #[serde(rename = "drained")]
     Drained,
+    /// The answer to [`ClientFrame::Ping`].
+    #[serde(rename = "pong")]
+    Pong,
     /// A send was accepted.
     #[serde(rename = "accepted")]
     Accepted {

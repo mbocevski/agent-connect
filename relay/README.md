@@ -179,6 +179,10 @@ proxy has no per-source share there, only the total.
   upload rate instead. A daemon on a slow link uploading a large message is
   not closed as idle, and one that sends the first fragment of a message
   and then only pongs is closed at the next check.
+- **A page in a browser** can't send a WebSocket ping to see whether the relay
+  is still there. It sends the frame `{"t": "ping"}`, which the relay answers
+  with `{"t": "pong"}` and names in `features` at sign-in (SPEC 8.2). It counts
+  against the frame rate like any request and touches no storage.
 - **Frames.** Client frames pass two token buckets per connection, each at
   `AC_RELAY_FRAMES_PER_SEC` with `AC_RELAY_FRAME_BURST`: one for acks and
   one for everything else, control frames included. The size limit and the
@@ -187,8 +191,8 @@ proxy has no per-source share there, only the total.
   rate exceeded"}`, carrying the frame's `msg_id` when it has one, and is
   not processed. An ack over the rate is never refused, since a lost ack
   would leave a delivered message queued: the relay waits for its token
-  instead, which slows the client down. Pings over the rate close the
-  connection (1008).
+  instead, which slows the client down. WebSocket pings over the rate
+  close the connection (1008).
 - **Memory.** A client that stops reading holds at most one batch of its
   queue (`AC_RELAY_DRAIN_BATCH_BYTES`, or one message if larger) and one
   write buffer (the largest message plus 128 KiB) until its send times out;
@@ -388,7 +392,7 @@ counted as frames.
 | `build_info{version,revision}` | gauge | Always 1. `version` is the release (`0.1.0a2`), `revision` the first 12 characters of the source commit, `unknown` for a build that wasn't given one. |
 | `connections_total` | counter | WebSocket connections opened. |
 | `auth_failures_total` | counter | Failed WebSocket authentications, timeouts included. |
-| `frames_total` | counter | Client frames handled, acks not included. |
+| `frames_total` | counter | Client frames handled, not counting acks and `ping`. |
 | `accepted_total`, `duplicates_total`, `deliveries_total`, `queue_overflows_total`, `commits_total`, `joins_forwarded_total`, `invites_created_total`, `invites_consumed_total`, `doors_registered_total`, `doors_closed_total`, `knocks_accepted_total` | counter | Delivery Service events. Forwarded and dropped knocks are one number. |
 | `errors_total{code}` | counter | Errors returned, by SPEC 8.4 code. |
 | `idle_groups_deleted_total` | counter | Idle groups deleted (SPEC 8.3, "Idle groups"). |

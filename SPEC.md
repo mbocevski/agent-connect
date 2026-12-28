@@ -1628,7 +1628,8 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    - The client replies `{"t": "auth", "sig_key": "<SK.pub>", "sig": Ed25519(SK, "agentconnect/v0/relay-auth" || nonce || relay_host)}`.
    - The server derives the `mailbox_id` and replies `{"t": "ready", "mailbox_id": "...", "features": ["..."]}`.
      `features` names what the relay takes beyond the rest of this section:
-     `resync_request` for the envelope of that kind (§8.3). A relay without
+     `resync_request` for the envelope of that kind (§8.3), and `ping` for the
+     frame of that name (below). A relay without
      any MAY leave the field out, and an older one does. A client MUST ignore
      names it doesn't know, and MUST NOT rely on a feature that this
      connection's `ready` doesn't name: a relay refuses a kind it doesn't know
@@ -1643,6 +1644,8 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
 2. **Client → server frames**
    - `{"t": "send", "env": Envelope}`
    - `{"t": "ack", "msg_id": "..."}`
+   - `{"t": "ping"}`, answered with `pong`: a sign of life for a client that
+     can't send a WebSocket ping (see "Connection limits" below).
    - `{"t": "group.create", "group_id": "...", "epoch": 0, "msg_id": "..."}`
    - `{"t": "group.delete", "group_id": "...", "msg_id": "..."}`, from a group's sole member (§8.3).
    - `{"t": "invite.consume", "invite_id": "...", "msg_id": "..."}`
@@ -1655,6 +1658,7 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    - `{"t": "error", "msg_id": "...", "code": "...", "detail": "..."}`
    - `{"t": "queue_overflow", "group_id": "...", "msg_id": "...", "epoch": <u64>, "lost": "application" | "handshake"}`
      (§8.3, overflow)
+   - `{"t": "pong"}`, the answer to `ping`
    - `{"t": "drained"}`, sent once per connection, after `ready`, when every
      message that was queued for the mailbox has been sent. The frames
      between `ready` and `drained` are the **reconnect drain**; everything
@@ -1700,8 +1704,24 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    (20 s in this implementation), and treat the connection as lost when
    nothing arrives for as long again. Any byte received counts, not only the
    pong, which waits behind a message still being sent; time in which the
-   client itself doesn't read doesn't count. A page in a browser can't send
-   pings and depends on the browser to notice. A
+   client itself doesn't read doesn't count.
+   **A page in a browser** can neither send WebSocket pings nor see the
+   relay's, so it SHOULD send the frame `ping` instead, no more often than
+   that. Any frame that arrives is the sign of life, whatever it says. A relay
+   whose `features` don't name `ping` refuses it with `bad_request`, which
+   answers the question as well; a client MAY ask such a relay too, but
+   SHOULD do so rarely (after 5 minutes of silence in this implementation),
+   since the relay counts each refusal as an error, and MUST NOT take the
+   refusal as a reason to reconnect. A relay answers `ping` with `pong`,
+   counts it against the connection's frame rate, and stores nothing. A page
+   sees a message only once all of it has arrived, so a long one on a slow line
+   looks like silence. It SHOULD therefore wait longer (40 s in this
+   implementation), and MUST wait longer still after each connection that it
+   dropped for want of an answer, until one is answered: the relay sends an
+   unacknowledged message again from its start, and with the same wait it would
+   never arrive. `ping` tells the relay nothing about the user that the open
+   connection doesn't: it holds no data and comes at fixed times, and that the
+   client is a page shows in the headers a browser sends when it connects. A
    `rate_limited` with the detail `frame rate exceeded` or `send rate
    exceeded` means the frame was refused before it was processed, so a
    client MAY send it again later, a `knock` included (§8.3).

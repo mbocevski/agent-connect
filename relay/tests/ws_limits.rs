@@ -623,6 +623,31 @@ async fn frames_over_the_rate_are_refused_with_their_msg_id() {
     assert_eq!(c.group_create(&id).await["t"], "accepted");
 }
 
+/// A `ping` takes a token as any request does, so nobody makes the relay
+/// answer faster with it.
+#[tokio::test]
+async fn pings_count_against_the_frame_rate() {
+    let h = Harness::with_ws_limits(WsLimits {
+        frames_per_sec: 10,
+        frame_burst: 5,
+        ..test_ws_limits()
+    })
+    .await;
+    let mut c = h.client(1).await;
+    c.drained().await;
+    let ping = json!({"t": "ping"});
+    for _ in 0..5 {
+        assert_eq!(c.request(&ping).await, json!({"t": "pong"}));
+    }
+    assert_eq!(c.request(&ping).await["code"], "rate_limited");
+    let refused = "agentconnect_relay_frames_rate_limited_total";
+    assert_eq!(metric(&h, refused), 1);
+    // They took the tokens of every other request, too.
+    assert_eq!(c.group_create(&fresh_id()).await["code"], "rate_limited");
+    h.timer.advance(Duration::from_secs(1));
+    assert_eq!(c.request(&ping).await, json!({"t": "pong"}));
+}
+
 #[tokio::test]
 async fn acks_over_the_rate_wait_for_a_token_instead_of_being_dropped() {
     let h = Harness::with_ws_limits(WsLimits {

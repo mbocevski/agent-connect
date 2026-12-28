@@ -14,7 +14,11 @@
 //! and caches nothing. Owner-file fetches (`PinnedTransport`) stay native:
 //! a browser can't choose the address a request goes to.
 //!
-//! Two differences from the native transport stay, both the browser's:
+//! Three differences from the native transport stay, all the browser's:
+//! - A page can't send a WebSocket ping, nor see the bytes of a message that
+//!   is still arriving. [`Connection::ping`] sends the frame `ping` instead
+//!   (SPEC §8.2), and [`Connection::traffic`] counts whole frames, as they
+//!   arrive.
 //! - `fetch` decodes a compressed body itself. A response the native
 //!   transport hands over still encoded (`content-encoding: gzip`), which
 //!   the owner-file readers refuse, arrives here decoded. [`MAX_BODY`]
@@ -36,10 +40,10 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_runtime::platform::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Spawn, Task, Timer, Transport,
-    TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Spawn, Task, Timer, Traffic,
+    Transport, TransportError,
 };
-use agentconnect_runtime::relay::check_relay_url;
+use agentconnect_runtime::relay::{PING_FRAME, check_relay_url};
 use js_sys::{Array, Promise, Reflect, Uint8Array};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::JsCast;
@@ -135,6 +139,7 @@ pub struct BrowserTransport;
 pub struct BrowserConnection {
     id: u64,
     events: mpsc::UnboundedReceiver<Event>,
+    traffic: Traffic,
     done: bool,
 }
 
@@ -192,6 +197,14 @@ impl Connection for BrowserConnection {
             }
         }
     }
+
+    fn traffic(&self) -> Option<Traffic> {
+        Some(self.traffic.clone())
+    }
+
+    fn ping(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.send(PING_FRAME.to_owned())
+    }
 }
 
 /// A socket just opened and registered: what the connect future awaits.
@@ -199,6 +212,7 @@ struct Opening {
     id: u64,
     opened: oneshot::Receiver<Result<(), String>>,
     events: mpsc::UnboundedReceiver<Event>,
+    traffic: Traffic,
 }
 
 /// Open a socket and register it.
@@ -234,10 +248,14 @@ fn open(url: &str) -> Result<Opening, TransportError> {
             settle(Ok(()));
         })
     };
+    let traffic = Traffic::of_whole_frames();
     let on_message = {
         let events_tx = events_tx.clone();
+        let traffic = traffic.clone();
         Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
             let data = event.unchecked_into::<MessageEvent>().data();
+            // A sign of life, whatever it is and even if it is empty.
+            traffic.add_received(1);
             let Some(js) = data.dyn_ref::<js_sys::JsString>() else {
                 return; // a binary frame: skipped, as natively
             };
@@ -300,7 +318,12 @@ fn open(url: &str) -> Result<Opening, TransportError> {
             },
         );
     });
-    Ok(Opening { id, opened, events })
+    Ok(Opening {
+        id,
+        opened,
+        events,
+        traffic,
+    })
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -322,10 +345,16 @@ impl Transport for BrowserTransport {
         async move {
             check_relay_url(&url, "wss", "ws")
                 .map_err(|e| TransportError::Connection(e.to_string()))?;
-            let Opening { id, opened, events } = open(&url)?;
+            let Opening {
+                id,
+                opened,
+                events,
+                traffic,
+            } = open(&url)?;
             let mut conn = BrowserConnection {
                 id,
                 events,
+                traffic,
                 done: false,
             };
             match opened.await {

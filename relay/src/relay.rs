@@ -1771,6 +1771,9 @@ impl<S: Store> Relay<S> {
                 }
                 return (None, None);
             }
+            // Not counted in frames_total either: an idle page sends one every
+            // 20 s, which says nothing about the traffic.
+            ClientFrame::Ping => return (Some(ServerFrame::Pong), None),
             ClientFrame::Auth { .. } => (
                 None,
                 Err(RelayError::new(
