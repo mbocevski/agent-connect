@@ -28,8 +28,9 @@ fn commit(
     known.settle(&change, me);
 }
 
-/// Guests let one another in and go; the last one lets in a device of the
-/// human's own. Who stands behind it can't be told any more, so it isn't
+/// A device of the human's own lets a guest in and is removed. Guests let one
+/// another in and go, and the last one lets in another device of the human's.
+/// Whether the removed one stands behind it can't be told any more, so it isn't
 /// verified, and the human's word is still enough for it. It stays so while
 /// others come and go.
 #[tokio::test(flavor = "current_thread")]
@@ -43,10 +44,17 @@ async fn the_human_can_confirm_a_device_whose_record_was_cut() {
     };
     let me = of(&node.me(), "0a", node.mailbox());
     let laptop = of(&node.me(), "0b", mailbox_id(&key));
+    let tablet = of(&node.me(), "0d", "mb-tablet".into());
     let guest = |n: usize| of(&format!("guest-{n}"), "0c", format!("mb-{n}"));
 
     let mut known = Admissions::default();
-    commit(&mut known, &me, &me, &[me.clone(), guest(0)], &[]);
+    commit(&mut known, &me, &me, &[me.clone(), tablet.clone()], &[]);
+    commit(&mut known, &me, &tablet, &[guest(0)], &[]);
+    commit(&mut known, &me, &me, &[], std::slice::from_ref(&tablet));
+    assert_eq!(
+        known.let_in_by(&guest(0), std::slice::from_ref(&tablet)),
+        LetIn::Yes
+    );
     let last = MAX_GONE_OTHERS + 20;
     for n in 1..=last {
         commit(&mut known, &me, &guest(n - 1), &[guest(n)], &[]);
@@ -61,7 +69,7 @@ async fn the_human_can_confirm_a_device_whose_record_was_cut() {
     );
     commit(&mut known, &me, &me, &[], &[guest(last)]);
     assert!(!known.all().iter().any(|a| a.instance == guest(0)), "cut");
-    assert_eq!(known.let_in_by(&laptop, &[guest(0)]), LetIn::Unknown);
+    assert_eq!(known.let_in_by(&laptop, &[tablet]), LetIn::Unknown);
     assert!(!known.confirmed(&laptop));
     let since = |known: &Admissions| {
         let one = known.all().iter().find(|a| a.instance == laptop);

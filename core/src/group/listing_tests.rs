@@ -147,6 +147,36 @@ fn a_commit_that_leaves_one_that_doesnt_list_it_keeps_no_key() {
     assert_eq!(w.kept(0), 0);
 }
 
+/// Nor does one commit that removes the last such member and adds another. One
+/// that adds a member that lists it does.
+#[test]
+fn a_member_that_comes_with_the_removal_counts() {
+    for lists_it in [false, true] {
+        let mut w = with_an_older_one("both");
+        let new = if lists_it {
+            client("both-new", &Arc::new(FakeClock::default()))
+        } else {
+            older("both-new")
+        };
+        let bytes = new.new_key_package().unwrap();
+        let old = LeafNodeIndex::new(w.gs[2].own_leaf_index());
+        let (c, g) = (&w.cs[0], &mut w.gs[0]);
+        let (package, _) = validate_key_package(c.provider.crypto(), &bytes).unwrap();
+        let signer = c.signer();
+        g.mls
+            .commit_builder()
+            .propose_adds([package])
+            .propose_removals([old])
+            .load_psks(c.provider.storage())
+            .unwrap()
+            .build(c.provider.rand(), c.provider.crypto(), &signer, |_| true)
+            .unwrap()
+            .stage_commit(&c.provider)
+            .unwrap();
+        assert_eq!(keeps_keys(&w, 0), lists_it);
+    }
+}
+
 /// Members that never heard of `ac_resync` take a leaf that lists it, and once
 /// one doesn't list it, another may stop to as well.
 #[test]
@@ -183,16 +213,19 @@ fn a_group_of_an_earlier_version_takes_the_new_leaf() {
 fn a_leaf_renewed_after_an_earlier_upgrade_is_to_be_renewed_again() {
     let mut w = World::of(&["again-a"]);
     w.join(older("again-b"));
-    let current = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap().is_current;
+    let own = |w: &World| {
+        let leaf = w.gs[1].own_leaf(&w.cs[1]).unwrap();
+        (leaf.is_current, leaf.lacks_resync)
+    };
     w.cs[1].list_as_now_for_testing();
     let out = w.update(1);
     w.accept(1, &out);
-    assert!(current(&w));
+    assert_eq!(own(&w), (true, false), "this version has no `ac_resync`");
     upgrade(&mut w, 1);
-    assert!(!current(&w));
+    assert_eq!(own(&w), (false, true));
     let out = w.update(1);
     w.accept(1, &out);
-    assert!(current(&w));
+    assert_eq!(own(&w), (true, false));
 }
 
 /// Whether every member sees that `who` runs in a browser and takes a re-sync.
