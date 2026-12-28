@@ -1351,6 +1351,8 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
   the revoke's answer lists them, and `agentconnect trust revoke
   --introduced-by <B>` shows them and ends exactly those. It also voids B's
   introductions that weren't used yet, whether or not a connection is live.
+  Disabling or removing the rule, or taking B off it, voids them too, unless
+  another enabled rule lists B.
 
 ### Caps and lifetimes
 
