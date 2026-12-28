@@ -547,7 +547,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("own_key".into(), own_key),
             (
                 "changes_unseen".into(),
-                crate::node::unseen::view(core.unseen),
+                crate::node::unseen::view(core.unseen, matches!(caller, Caller::Human(_))),
             ),
             ("policy_summary".into(), summary),
             ("floor".into(), floor),

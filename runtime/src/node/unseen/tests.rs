@@ -48,12 +48,23 @@ fn change<T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
+/// What the group's details show the human. The agent sees the same, but not
+/// who is silent.
 async fn shown<T: Transport + 'static, M: Timer + 'static>(
     node: &Node<T, M>,
     group: &str,
 ) -> Value {
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = Caller::Human(digest.admit("t").unwrap());
+    let info = node.group_info(&human, group).await.unwrap();
+    let mut seen = Value::from(&info)["changes_unseen"].clone();
+    let all = seen.clone();
+    if let Value::Object(fields) = &mut seen {
+        assert!(fields.remove("not_heard").is_some());
+    }
     let info = node.group_info(&Caller::Agent, group).await.unwrap();
-    Value::from(&info)["changes_unseen"].clone()
+    assert_eq!(Value::from(&info)["changes_unseen"], seen);
+    all
 }
 
 fn events<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) -> Vec<Value> {

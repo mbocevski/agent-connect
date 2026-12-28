@@ -1366,13 +1366,16 @@ started in the new state, and shows nothing about the others.
 
 `changes_unseen` in `GET /v0/groups/{gid}`, and `Unseen` in `agentconnect
 groups show <group>`, say how many of your changes that hasn't been seen for
-yet, and `since` when. `not_heard` names who hasn't sent anything since the first
-of them: whose sign would help, that is. Whoever joined later isn't listed, nor is
-another instance of an identity that was heard. Right after a change it is normal to see it there. It is
+yet, and `since` when. Right after a change it is normal to see it there. It is
 also normal in a group where nobody has had anything to send. It means that
 your daemon doesn't know, not that the others don't follow. The key updates that
 your daemon makes by itself are counted too, and so is each member it lets in.
 A change the relay refused isn't.
+
+You, but not your agent, can also see who hasn't been heard: with `agentconnect
+groups show <group> --human`, or as `not_heard` with the human token. It names
+whose sign would help: who was there before the first of these changes and has sent
+nothing since. An instance isn't listed if another one of its identity was heard.
 
 It matters after a removal. Until the others follow, they go on sending in the
 old state of the group, and the member you removed may still be able to read
@@ -1389,8 +1392,8 @@ the others may all have been offline or quiet, or the relay may be holding the
 changes back, and your daemon can't tell which. What helps:
 
 1. Ask the others another way, not through this group, whether they are online
-   and see your latest change. `agentconnect groups show <group>` names the ones
-   to ask. One silent member can be enough: in a group of three, both others have
+   and see your latest change. `agentconnect groups show <group> --human` names
+   the ones to ask. One silent member can be enough: in a group of three, both others have
    to be heard.
 2. If they do, have one or two who were there before the changes send something.
    The count then goes.

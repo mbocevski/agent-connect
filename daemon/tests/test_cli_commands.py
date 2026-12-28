@@ -1834,22 +1834,36 @@ def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
     silent = [{"identity": BOB, "instance_id": "0a"}]
     unseen = {"changes": 2, "since": 1_800_000_000, "not_heard": silent}
     fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
-    text = " ".join(fake.run("groups", "show", GID).stdout.split())
+    text = " ".join(fake.run("groups", "show", GID, "--human").stdout.split())
     assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC, counting the key" in text
+    assert fake.calls[-1][0] is True  # the human token
     assert "They may have had nothing to send since" in text
     assert "someone you removed may still be able to read" in text
     assert f"Not heard since then: {BOB} instance 0a" in text
-    out = fake.json("groups", "show", GID)[1]
+    out = fake.json("groups", "show", GID, "--human")[1]
     assert out["changes_unseen"] == unseen
+    assert conforms(out, SCHEMAS["groups show"])
     # After a return nobody may be left to name, and the changes still count.
     fake.routes[f"GET /v0/groups/{GID}"] = {
         **shown,
         "changes_unseen": {**unseen, "not_heard": []},
     }
-    text = fake.run("groups", "show", GID).stdout
+    text = fake.run("groups", "show", GID, "--human").stdout
     assert "Unseen" in text
     assert "Not heard" not in text
-    assert conforms(out, SCHEMAS["groups show"])
+
+
+def test_groups_show_names_the_silent_only_to_the_human(fake: Fake) -> None:
+    sas_routes(fake)
+    shown = fake.routes[f"GET /v0/groups/{GID}"]
+    # What the daemon answers with the agent's token.
+    unseen = {"changes": 2, "since": 1_800_000_000}
+    fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
+    text = " ".join(fake.run("groups", "show", GID).stdout.split())
+    assert "Unseen 2 change(s)" in text
+    assert "Not heard" not in text
+    assert f"`agentconnect groups show {GID} --human` names who hasn't been heard" in text
+    assert conforms(fake.json("groups", "show", GID)[1], SCHEMAS["groups show"])
 
 
 def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:

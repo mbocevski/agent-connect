@@ -1334,10 +1334,22 @@ def _echo_instance(i: dict[str, Any]) -> None:
 
 
 @groups_app.command("show", cls=IdArgsCommand)
-def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+def groups_show(
+    group: str,
+    human: Annotated[
+        bool,
+        typer.Option(
+            "--human",
+            help="Your own view, with the human token: names who hasn't been heard since a "
+            "change of yours that the others haven't been seen to follow.",
+        ),
+    ] = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
     """Show a group: members, roles, verified flags, pending approvals."""
     with guard(as_json):
-        api = connect(config)
+        api = connect(config, human=human)
         view = group_view(api, resolve_group(api, group))
         if as_json:
             emit_json(view)
@@ -1371,7 +1383,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
             )
         _echo_own_leave(view)
         _echo_own_key(view["own_key"])
-        _echo_unseen(view["changes_unseen"])
+        _echo_unseen(view["changes_unseen"], view["group_id"])
         typer.echo(f"Pending approvals  {view['pending_approvals']}")
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
@@ -2346,7 +2358,7 @@ def _echo_own_key(key: dict[str, Any] | None) -> None:
         typer.echo(f"  {why.get(key['paused'], clean(str(key['paused'])))}")
 
 
-def _echo_unseen(unseen: dict[str, Any] | None) -> None:
+def _echo_unseen(unseen: dict[str, Any] | None, group: str) -> None:
     """Own changes the others haven't been seen to follow."""
     if unseen is None:
         return
@@ -2357,7 +2369,9 @@ def _echo_unseen(unseen: dict[str, Any] | None) -> None:
     typer.echo("  key updates it makes by itself: it hasn't seen the others follow them yet. They")
     typer.echo("  may have had nothing to send since. Until they follow, someone you removed may")
     typer.echo("  still be able to read what they send.")
-    if unseen["not_heard"]:
+    if "not_heard" not in unseen:  # the daemon names them to the human only
+        typer.echo(f"  `agentconnect groups show {group} --human` names who hasn't been heard.")
+    elif unseen["not_heard"]:
         typer.echo("  Not heard since then:")
     for silent in unseen["not_heard"]:
         typer.echo(f"    {silent['identity']} instance {silent['instance_id']}")

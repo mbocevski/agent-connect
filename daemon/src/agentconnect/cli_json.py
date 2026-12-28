@@ -40,7 +40,7 @@ GROUP_VIEW: dict[str, Any] = {
         {
             "changes": "int",
             "since": "int",
-            "not_heard": [{"identity": "str", "instance_id": "str"}],
+            "not_heard?": [{"identity": "str", "instance_id": "str"}],
         }
     ),
     "policy_summary": {

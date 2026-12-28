@@ -28,11 +28,15 @@ fn number(n: impl TryInto<i64>) -> Json {
     Json::Number(n.try_into().unwrap_or(i64::MAX).into())
 }
 
-/// What the group's details show.
-pub(super) fn view(unseen: Option<ChangesUnseen>) -> Json {
+/// What the group's details show: who hasn't been heard only `to_human`, who
+/// can ask or remove them. An agent has no use for it, and needn't know whose
+/// devices are quiet.
+pub(super) fn view(unseen: Option<ChangesUnseen>, to_human: bool) -> Json {
     unseen.map_or(Json::Null, |u| {
         let mut shown = fields(&u);
-        shown.push(("not_heard".into(), named(u.not_heard)));
+        if to_human {
+            shown.push(("not_heard".into(), named(u.not_heard)));
+        }
         Json::Object(shown)
     })
 }
