@@ -1,0 +1,167 @@
+//! Who may confirm the group that an instance came back to (ADR-014, "Until
+//! the group is confirmed"). Whoever let it back in may have led it into a
+//! false copy, so only what it knew before counts. Only the rules: no store and
+//! no clock here.
+
+use std::collections::BTreeSet;
+
+use agentconnect_core::group::{LastConfirmed, MemberInfo};
+use agentconnect_core::policy::GroupPolicy;
+
+use crate::admissions::{Admissions, Instance, LetIn};
+
+/// So many other identities have to be heard if the policy names no number.
+const HEARD: usize = 2;
+
+/// The group as this instance last knew it for sure, and as it is now.
+#[derive(Clone, Copy, Debug)]
+pub struct Return<'a> {
+    /// This instance's identity.
+    pub me: &'a str,
+    /// What the core kept.
+    pub last: &'a LastConfirmed,
+    /// Who let whom in, as it was known then.
+    pub admitted: &'a Admissions,
+    /// The members now.
+    pub members: &'a [MemberInfo],
+    /// The policy now.
+    pub policy: &'a GroupPolicy,
+}
+
+/// Whether the group is confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nobody who may confirm it has yet.
+    Open,
+    /// Others have, but something changed that the human has to look at.
+    Human,
+    /// It is.
+    Confirmed,
+}
+
+fn instance(of: &MemberInfo) -> Instance {
+    Instance {
+        identity: of.identity.clone(),
+        instance_id: of.instance_id_hex(),
+        mailbox_id: of.mailbox_id.clone(),
+    }
+}
+
+/// The policy's anchor, if it has one.
+fn anchor(policy: &GroupPolicy) -> Option<&str> {
+    policy.freshness.as_ref()?.anchor.as_deref()
+}
+
+/// How many identities have to be heard by `policy`.
+fn needed(policy: &GroupPolicy) -> usize {
+    let own = policy.freshness.as_ref().filter(|f| f.interval.is_some());
+    own.map_or(HEARD, |f| {
+        usize::try_from(f.identities).unwrap_or(usize::MAX)
+    })
+}
+
+/// The owner and the admins.
+fn in_charge(policy: &GroupPolicy) -> (&str, BTreeSet<&str>) {
+    let admins = policy.admins.iter().map(String::as_str).collect();
+    (&policy.owner, admins)
+}
+
+impl Return<'_> {
+    /// Whether what the member `sender` says counts for the group. Not that of
+    /// an instance which wasn't there before: whoever has a device that was
+    /// removed may have its identity's key as well, and can certify another.
+    #[must_use]
+    pub fn counts(&self, sender: &MemberInfo) -> bool {
+        sender.identity != self.me
+            && !sender.signature_key.is_empty()
+            && self.last.roster.iter().any(|k| {
+                (&k.member.signature_key, &k.member.identity)
+                    == (&sender.signature_key, &sender.identity)
+            })
+            && !self.is_barred(sender)
+    }
+
+    /// Whether this instance tried to remove `member`, or one that let it in, if
+    /// it is of an identity that has one such. Then it doesn't have to be another
+    /// person's, and if nobody knows who let it in it is taken for barred. Those
+    /// of other identities that a barred one invited aren't.
+    fn is_barred(&self, member: &MemberInfo) -> bool {
+        let barred: Vec<&MemberInfo> = (self.last.roster.iter())
+            .filter(|k| k.barred)
+            .map(|k| &k.member)
+            .collect();
+        if !barred.iter().any(|b| b.identity == member.identity) {
+            return false;
+        }
+        let barred: Vec<Instance> = barred.into_iter().map(instance).collect();
+        self.admitted.let_in_by(&instance(member), &barred) != LetIn::No
+    }
+
+    /// How many identities have to be heard: by the stricter of the policy that
+    /// was last confirmed and the one this instance had itself, which may have
+    /// changes that nobody else saw.
+    #[must_use]
+    pub fn needed(&self) -> usize {
+        needed(&self.last.policy).max(needed(&self.last.own_policy))
+    }
+
+    /// Whether the group is confirmed once `heard` were heard: identities of
+    /// those that count ([`Self::counts`]). `anchored`: this instance is fresh
+    /// in the group's anchor, which is confirmed itself and has every other
+    /// instance of this group.
+    #[must_use]
+    pub fn verdict(&self, heard: &BTreeSet<String>, anchored: bool) -> Verdict {
+        let others = heard.iter().filter(|h| *h != self.me).count();
+        if !(others >= self.needed() || self.is_the_same_pair() || self.anchored(anchored)) {
+            Verdict::Open
+        } else if self.needs_the_human() {
+            Verdict::Human
+        } else {
+            Verdict::Confirmed
+        }
+    }
+
+    /// Two instances, before and now, and nothing changed: only the one that this
+    /// instance was talking to already could let it back in.
+    fn is_the_same_pair(&self) -> bool {
+        let key = |m: &MemberInfo| (m.identity.clone(), m.instance_id, m.signature_key.clone());
+        let before: BTreeSet<_> = self.last.roster.iter().map(|k| key(&k.member)).collect();
+        let now: BTreeSet<_> = self.members.iter().map(key).collect();
+        self.last.roster.len() == 2
+            && self.members.len() == 2
+            && before == now
+            && !self.last.roster.iter().any(|k| k.barred)
+            && *self.policy == self.last.policy
+            && *self.policy == self.last.own_policy
+    }
+
+    /// Whether the group's anchor confirms it: the one that it had before, in
+    /// this instance's own view too, and only if nobody is here whom this
+    /// instance tried to remove.
+    fn anchored(&self, anchored: bool) -> bool {
+        let named = anchor(&self.last.policy);
+        anchored
+            && named.is_some()
+            && named == anchor(&self.last.own_policy)
+            && named == anchor(self.policy)
+            && !self.members.iter().any(|m| self.is_barred(m))
+    }
+
+    /// Whether the human has to look at it whoever confirmed it: the policy asks
+    /// for that, somebody new is in the group, or it has another owner or other
+    /// admins.
+    #[must_use]
+    pub fn needs_the_human(&self) -> bool {
+        let policies = [&self.last.policy, &self.last.own_policy, self.policy];
+        let knew = |identity: &str| {
+            let mut roster = self.last.roster.iter();
+            roster.any(|k| k.member.identity == identity)
+        };
+        policies.iter().any(|p| p.require_verified)
+            || self.members.iter().any(|m| !knew(&m.identity))
+            || in_charge(self.policy) != in_charge(&self.last.policy)
+    }
+}
+
+#[cfg(test)]
+mod tests;

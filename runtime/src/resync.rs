@@ -11,6 +11,8 @@
 //! A time that lies ahead of the clock was written before the clock was set
 //! back. Waiting for it could take years, so what it holds up is due.
 
+pub mod confirm;
+
 use crate::capabilities::CAPABILITIES;
 use crate::freshness::BEACON;
 use crate::pyjson::Json;

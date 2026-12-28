@@ -1,0 +1,328 @@
+//! Each rule by itself, in groups of made-up members: `bob-2` is Bob's second
+//! device.
+
+use agentconnect_core::group::LastKnown;
+use agentconnect_core::policy::{Freshness, GroupPolicy};
+
+use super::*;
+use crate::admissions::{Admission, Origin};
+
+fn member(device: &str) -> MemberInfo {
+    let (name, n) = device.split_once('-').unwrap_or((device, "1"));
+    MemberInfo {
+        leaf_index: 0,
+        identity: format!("ac:v0:{name}"),
+        instance_id: n.parse().unwrap(),
+        mailbox_id: format!("mailbox of {device}"),
+        signature_key: device.as_bytes().to_vec(),
+    }
+}
+
+/// The devices, and the ones that were tried to be removed.
+struct Case {
+    last: LastConfirmed,
+    admitted: Admissions,
+    members: Vec<MemberInfo>,
+    policy: GroupPolicy,
+}
+
+/// `me` came back to a group of `before`, let in by Ann, who owns it. Nothing
+/// changed.
+fn back(before: &[&str]) -> Case {
+    let policy = GroupPolicy::default_for("ac:v0:ann");
+    let roster: Vec<LastKnown> = before
+        .iter()
+        .map(|d| LastKnown {
+            member: member(d),
+            barred: false,
+        })
+        .collect();
+    let admissions = before.iter().zip(1..).map(|(d, id)| Admission {
+        id,
+        instance: instance(&member(d)),
+        confirmed: true,
+        origin: Origin::Before,
+        in_group: true,
+        since: 0,
+    });
+    Case {
+        members: roster.iter().map(|k| k.member.clone()).collect(),
+        admitted: Admissions::new(admissions.collect()),
+        last: LastConfirmed {
+            epoch: 5,
+            roster,
+            policy: policy.clone(),
+            own_policy: policy.clone(),
+            request: [0; 32],
+            returned_at: 7,
+            answered_by: member("ann"),
+        },
+        policy,
+    }
+}
+
+/// What is different from [`back`].
+type Change = fn(&mut Case);
+
+impl Case {
+    fn view(&self) -> Return<'_> {
+        Return {
+            me: "ac:v0:me",
+            last: &self.last,
+            admitted: &self.admitted,
+            members: &self.members,
+            policy: &self.policy,
+        }
+    }
+
+    fn bars(&mut self, device: &str) {
+        let of = member(device);
+        let mut roster = self.last.roster.iter_mut();
+        roster.find(|k| k.member == of).unwrap().barred = true;
+    }
+
+    /// `device` was let in by `by`; nobody knows by whom if that is empty.
+    fn let_in(&mut self, device: &str, by: &str) {
+        let mut all = self.admitted.all().to_vec();
+        let id = |d: &str| {
+            let of = instance(&member(d));
+            all.iter().find(|a| a.instance == of).unwrap().id
+        };
+        let origin = if by.is_empty() {
+            Origin::Unknown
+        } else {
+            Origin::By(id(by))
+        };
+        let of = instance(&member(device));
+        all.iter_mut().find(|a| a.instance == of).unwrap().origin = origin;
+        self.admitted = Admissions::new(all);
+    }
+
+    /// The verdict once `devices` were heard, as far as each counts.
+    fn after(&self, devices: &[&str]) -> Verdict {
+        let view = self.view();
+        let heard = devices.iter().map(|d| member(d));
+        let heard = heard.filter(|m| view.counts(m)).map(|m| m.identity);
+        view.verdict(&heard.collect(), false)
+    }
+
+    fn policies(&mut self, change: impl Fn(&mut GroupPolicy)) {
+        change(&mut self.policy);
+        change(&mut self.last.policy);
+        change(&mut self.last.own_policy);
+    }
+}
+
+fn beacons(k: u32) -> Freshness {
+    Freshness {
+        interval: Some(3600),
+        anchor: None,
+        identities: k,
+    }
+}
+
+/// Two other people confirm a group, not two devices of one, nor this
+/// instance's own person.
+#[test]
+fn two_other_people_confirm_the_group() {
+    let c = back(&["me", "me-2", "ann", "bob", "bob-2"]);
+    for (heard, verdict) in [
+        (&[][..], Verdict::Open),
+        (&["ann"], Verdict::Open),
+        (&["bob", "bob-2"], Verdict::Open),
+        (&["me-2", "ann"], Verdict::Open),
+        (&["ann", "bob-2"], Verdict::Confirmed),
+    ] {
+        assert_eq!(c.after(heard), verdict, "{heard:?}");
+    }
+}
+
+/// Nobody counts who wasn't there before: not a new person, not a new device of
+/// one who was, nor one that only says it is an old device.
+#[test]
+fn only_devices_that_were_there_before_count() {
+    let c = back(&["me", "ann", "bob", "cat"]);
+    let mut posing = member("eve");
+    (posing.instance_id, posing.identity) = (1, member("bob").identity);
+    let mut stolen = member("bob");
+    stolen.identity = member("eve").identity;
+    let mut unkept = member("bob");
+    unkept.signature_key.clear();
+    for (who, counts) in [
+        (member("bob"), true),
+        (member("bob-2"), false),
+        (member("eve"), false),
+        (posing, false),
+        (stolen, false),
+        (unkept, false),
+        (member("me"), false),
+    ] {
+        assert_eq!(c.view().counts(&who), counts, "{who:?}");
+    }
+}
+
+/// Whom the person tried to remove doesn't count, and no other device of the
+/// same identity unless it's known that no barred one let it in. Other people
+/// count, also those whom a barred one invited.
+#[test]
+fn whoever_was_to_be_removed_does_not_count() {
+    let mut c = back(&["me", "ann", "bob", "bob-2", "cat"]);
+    c.bars("bob");
+    c.let_in("cat", "bob");
+    for (by, counts) in [
+        ("ann", true),
+        ("bob", false),
+        ("cat", false), // whom Bob's other device let in
+        ("", false),
+    ] {
+        c.let_in("bob-2", by);
+        assert!(!c.view().counts(&member("bob")), "by {by}");
+        assert_eq!(c.view().counts(&member("bob-2")), counts, "by {by}");
+        assert!(c.view().counts(&member("cat")), "by {by}");
+    }
+    let c = {
+        // There before this instance was: nobody can say.
+        let mut c = back(&["me", "ann", "bob", "bob-2"]);
+        c.bars("bob");
+        c
+    };
+    assert!(!c.view().counts(&member("bob-2")));
+}
+
+/// The stricter of the last confirmed policy and the instance's own says how
+/// many people it takes. What the group says now lowers nothing.
+#[test]
+fn the_stricter_policy_says_how_many() {
+    for (last, own, needed) in [
+        (None, None, 2),
+        (Some(beacons(1)), None, 2),
+        (None, Some(beacons(1)), 2),
+        (Some(beacons(1)), Some(beacons(1)), 1),
+        (Some(beacons(3)), Some(beacons(1)), 3),
+        (Some(beacons(1)), Some(beacons(3)), 3),
+        (Some(beacons(3)), None, 3),
+    ] {
+        let mut c = back(&["me", "ann", "bob", "cat", "dan"]);
+        let what = format!("{last:?} {own:?}");
+        c.last.policy.freshness = last;
+        c.last.own_policy.freshness = own;
+        c.policy.freshness = Some(beacons(1));
+        assert_eq!(c.view().needed(), needed, "{what}");
+        let people = ["ann", "bob", "cat", "dan"];
+        assert_eq!(c.after(&people[..needed - 1]), Verdict::Open, "{what}");
+        assert_eq!(c.after(&people[..needed]), Verdict::Confirmed, "{what}");
+    }
+}
+
+/// Two instances that are alone with each other before and after need nobody
+/// else, unless anything else changed or one was to be removed.
+#[test]
+fn an_unchanged_pair_confirms_itself() {
+    assert_eq!(back(&["me", "ann"]).after(&[]), Verdict::Confirmed);
+    assert_eq!(back(&["me", "ann", "ann-2"]).after(&[]), Verdict::Open);
+    let changes: [(&str, Change); 7] = [
+        ("she is barred", |c| c.bars("ann")),
+        ("her device is another", |c| c.members[1] = member("ann-2")),
+        ("her key is another", |c| {
+            c.members[1].signature_key = b"another".to_vec();
+        }),
+        ("a second device of hers", |c| {
+            c.members.push(member("ann-2"));
+        }),
+        ("another policy", |c| c.policy.max_members += 1),
+        ("a change that she never saw", |c| {
+            c.last.own_policy.max_members += 1;
+        }),
+        ("another owner", |c| c.policy.owner = member("me").identity),
+    ];
+    for (what, change) in changes {
+        let mut c = back(&["me", "ann"]);
+        change(&mut c);
+        assert_eq!(c.after(&[]), Verdict::Open, "{what}");
+    }
+}
+
+/// The anchor confirms the group alone, if it is the one of all three policies
+/// and nobody is there whom the person tried to remove.
+#[test]
+fn an_anchor_confirms_the_group() {
+    let anchored = |of: &str| {
+        Some(Freshness {
+            interval: None,
+            anchor: Some(of.into()),
+            identities: 2,
+        })
+    };
+    let case = || {
+        let mut c = back(&["me", "ann", "bob", "bob-2"]);
+        c.policies(|p| p.freshness = anchored("a"));
+        c
+    };
+    let verdict = |c: &Case, fresh| c.view().verdict(&BTreeSet::new(), fresh);
+    assert_eq!(verdict(&case(), true), Verdict::Confirmed);
+    assert_eq!(verdict(&case(), false), Verdict::Open);
+    assert_eq!(case().after(&["ann", "bob"]), Verdict::Confirmed);
+    let changes: [(&str, Change); 5] = [
+        ("no anchor before", |c| c.last.policy.freshness = None),
+        ("taken away here", |c| c.last.own_policy.freshness = None),
+        ("none now", |c| c.policy.freshness = None),
+        ("a barred one is there", |c| c.bars("bob")),
+        ("so is a device of theirs", |c| {
+            c.bars("bob");
+            c.members.retain(|m| *m != member("bob"));
+        }),
+    ];
+    for (what, change) in changes {
+        let mut c = case();
+        change(&mut c);
+        assert_eq!(verdict(&c, true), Verdict::Open, "{what}");
+    }
+    let mut c = case();
+    c.last.policy.freshness = anchored("b");
+    assert_eq!(verdict(&c, true), Verdict::Open, "another anchor");
+    let mut c = case();
+    c.policies(|p| p.freshness = None);
+    assert_eq!(verdict(&c, true), Verdict::Open, "no anchor at all");
+}
+
+/// Some changes the person has to look at, whoever confirmed the group. A
+/// member who is gone isn't one of them, nor is a new device.
+#[test]
+fn the_person_looks_at_what_changed() {
+    let changes: [(&str, Verdict, Change); 9] = [
+        ("nothing", Verdict::Confirmed, |_| {}),
+        ("somebody left", Verdict::Confirmed, |c| {
+            c.members.retain(|m| *m != member("cat"));
+        }),
+        ("a new device", Verdict::Confirmed, |c| {
+            c.members.push(member("bob-2"));
+        }),
+        ("somebody new", Verdict::Human, |c| {
+            c.members.push(member("eve"));
+        }),
+        ("another owner", Verdict::Human, |c| {
+            c.policy.owner = member("bob").identity;
+        }),
+        ("another admin", Verdict::Human, |c| {
+            c.policy.admins.push(member("bob").identity);
+        }),
+        ("verified members only, now", Verdict::Human, |c| {
+            c.policy.require_verified = true;
+        }),
+        ("verified members only, before", Verdict::Human, |c| {
+            c.last.policy.require_verified = true;
+        }),
+        ("verified members only, here", Verdict::Human, |c| {
+            c.last.own_policy.require_verified = true;
+        }),
+    ];
+    for (what, verdict, change) in changes {
+        let mut c = back(&["me", "ann", "bob", "cat"]);
+        change(&mut c);
+        assert_eq!(c.after(&["ann", "bob"]), verdict, "{what}");
+        assert_eq!(c.after(&["ann"]), Verdict::Open, "{what}, one heard");
+    }
+    let mut c = back(&["me", "ann"]);
+    c.policies(|p| p.require_verified = true);
+    assert_eq!(c.after(&[]), Verdict::Human, "a pair too");
+}
