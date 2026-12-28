@@ -307,7 +307,7 @@ async def test_a_security_alert_survives_a_crash_around_notifying(
 
 
 async def test_a_failing_adapter_hears_about_events_again(
-    cluster: Cluster, partition: Cut, heal: Cut
+    cluster: Cluster, advance: Advance
 ) -> None:
     (a, b), gid = await members(cluster, 2)
     epoch, refused = b.epoch(gid), []
@@ -322,9 +322,8 @@ async def test_a_failing_adapter_hears_about_events_again(
     await until(lambda: bool(refused))
     await until(lambda: b.epoch(gid) == epoch + 1)
     b.adapter.on_event = hear
-    await partition(b)
-    await heal(b)
-    await b.adapter.wait_for(lambda: refused[0] in {e.event_id for e in b.adapter.events}, WAIT)
+    # The next try waits for the clock, and the node may start that wait late.
+    await retried(b, advance, lambda: refused[0] in {e.event_id for e in b.adapter.events})
     await b.adapter.wait_for(lambda: bool(b.adapter.of_type("epoch_changed")), WAIT)
 
 
