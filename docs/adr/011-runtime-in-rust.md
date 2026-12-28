@@ -565,10 +565,12 @@ calling:
     result, messages lost or held, what waits, and what became of the group.
     Not shown are the types about what a browser member lacks: standing rules and
     the introductions they use, listings and knocks, invites of its own, the
-    restricted tier. `changes_unseen` isn't shown for another reason: whether a
-    browser's person sees it is not decided yet. Nor is `resync_waits`: it asks for a
-    change by the owner, which nobody can make in a browser. A test fails for a type that is
-    in neither list.
+    restricted tier. Nor is `resync_waits`: it asks for a change by the owner, which
+    nobody can make in a browser. A test fails for a type that is in neither list.
+  - **`changes_unseen` is shown:** the others may not have followed this
+    instance's changes, a removal say. Only the person can ask them another way,
+    and nothing else there would tell them. It has two numbers and a flag, no text
+    or name, and opens no action.
   - **How far it read** (`read_to`): the newest event there is, or the last of a
     full page, past the types that aren't shown too. The application passes it as
     the next `after`, so nothing is read again at each call. `gap` is about every
@@ -590,10 +592,12 @@ calling:
     - `sas_requested`: a member asks to compare short codes, until that is
       answered or withdrawn, the group changes or 10 minutes have passed. A
       restart doesn't end it. A member has one entry in a group, however many of
-      its devices ask.
+      its devices ask. It can stay for a moment after the person has started to
+      compare, so an application hides it while a comparison with that member runs.
     - An entry has the `kind`, the `group_id`, the `identity` and the time (`at`),
       never a name or a text that somebody else chose. For `close_requested`, the
-      last two are missing once retention took the event.
+      last two are missing once retention took the event. They tell who asked,
+      who may not be the owner any more.
     - Owners' requests come first, then comparisons, oldest first. There are at
       most 200, and `asks_cut` says whether some were left out.
   - **`more` says that there are notices beyond this page's.** Neither it nor

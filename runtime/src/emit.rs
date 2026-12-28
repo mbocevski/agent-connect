@@ -108,11 +108,12 @@ pub const HUMAN_EVENTS: [&str; 56] = [
 /// human's handle there (ADR-011 §7). The rest are about what a browser
 /// member lacks: standing rules, listings and knocks, invites of its own. A
 /// new event is in neither list until somebody decides, and a test says so.
-pub const BROWSER_EVENTS: [&str; 32] = [
+pub const BROWSER_EVENTS: [&str; 33] = [
     "adapter_available",
     "adapter_unavailable",
     "beacon_clock_ahead",
     "change_waiting",
+    "changes_unseen",
     "clock_differs",
     "close_requested",
     "delivery_resumed",
