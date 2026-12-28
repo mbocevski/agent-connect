@@ -148,6 +148,24 @@ fn with_claimed(data: Json, claimed: Option<&str>) -> Json {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// A message to the group `group_id` that fails alone, as a fault in the
+    /// runtime makes one: no peer can cause it at will.
+    ///
+    /// # Errors
+    ///
+    /// As when any message fails alone.
+    #[cfg(feature = "testing")]
+    pub fn fail_a_message_for_testing(&self, group_id: &str) -> Result<String, Failure> {
+        let env = serde_json::json!({"v": 0, "kind": "application", "msg_id": "m-failed",
+            "sender": "mbox-any", "group_id": group_id, "epoch": 0, "ct": ""});
+        let failure = Failure {
+            kind: crate::inbound::Kind::Fails,
+            group_id: Some(group_id.to_owned()),
+            reason: "ForTesting".into(),
+        };
+        self.fail_message(&env, &failure, None, None, false)
+    }
+
     /// Record a message that fails alone (`_fail_message`); the state
     /// recorded. `event` is the core's result for it, if it has one;
     /// `joined`, the group and invite of a Welcome the core joined;

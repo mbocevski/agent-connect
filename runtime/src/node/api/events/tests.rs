@@ -4,9 +4,9 @@
 
 use serde_json::{Value, json};
 
-use super::{After, Feed, Reader, answer, cursor};
+use super::{After, Feed, PersonsReading, Reader, answer, cursor};
 use crate::node::api::Caller;
-use crate::node::test_support::node;
+use crate::node::test_support::{Native, node};
 use crate::platform::StorageError;
 use crate::pyjson::Json;
 use crate::store::events::Event;
@@ -308,13 +308,52 @@ async fn a_human_streams_any_group_the_node_has() {
     assert_eq!((unknown.status, unknown.code.as_str()), (404, "not_found"));
 }
 
-/// The human's handle in a browser gets a comparison's events and no other,
-/// also none of a kind that nobody has listed. It marks nothing read: what
-/// the person wasn't shown stays, up to the newest `MAX_EVENT_ROWS`.
-#[tokio::test(flavor = "current_thread")]
-async fn the_browsers_human_gets_a_comparisons_events_and_marks_nothing_read() {
-    use crate::sas::{COMPARISON_EVENTS, SAS_EVENTS};
+/// `testdata/runtime-human-events.json` sorts each event of the human's: shown
+/// to a browser member's person, or not (ADR-011 §7). A new one is a decision
+/// of its own. And the API's page names each, as what the agent doesn't get.
+#[test]
+fn every_event_of_the_humans_is_sorted_for_the_browser_and_documented() {
+    use crate::emit::{BROWSER_EVENTS, HUMAN_EVENTS};
 
+    let read = |path: &str| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../");
+        std::fs::read_to_string(format!("{root}{path}")).unwrap()
+    };
+    let sorted: Value = serde_json::from_str(&read("testdata/runtime-human-events.json")).unwrap();
+    let list =
+        |name: &str| -> Vec<String> { serde_json::from_value(sorted[name].clone()).unwrap() };
+    let (shown, not_shown) = (list("shown_in_browser"), list("not_shown_in_browser"));
+    for kind in HUMAN_EVENTS {
+        let times = shown
+            .iter()
+            .chain(&not_shown)
+            .filter(|k| *k == kind)
+            .count();
+        assert_eq!(
+            times, 1,
+            "{kind}: decide whether a browser member's person sees it, and look at what it \
+             carries (ADR-011 §7)"
+        );
+    }
+    assert_eq!(shown, BROWSER_EVENTS);
+    assert_eq!(shown.len() + not_shown.len(), HUMAN_EVENTS.len());
+
+    let page = read("docs/api.md");
+    let (_, listed) = page
+        .split_once("list leaves out what only the human is told:")
+        .unwrap();
+    let (listed, _) = listed.split_once("In a browser").unwrap();
+    let missing: Vec<&str> = HUMAN_EVENTS
+        .into_iter()
+        .filter(|kind| !listed.contains(&format!("`{kind}`")))
+        .collect();
+    assert_eq!(missing, Vec::<&str>::new(), "docs/api.md");
+}
+
+/// The human's handle in a browser gets the events of its list and no other,
+/// also none of a kind that nobody has listed.
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_gets_the_listed_events_only() {
     let (_dir, node, group) = node();
     let every = crate::emit::HUMAN_EVENTS.iter().copied();
     for kind in every.chain(["member_joined", "a_kind_of_next_year"]) {
@@ -323,56 +362,58 @@ async fn the_browsers_human_gets_a_comparisons_events_and_marks_nothing_read() {
     }
     let digest = HumanDigest::for_tests("human token");
     let human = digest.admit("human token").unwrap();
-    let read = |after: Option<&str>| {
-        let got = Value::from(&node.comparison_events(&human, after).unwrap());
-        let mut events: Vec<(String, i64)> = got["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                (
-                    e["type"].as_str().unwrap().into(),
-                    e["seq"].as_i64().unwrap(),
-                )
-            })
-            .collect();
-        assert!(events.is_sorted_by_key(|(_, seq)| *seq));
-        events.sort();
-        events
-    };
-    let got = read(None);
-    let kinds: Vec<&str> = got.iter().map(|(kind, _)| kind.as_str()).collect();
-    assert_eq!(kinds, COMPARISON_EVENTS);
-    let mut expected = SAS_EVENTS.to_vec();
-    expected.push("mismatch_leave");
-    expected.sort_unstable();
-    assert_eq!(kinds, expected, "a new kind is a decision of its own");
-    let last = got.iter().map(|(_, seq)| *seq).max().unwrap();
-    assert_eq!(read(Some(&last.to_string())), []);
-    let bad = node.comparison_events(&human, Some("x")).unwrap_err();
-    assert_eq!((bad.status, bad.code.as_str()), (400, "bad_request"));
-
-    let stored = || {
-        node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None))
-            .unwrap()
-            .len()
-    };
-    let purge = |keep| {
-        node.tx(|tx| crate::store::events::purge(tx, i64::MAX, keep))
-            .unwrap();
-    };
-    purge(crate::retention::MAX_EVENT_ROWS);
-    assert!(
-        stored() >= crate::emit::HUMAN_EVENTS.len(),
-        "no age takes what wasn't read"
-    );
-    purge(5);
-    assert!(stored() <= 6, "but the bound does: {}", stored());
+    let handle = PersonsReading::default();
+    let read = |after| node.persons_events(&human, after, &handle);
+    let got = Value::from(&read(None).unwrap());
+    let mut kinds: Vec<&str> = got["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, crate::emit::BROWSER_EVENTS);
+    for bad in ["x", "99999999999999999999"] {
+        let e = read(Some(bad)).unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));
+    }
 }
 
-/// A page for the browser's human says how far it read, also past events it
-/// doesn't show. Whoever goes on from there reads none of them again, and
-/// hears of a gap only if something went since.
+/// What a browser's human does, call by call, as an application makes them.
+struct Reads<'a> {
+    node: &'a Native,
+    human: &'a crate::tokens::Human<'a>,
+    handle: PersonsReading,
+}
+
+impl Reads<'_> {
+    /// The events' numbers, `read_to` and `gap`.
+    fn read(&self, after: i64) -> (Vec<i64>, i64, bool) {
+        let after = after.to_string();
+        let got = self
+            .node
+            .persons_events(self.human, Some(&after), &self.handle);
+        let got = Value::from(&got.unwrap());
+        let seqs = got["events"].as_array().unwrap().iter();
+        let seqs = seqs.map(|e| e["seq"].as_i64().unwrap()).collect();
+        (seqs, got["read_to"].as_i64().unwrap(), got["gap"] == true)
+    }
+}
+
+fn stored(node: &Native) -> Vec<i64> {
+    let all = node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None));
+    all.unwrap().iter().map(|e| e.seq).collect()
+}
+
+/// Retention, long after everything happened.
+fn retain(node: &Native, keep: i64) {
+    node.tx(|tx| crate::store::events::purge(tx, i64::MAX, keep))
+        .unwrap();
+}
+
+/// A page says how far it read, also past events it doesn't show. Whoever
+/// goes on from there reads none of them again, and hears of a gap only if
+/// something went since.
 #[tokio::test(flavor = "current_thread")]
 async fn the_browsers_human_goes_on_past_events_it_isnt_shown() {
     let (_dir, node, group) = node();
@@ -382,44 +423,120 @@ async fn the_browsers_human_goes_on_past_events_it_isnt_shown() {
         node.emit_event(Some(&group), kind, None, &Json::Object(Vec::new()))
             .unwrap();
     };
-    let read = |after: i64| {
-        let got = node.comparison_events(&human, Some(&after.to_string()));
-        let got = Value::from(&got.unwrap());
-        let seqs = got["events"].as_array().unwrap().iter();
-        let seqs: Vec<i64> = seqs.map(|e| e["seq"].as_i64().unwrap()).collect();
-        (seqs, got["read_to"].as_i64().unwrap(), got["gap"] == true)
-    };
-    let newest = || {
-        node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None))
-            .unwrap()
-            .last()
-            .map_or(0, |e| e.seq)
+    let it = Reads {
+        node: &node,
+        human: &human,
+        handle: PersonsReading::default(),
     };
 
-    let start = newest();
-    assert_eq!(read(start), (vec![], start, false));
+    let start = stored(&node).last().copied().unwrap_or(0);
+    assert_eq!(it.read(start), (vec![], start, false));
     emit("sas_requested");
     emit("member_joined");
     emit("member_joined");
-    let (seqs, to, _) = read(start);
+    let (seqs, to, _) = it.read(start);
     assert_eq!((seqs, to), (vec![start + 1], start + 3));
     // What it has read past may go: from its last event that was a gap.
-    node.tx(|tx| crate::store::events::purge(tx, i64::MAX, 1))
-        .unwrap();
-    assert!(read(start + 1).2);
-    assert_eq!(read(to), (vec![], to, false));
-    // Never back, whatever it is asked.
-    assert_eq!(read(to + 50).1, to + 50);
+    retain(&node, 1);
+    assert!(it.read(start + 1).2);
+    assert_eq!(it.read(to), (vec![], to, false));
 
     // A full page goes no further than its last event.
     for _ in 0..super::PAGE {
         emit("sas_code");
     }
-    emit("sas_aborted");
+    emit("message_failed");
     emit("member_joined");
-    let (seqs, next, _) = read(to);
+    let (seqs, next, _) = it.read(to);
     assert_eq!((seqs.len(), next), (200, to + super::PAGE));
-    assert_eq!(read(next), (vec![next + 1], next + 2, false));
+    assert_eq!(it.read(next), (vec![next + 1], next + 2, false));
+}
+
+/// The next call's `after` says what the page has had: that is read, and
+/// retention may take it. Being answered isn't enough, since the answer may
+/// never have come.
+#[tokio::test(flavor = "current_thread")]
+async fn what_the_browsers_human_went_on_from_is_read() {
+    let (_dir, node, group) = node();
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let emit = || {
+        node.emit_event(
+            Some(&group),
+            "message_failed",
+            None,
+            &Json::Object(Vec::new()),
+        )
+        .unwrap();
+        stored(&node).last().copied().unwrap()
+    };
+    let first = emit();
+    let it = Reads {
+        node: &node,
+        human: &human,
+        handle: PersonsReading::default(),
+    };
+    let (seqs, to, _) = it.read(0);
+    assert!(seqs.contains(&first));
+    let second = emit();
+    retain(&node, 1000);
+    assert!(stored(&node).contains(&first), "answered, not read");
+    assert_eq!(it.read(to).0, [second]);
+    retain(&node, 1000);
+    let left = stored(&node);
+    assert!(!left.contains(&first) && left.contains(&second), "{left:?}");
+
+    // Another handle, as after a restart, marks nothing by its first call.
+    let next = Reads {
+        node: &node,
+        human: &human,
+        handle: PersonsReading::default(),
+    };
+    assert_eq!(next.read(second).0, Vec::<i64>::new());
+    retain(&node, 1000);
+    assert!(stored(&node).contains(&second));
+    next.read(second);
+    retain(&node, 1000);
+    assert!(!stored(&node).contains(&second));
+    // With all of the human's gone, `read_to` doesn't fall back, and what
+    // comes next is unread.
+    assert!(next.read(second).1 >= second);
+    let third = emit();
+    retain(&node, 1000);
+    assert!(stored(&node).contains(&third));
+    assert_eq!(next.read(second).0, [third]);
+}
+
+/// An `after` far ahead, however often, marks nothing that is still to come,
+/// and the answer leads back to the events there are.
+#[tokio::test(flavor = "current_thread")]
+async fn an_after_far_ahead_marks_no_event_that_is_to_come() {
+    let (_dir, node, group) = node();
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let emit = || {
+        node.emit_event(
+            Some(&group),
+            "message_failed",
+            None,
+            &Json::Object(Vec::new()),
+        )
+        .unwrap();
+        stored(&node).last().copied().unwrap()
+    };
+    let there = emit();
+    let it = Reads {
+        node: &node,
+        human: &human,
+        handle: PersonsReading::default(),
+    };
+    for far in [there + 1000, i64::MAX, i64::MAX] {
+        assert_eq!(it.read(far), (vec![], there, false));
+    }
+    let later = emit();
+    retain(&node, 1000);
+    assert!(stored(&node).contains(&later), "unread");
+    assert_eq!(it.read(there).0, [later]);
 }
 
 /// A database that fails is told as on any other call: which one, and what
@@ -431,13 +548,39 @@ async fn the_browsers_human_hears_of_a_database_that_fails() {
     let human = digest.admit("human token").unwrap();
     let store = node.databases().unwrap().store().faults().clone();
     store.fail("query", 10);
-    let e = node.comparison_events(&human, None).unwrap_err();
+    let e = node
+        .persons_events(&human, None, &PersonsReading::default())
+        .unwrap_err();
     assert_eq!((e.status, e.code.as_str()), (503, "database_unusable"));
     assert!(e.message.contains("daemon.sqlite3"), "{}", e.message);
     store.heal();
-    assert!(node.comparison_events(&human, None).is_ok());
+    assert!(
+        node.persons_events(&human, None, &PersonsReading::default())
+            .is_ok()
+    );
     // Nobody else has told of it: it could still be written, only not read.
     let all = node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None));
     let all = all.unwrap();
     assert!(all.iter().any(|e| e.kind == "database_unusable"));
+}
+
+/// A message that fails alone, as the browser module's tests make one, is told
+/// to the person, and in the agent's list nothing says so.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_hears_of_a_message_that_failed() {
+    let (_dir, node, group) = node();
+    let state = node.fail_a_message_for_testing(&group).unwrap();
+    assert_eq!(state, "failed");
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let told = node.persons_events(&human, None, &PersonsReading::default());
+    let told = Value::from(&told.unwrap());
+    let [event] = told["events"].as_array().unwrap().as_slice() else {
+        panic!("one event: {told}");
+    };
+    assert_eq!(event["type"], "message_failed");
+    assert_eq!(event["group_id"], group.as_str());
+    let agents = node.events(&Caller::Agent, None, None).unwrap();
+    assert_eq!(Value::from(&agents)["events"], json!([]));
 }

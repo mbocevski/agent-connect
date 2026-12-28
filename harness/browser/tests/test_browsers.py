@@ -1258,6 +1258,42 @@ async def test_a_comparison_whose_person_is_gone_verifies_nobody(
 
 
 @pytest.mark.timeout(240)
+@pytest.mark.parametrize("answer", ["leave", "stay"])
+async def test_a_person_answers_the_owner_who_asks_everyone_to_leave(
+    page: Page, listed_relay: RelayProcess, answer: str
+) -> None:
+    """The person hears of the request and decides, and nobody else can: the
+    agent may neither leave nor stay before that. After "stay" the agent may
+    leave again on its own judgement. The others see who left."""
+    it = await comparing(page, listed_relay)
+    group = f"/v0/groups/{it.group}"
+    close = {"kind": "control.close", "body": {"reason": "all done"}, "to": ["*"]}
+    await it.other.done("POST", f"{group}/messages", close)
+    after, asked = 0, []
+    async with asyncio.timeout(30):
+        while not asked:
+            status, page_of = await it.main.person("GET", f"/v0/events?after={after}")
+            assert status == 200, page_of
+            asked = [e for e in page_of["events"] if e["type"] == "close_requested"]
+            after = page_of["read_to"]
+            await asyncio.sleep(0.05)
+    assert asked[0]["data"]["reason"] == "all done"
+    for call, wanted in (("leave", (409, "human_decides")), ("stay", (403, "human_only"))):
+        status, refused = await it.main.call("POST", f"{group}/{call}", {})
+        assert (status, refused["code"]) == wanted
+    status, events = await it.main.call("GET", "/v0/events")
+    assert status == 200
+    assert not [e for e in events["events"] if e["type"] == "close_requested"]
+
+    status, said = await it.main.person("POST", f"{group}/{answer}", {})
+    assert status == 200, said
+    if answer == "stay":
+        assert len((await it.other.done("GET", group))["members"]) == 2
+        await it.main.done("POST", f"{group}/leave", {})
+    await it.other.until("GET", group, lambda g: len(g["members"]) == 1)
+
+
+@pytest.mark.timeout(240)
 async def test_an_app_without_the_persons_handle_says_that_it_cant_compare(
     page: Page, listed_relay: RelayProcess
 ) -> None:

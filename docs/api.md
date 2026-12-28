@@ -184,32 +184,44 @@ identity counts as someone. When the relay
 refused the send, `code` is one that SPEC 8.4 lists, or `other`. `sent: false`
 says that a queued message was never sent to the relay, so nobody has it.
 Without it, the relay may have it. With the agent token the
-list leaves out the safety policy's own events (`message_held`,
-`held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`), `invite_flooded` (one of your
-invites gets more join requests than it can hold), `join_ledger_full`
-(the join ledger itself is full), `close_requested` (the owner asks
-everyone to leave; leaving is the human's decision) and the delivery events
-(`adapter_unavailable`, `adapter_available`, `delivery_stalled`,
-`delivery_resumed`, [config.md](config.md#several-adapters)),
-`clock_differs` (this computer's clock and the relay's differ,
-[safety.md](safety.md#when-the-clock-is-wrong)),
-`queue_unserved` (messages an MCP session left,
-[adapters/mcp.md](adapters/mcp.md#messages-a-session-left)) and
-`group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
-`roles_held` (who holds a role, for a new instance of the owner) and
-`removal_failed` (whom a failed removal was for) and `change_waiting` (a
-change that neither landed nor failed for 10 minutes, and how many messages
-wait for it,
-[groups.md](groups.md#membership-events)) and `changes_unseen` (the others
-haven't been seen to follow many of your changes,
-[groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)),
-and `succession_vote`, `succession_vote_void` (a vote of yours that the
-owner's commit ended) and `owner_succeeded` ([owner
-succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
-after a short-code mismatch ended,
-[groups.md](groups.md#after-a-short-code-mismatch)), and `member_silent` (an
-instance you added has sent nothing for a day,
-[groups.md](groups.md#a-member-that-has-sent-nothing)); the human token sees them.
+list leaves out what only the human is told:
+
+- **The safety policy:** `message_held`, `held_expired`, `held_dropped`, `held_set_aside`,
+  `repeated_violations`, `message_failed` and `tier_budget_exhausted`
+  ([safety.md](safety.md)).
+- **Requests to join:** `invite_flooded` (one of your invites gets more join requests than it
+  can hold) and `join_ledger_full` (the join ledger itself is full).
+- **Deliveries:** `adapter_unavailable`, `adapter_available`, `delivery_stalled` and
+  `delivery_resumed` ([config.md](config.md#several-adapters)), and `queue_unserved` (messages
+  an MCP session left, [adapters/mcp.md](adapters/mcp.md#messages-a-session-left)).
+- **Clocks:** `clock_differs` (this computer's clock and the relay's differ,
+  [safety.md](safety.md#when-the-clock-is-wrong)) and `beacon_clock_ahead` (a member's
+  clock is ahead of this computer's).
+- **The group:** `close_requested` (the owner asks everyone to leave; leaving is the human's
+  decision), `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
+  `roles_held` (who holds a role, for a new instance of the owner), `removal_failed` (whom a
+  failed removal was for), `change_waiting` (a change that neither landed nor failed for 10
+  minutes, and how many messages wait for it, [groups.md](groups.md#membership-events)),
+  `changes_unseen` (the others haven't been seen to follow many of your changes,
+  [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)) and
+  `member_silent` (an instance you added has sent nothing for a day,
+  [groups.md](groups.md#a-member-that-has-sent-nothing)).
+- **Owner succession:** `succession_vote`, `succession_vote_void` (a vote of yours that the
+  owner's commit ended) and `owner_succeeded` ([groups.md](groups.md#owner-succession)).
+- **Short codes:** `sas_requested`, `sas_paired`, `sas_unpaired`, `sas_code`, `sas_aborted`
+  and `sas_stopped` (how a comparison goes), `mismatch_leave` (how the leave after a mismatch
+  ended, [groups.md](groups.md#after-a-short-code-mismatch)), and what became of "verified":
+  `devices_unverified`, `verified_by_device`
+  ([groups.md](groups.md#which-instances-are-verified)) and `verifications_reset`.
+- **Knocks and listings:** `knock_received`, `knock_approved`, `knock_rejected`,
+  `knock_expired`, `knock_approval_failed`, `listing_marks_full`, `owner_domain_check_failed`
+  and `owner_domain_revoked` ([discovery.md](discovery.md)).
+- **Standing rules and introductions:** `rule_changed`, `rule_cap_reached`, `rules_inert`,
+  `auto_approved`, `auto_connection_ended`, `auto_connection_end_failed`,
+  `introduction_received` and `introduction_used` ([discovery.md](discovery.md)).
+
+In a browser the human's handle gives those that can concern a member there
+([ADR-011](adr/011-runtime-in-rust.md)); everywhere else the human token sees them.
 
 `relay_misbehaviour` reports something a conforming relay doesn't do; both
 tokens see it. Its `reason` is, for example, `routing_mismatch`,

@@ -119,9 +119,9 @@
       "frozen": "5dbab36be9b4dc9b45b0b6c78796e9027a65e40d97bfbd4afcc2cae2612f164d"
     },
     "runtime-emit.json": {
-      "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, the ids batched, and the Python's HUMAN_EVENTS. The Rust runtime checks it (runtime/tests/emit_vectors.rs).",
+      "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, and the ids batched. The Rust runtime checks it (runtime/tests/emit_vectors.rs).",
       "suites": ["rust"],
-      "frozen": "c3b3650f06dfc0bf2bf8bc995fbf162c94f70d5f86c998025f3b0d7e377b50ba"
+      "frozen": "9de9ceb107836f1c9bdd7d98b2dca002f46d05d17dd5c5ea890bb0ecd48e6cf1"
     },
     "runtime-envelopes.json": {
       "description": "Engine._envelope_problem (SPEC 7.1) on envelopes of each kind with each field removed or swapped for odd values, and on random envelopes: the reason, or null; and the key spaces (inbox_sender, unchecked_sender, journal_key) of an envelope of each kind. The Rust runtime checks it (runtime/tests/envelope_vectors.rs).",

@@ -28,6 +28,8 @@ mod listing;
 mod removals;
 mod safety;
 mod send;
+#[cfg(any(test, not(feature = "native")))]
+pub use events::PersonsReading;
 pub use send::Receipt;
 pub mod status;
 pub mod trust;

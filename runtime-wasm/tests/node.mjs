@@ -31,7 +31,7 @@ function instance() {
 }
 
 const before = new Set(Reflect.ownKeys(globalThis));
-const { routes, human_events: humanEvents, comparison_events: comparisonEvents } = JSON.parse(instance().nodeSurface());
+const { routes, human_events: humanEvents, browser_events: browserEvents } = JSON.parse(instance().nodeSurface());
 const seen = []; // every event the agents' streams gave
 
 /** What `f` answers once it answers anything but nothing. */
@@ -194,14 +194,16 @@ try {
     else assert.equal(said.http, 403, `human: ${method} ${path}`);
   }
   assert.deepEqual(open.sort(), [
-    "GET /v0/events", // a comparison's only, below
+    "GET /v0/events", // by a list, below
     "GET /v0/groups/{gid}/sas/runs/{run}",
+    "POST /v0/groups/{gid}/leave",
     "POST /v0/groups/{gid}/members/{identity}/sas",
     "POST /v0/groups/{gid}/members/{identity}/verify",
     "POST /v0/groups/{gid}/sas/mismatch",
     "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
     "POST /v0/groups/{gid}/sas/runs/{run}/labels",
     "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",
+    "POST /v0/groups/{gid}/stay",
   ]);
   // No other method or spelling of a path gets round the list.
   for (const [method, target] of [
@@ -296,15 +298,36 @@ try {
   await done(bob.human("POST", verify, { verified: false }));
   assert.equal(await trust(bob), false);
 
-  // The human's handle gives a comparison's events and no other of the
-  // human's, though the node has some.
+  // A message is lost: the person hears so.
+  assert.equal(bob.made.failAMessage(group), "failed");
+  // The human's handle gives the listed events and no others, though the node
+  // has some.
   const { events: told, read_to: readTo } = await done(bob.human("GET", "/v0/events?after=0"));
-  const comparison = new Set(comparisonEvents);
-  assert.ok(told.some((e) => e.type === "sas_code"), JSON.stringify(told));
-  assert.deepEqual(told.filter((e) => !comparison.has(e.type)), []);
-  assert.ok(bob.made.recorded().some((kind) => !comparison.has(kind)), "others were recorded");
+  const listed = new Set(browserEvents);
+  for (const kind of ["sas_code", "message_failed"]) {
+    assert.ok(told.some((e) => e.type === kind), `${kind}: ${JSON.stringify(told)}`);
+  }
+  assert.deepEqual(told.filter((e) => !listed.has(e.type)), []);
+  assert.ok(bob.made.recorded().some((kind) => !listed.has(kind)), "others were recorded");
   assert.ok(readTo >= told.at(-1).seq);
   assert.deepEqual((await done(bob.human("GET", `/v0/events?after=${readTo}`))).events, []);
+
+  // -- the owner asks everyone to leave --------------------------------------
+  // Only bob's person answers, and only through the person's handle.
+  const close = { kind: "control.close", body: { reason: "all done" }, to: ["*"] };
+  await done(alice.tester("POST", `/v0/groups/${group}/messages`, close));
+  const wanted = await until("the request", async () =>
+    (await done(bob.human("GET", `/v0/events?after=${readTo}`))).events.find((e) => e.type === "close_requested"),
+  );
+  assert.equal(wanted.data.reason, "all done");
+  const tried = [];
+  for (const answer of ["leave", "stay"]) {
+    const { http, code } = await bob.agent("POST", `/v0/groups/${group}/${answer}`, {});
+    tried.push([http, code]);
+  }
+  assert.deepEqual(tried, [[409, "human_decides"], [403, "human_only"]]);
+  assert.equal((await done(bob.human("POST", `/v0/groups/${group}/stay`, {}))).status, "staying");
+  assert.equal((await others(alice)).length, 1);
 
   // "The codes differ" does what it does on any host: this instance leaves.
   const [, second] = await compare();
@@ -313,9 +336,12 @@ try {
   assert.equal(left.status, "left");
   await until("bob gone", async () => (await others(alice)).length === 0);
 
-  // No agent saw an event that is the human's: both nodes compared codes, and
-  // alice's human approved a join.
-  assert.ok(bob.made.recorded().includes("sas_requested"), "bob's node holds the request");
+  // No agent saw an event that is the human's: both nodes compared codes,
+  // alice's human approved a join, and bob's lost a message and was asked to
+  // leave.
+  for (const kind of ["sas_requested", "message_failed", "close_requested"]) {
+    assert.ok(bob.made.recorded().includes(kind), `bob's node holds ${kind}`);
+  }
   await alice.events();
   await bob.events();
   const kinds = new Set(seen.map((e) => e.kind ?? e.event ?? e.type));

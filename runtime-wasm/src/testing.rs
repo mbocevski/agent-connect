@@ -425,6 +425,15 @@ impl TestMember {
         }))
     }
 
+    /// One message to this member fails alone, as through a fault.
+    #[wasm_bindgen(js_name = failAMessage)]
+    pub fn fail_a_message(&self, group_id: &str) -> Result<String, JsError> {
+        let node = self.node.as_ref().ok_or_else(|| JsError::new("stopped"))?;
+        node.inner()
+            .fail_a_message_for_testing(group_id)
+            .map_err(|e| JsError::new(&e.reason))
+    }
+
     /// The kinds of the events the node has recorded, the human's too.
     pub fn recorded(&self) -> Result<Vec<String>, JsError> {
         use agentconnect_runtime::platform::Storage as _;
@@ -515,7 +524,7 @@ pub fn node_surface() -> String {
     json!({
         "routes": routes,
         "human_events": agentconnect_runtime::emit::HUMAN_EVENTS.as_slice(),
-        "comparison_events": agentconnect_runtime::sas::COMPARISON_EVENTS.as_slice(),
+        "browser_events": agentconnect_runtime::emit::BROWSER_EVENTS.as_slice(),
     })
     .to_string()
 }

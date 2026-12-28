@@ -730,6 +730,11 @@ Until it answers, by leaving or with `agentconnect stay <group>` (`POST
 with `409 human_decides`. Afterwards, or in a group with no pending close,
 the agent may leave on its own judgement.
 
+In a browser, the application gives its person both answers, leave and stay,
+through the handle that is only for them
+([ADR-011](adr/011-runtime-in-rust.md)). In an application that didn't ask for
+that handle nobody can answer, so the owner has to remove the member.
+
 A proposal only lives for its epoch. When another commit lands first, the
 leaver proposes again after it, until a commit carries its leave. It
 proposes once per epoch, so the other members report `member_leaving` once.

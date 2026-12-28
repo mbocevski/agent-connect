@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use agentconnect_core::rng::Rng;
-use agentconnect_runtime::emit::{Causes, HUMAN_EVENTS, Recording, emit, event_id};
+use agentconnect_runtime::emit::{Causes, Recording, emit, event_id};
 use agentconnect_runtime::inbound::Failure;
 use agentconnect_runtime::pyjson::{self, Json};
 use serde_json::Value;
@@ -130,26 +130,6 @@ fn events_are_recorded_as_the_python_records_them() {
     log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-emit.json");
     let (v, ordered) = ordered::load(path);
-    // The Python's, and those the Rust runtime has added since.
-    let mut human = strings(&v["human_events"]);
-    human.extend(
-        [
-            "change_waiting",
-            "changes_unseen",
-            "clock_differs",
-            "devices_unverified",
-            "held_dropped",
-            "verified_by_device",
-            "member_silent",
-            "queue_unserved",
-            "removal_failed",
-            "roles_held",
-            "succession_vote_void",
-        ]
-        .map(str::to_owned),
-    );
-    human.sort();
-    assert_eq!(human, HUMAN_EVENTS);
     let cases = v["cases"].as_array().unwrap();
     let ordered_cases = ordered::items(ordered::at(&ordered, "cases"));
     assert!(cases.len() > 200);
