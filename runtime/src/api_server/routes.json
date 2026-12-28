@@ -835,6 +835,9 @@
         "self": "str",
         "peer": "str"
       },
+      "committers?": [
+        "str"
+      ],
       "stop_text?": "str",
       "unpaired_text?": "str",
       "warning_text?": "str"
@@ -847,7 +850,7 @@
     "method": "GET",
     "path": "/v0/groups/{gid}/sas/runs/{run}",
     "handler": "_sas_run",
-    "summary": "A SAS run: `state` (`starting`, `waiting`, `exchanging`, `done`, `aborted`), the code and both instance labels once `done`, `unpaired` (and `unpaired_text`) when the run is still unpaired after 60 s, the abort `reason`, whether it was a `warning` (and the `committer` whose commit ended it), `next` when the daemon restarted the run in a new epoch, and `stopped` after two warnings with the member. `answerable` is whether `same` can still be recorded for it.",
+    "summary": "A SAS run: `state` (`starting`, `waiting`, `exchanging`, `done`, `aborted`), the code and both instance labels once `done`, `unpaired` (and `unpaired_text`) when the run is still unpaired after 60 s, the abort `reason`, whether it was a `warning` (and the `committer` whose commit ended it), `next` when the daemon restarted the run in a new epoch, and `stopped` after two warnings with the member, with `committers`: the identities of the members whose commits ended those comparisons. `answerable` is whether `same` can still be recorded for it.",
     "request": null,
     "response": {
       "run": "str",
@@ -887,6 +890,9 @@
         "self": "str",
         "peer": "str"
       },
+      "committers?": [
+        "str"
+      ],
       "stop_text?": "str",
       "unpaired_text?": "str",
       "warning_text?": "str"
@@ -939,6 +945,9 @@
         "self": "str",
         "peer": "str"
       },
+      "committers?": [
+        "str"
+      ],
       "stop_text?": "str",
       "unpaired_text?": "str",
       "warning_text?": "str"
@@ -991,6 +1000,9 @@
         "self": "str",
         "peer": "str"
       },
+      "committers?": [
+        "str"
+      ],
       "stop_text?": "str",
       "unpaired_text?": "str",
       "warning_text?": "str"
