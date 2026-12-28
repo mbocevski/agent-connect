@@ -184,8 +184,15 @@ try {
     "/v0/approvals/{rid}/approve",
     // Confirming one's own device by hand isn't offered in a browser.
     "/v0/groups/{gid}/own-devices",
+    // Nor is, so far, a group that the device came back to.
+    "/v0/groups/{gid}/resync",
+    "/v0/groups/{gid}/resync/confirm",
   ]) {
     assert.ok(humans.some((r) => r.path === path), `${path} isn't the human's`);
+  }
+  for (const [method, path] of [["GET", "/v0/groups/g/resync"], ["POST", "/v0/groups/g/resync/confirm"]]) {
+    const said = await bob.human(method, path);
+    assert.deepEqual([said.http, said.code], [403, "human_only"], `human: ${method} ${path}`);
   }
   for (const { method, path } of humans) {
     const target = path.replaceAll(/[{}]/g, "");

@@ -11,13 +11,14 @@ use super::Node;
 use super::apply::run_to_end;
 use super::groups::GroupsHost;
 use super::inbound::storage;
+use super::joiner::NodeJoiner;
 use super::tx::InTx;
 use crate::groups::GroupError;
 use crate::groups::rejoin::rejoined_unread;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::membership::MEMBERS_UNTOLD;
+use crate::store::membership::{MEMBERS_UNTOLD, Unconfirmed};
 use crate::store::{self, groups, invites};
 use crate::welcome::{self, Joined};
 
@@ -158,10 +159,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     .map_err(|e| host.failure(group_id, e))?;
             }
             if back {
-                let now = t.now_secs();
+                let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
+                let older = NodeJoiner::new(self)?.opened_before_return(&gid)?;
+                let unconfirmed = Unconfirmed {
+                    since: t.now_secs(),
+                    older: older.into_iter().collect(),
+                    ..Unconfirmed::default()
+                };
                 t.stored(|tx| {
                     store::admissions::keep_confirmed(tx, group_id)?;
-                    store::membership::set_unconfirmed(tx, group_id, now)?;
+                    store::membership::set_unconfirmed(tx, group_id, &unconfirmed)?;
                     store::membership::unverify(tx, group_id)
                 })?;
             } else {

@@ -513,6 +513,20 @@ calling:
     the person compares codes instead. For another device of their own
     (`own-devices`) there is no other way here, but a browser member's identity
     has no second device so far.
+  - **Confirming a group that the device came back to** (ADR-014) is decided
+    (2026-12-28), and closed until the version that switches the way back on.
+    That version opens two routes to the person: what changed in the group
+    (`GET /v0/groups/{gid}/resync`) and confirming it
+    (`POST /v0/groups/{gid}/resync/confirm`).
+    - **Why:** usually the members confirm the group by themselves. If too few of
+      them are left, only the person can, as in a group of three that one member
+      has left. Without the routes they could only leave and ask for a new invite.
+    - **What it costs:** a script in the page could confirm a false copy, and the
+      agent's messages that waited would go to whoever made it. Such a script can
+      already use the member's keys and confirm a comparison (below).
+    - **On these conditions:** the changes are shown before, confirming takes a
+      click of its own, the agent's handle has neither route, and the plan gets a
+      security review before the code.
   - **The channel says who is calling,** never a field in a message: one port for
     the agent and one for the human. A second tab never gets the human's.
     The page's script (`js/supervisor.js`) sends the worker the human's port

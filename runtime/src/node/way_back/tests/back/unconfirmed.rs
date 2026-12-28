@@ -223,11 +223,13 @@ impl Trip {
 
     /// The core joins by `welcome`, and the node can't record it: the message
     /// fails alone once its tries are used up, or `bare`, as the last resort.
-    async fn fails_to_return(&self, welcome: &Value, bare: bool) {
+    pub(super) async fn fails_to_return(&self, welcome: &Value, bare: bool) {
         let points = self.node.failpoints_for_tests();
         points.arm("welcome.in_tx", Action::Error, 1).unwrap();
         self.node.route_env(welcome).await.unwrap_err();
-        let entry = self.node.journal_pending().unwrap().remove(0);
+        let mut entries = self.node.journal_pending().unwrap();
+        entries.retain(|e| e.welcome);
+        let entry = entries.remove(0);
         if bare {
             assert!(crate::journal::fail_entry_bare(&self.node, &entry).await);
             return;
@@ -410,7 +412,9 @@ async fn a_connection_that_goes_on_lifts_no_decision() {
                 ),
             );
         }
-        write(&w.node, "UPDATE auto_connections SET introducer = 'ivy'");
+        let ivy = member(&w.clock, "ivy").instance().identity().to_owned();
+        let introduced = format!("UPDATE auto_connections SET introducer = '{ivy}'");
+        write(&w.node, &introduced);
         if how == "lifetime" {
             let soon = w.node.now_secs() + 3600;
             let limit = format!("UPDATE auto_connections SET expires_at = {soon}");
@@ -432,7 +436,7 @@ async fn a_connection_that_goes_on_lifts_no_decision() {
             said.unwrap();
         }
         if how == "revoked" {
-            let said = w.node.trust_revoke_introduced(&human, "ivy", &[]);
+            let said = w.node.trust_revoke_introduced(&human, &ivy, &[]);
             said.unwrap();
         }
         let whole = how == "revoked with every device";

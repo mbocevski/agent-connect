@@ -82,6 +82,18 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeJoiner<'n, T, M> {
             .collect())
     }
 
+    /// The agent's messages that the core opened of the group before it came back
+    /// by the Welcome that still waits, as [`Self::opened_before_join`].
+    pub(super) fn opened_before_return(
+        &self,
+        gid: &[u8],
+    ) -> Result<Vec<(String, String)>, Failure> {
+        let pending = self.node.journal_pending().map_err(storage)?;
+        let of_group = pending.iter().rfind(|e| e.welcome && e.group_id == gid);
+        let welcome = of_group.map_or("", |e| e.key.as_str());
+        self.opened_before_join(gid, welcome, true)
+    }
+
     fn client(&self) -> super::ClientGuard<'_> {
         self.databases
             .client()

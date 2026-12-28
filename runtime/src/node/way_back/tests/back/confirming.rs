@@ -64,7 +64,7 @@ async fn a_code_from_before_the_return_is_refused() {
         w.both_read(|policy| policy.max_members -= 1);
     }
     let cat = w.cat.client.instance().identity().to_owned();
-    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance(), "first");
     w.node
         .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
         .unwrap();
@@ -78,7 +78,7 @@ async fn a_code_from_before_the_return_is_refused() {
     assert_eq!(same(&run).unwrap_err().code, "stale_epoch");
     let verified = "SELECT identity FROM members WHERE verified = 1 AND identity != ''";
     assert!(!w.texts(verified).contains(&cat));
-    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+    let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance(), "second");
     same(&run).unwrap();
     assert!(w.texts(verified).contains(&cat));
 }
@@ -101,7 +101,7 @@ async fn matching_codes_are_kept_with_the_return() {
         }
         w.missed();
         w.returns();
-        let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
+        let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance(), "once");
         let verify = |ok, run| {
             let said = w
                 .node
@@ -145,7 +145,7 @@ impl Trip {
     fn compares(&self, peer: &Instance) {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
-        let run = shows_a_code(&self.node, &self.group, &human, peer);
+        let run = shows_a_code(&self.node, &self.group, &human, peer, peer.identity());
         self.node
             .verify_member(
                 &human,
@@ -339,38 +339,47 @@ async fn a_pair_is_confirmed_at_once() {
 /// What was heard before a second return says nothing for the group that the
 /// node is in after it. Here Dan, who saw none of the later changes, leads it
 /// into a copy with lower epochs, and a beacon that Cat sent into the first
-/// group was opened before that and is only recorded after it.
+/// group was opened before that and is only recorded after it. The same if the return can't be recorded.
 #[tokio::test]
 async fn each_return_is_confirmed_by_itself() {
-    let mut w = trip();
-    let mut dan = w.dan_joins();
-    let missed = w.missed();
-    dan.group.process(&dan.client, &missed).unwrap();
-    w.returns();
-    let from_ann = beacon(&mut w.ann, &w.group);
-    w.hears(&from_ann).await;
-    for _ in 0..3 {
-        w.both_read(|policy| policy.max_members -= 1);
-    }
-    let from_cat = beacon(&mut w.cat, &w.group);
-    let points = w.node.failpoints_for_tests();
-    points.arm("receive.after_core", Action::Error, 1).unwrap();
-    assert!(w.node.route_env(&from_cat).await.is_err());
+    for fails in [false, true] {
+        let mut w = trip();
+        let mut dan = w.dan_joins();
+        let missed = w.missed();
+        dan.group.process(&dan.client, &missed).unwrap();
+        w.returns();
+        let from_ann = beacon(&mut w.ann, &w.group);
+        w.hears(&from_ann).await;
+        for _ in 0..3 {
+            w.both_read(|policy| policy.max_members -= 1);
+        }
+        let from_cat = beacon(&mut w.cat, &w.group);
+        let points = w.node.failpoints_for_tests();
+        points.arm("receive.after_core", Action::Error, 1).unwrap();
+        assert!(w.node.route_env(&from_cat).await.is_err());
 
-    w.clock.advance(Duration::from_hours(25));
-    w.node
-        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
-        .unwrap();
-    let asked = w.asks();
-    let welcome = answer_of(&mut dan, &w, &asked);
-    assert!(welcome["epoch"].as_u64() < from_cat["epoch"].as_u64());
-    w.node.on_welcome_env(&welcome).unwrap();
-    w.node.replay().await.unwrap();
-    let heard = "SELECT json_extract(value, '$.heard') FROM kv WHERE key LIKE 'unconfirmed/%'";
-    assert_eq!(w.texts(heard), ["[]"]);
-    let from_dan = beacon(&mut dan, &w.group);
-    w.hears(&from_dan).await;
-    assert!(!w.is_confirmed(), "two others spoke for another group");
+        w.clock.advance(Duration::from_hours(25));
+        w.node
+            .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+            .unwrap();
+        let asked = w.asks();
+        let welcome = answer_of(&mut dan, &w, &asked);
+        assert!(welcome["epoch"].as_u64() < from_cat["epoch"].as_u64());
+        if fails {
+            w.fails_to_return(&welcome, true).await;
+        } else {
+            w.node.on_welcome_env(&welcome).unwrap();
+        }
+        w.node.replay().await.unwrap();
+        let heard = "SELECT json_extract(value, '$.heard') FROM kv WHERE key LIKE 'unconfirmed/%'";
+        assert_eq!(w.texts(heard), ["[]"], "{fails}");
+        if fails {
+            continue;
+        }
+        let from_dan = beacon(&mut dan, &w.group);
+        w.hears(&from_dan).await;
+        assert!(!w.is_confirmed(), "two others spoke for another group");
+    }
 }
 
 /// An instance whose group isn't confirmed sends no beacon, but the others needn't
