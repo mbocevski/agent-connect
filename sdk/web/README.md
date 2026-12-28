@@ -52,6 +52,11 @@ await member.acceptInvite(link);
   message is done when the handler is: if it throws or rejects, the same one
   comes again later, after one second at first and up to five minutes, and what
   follows in that group waits. Other groups go on.
+- **Give up on a message** that fails again and again: let the handler return
+  after some `attempt`s. Until then its group stands still, and all that waits
+  there is read anew every two minutes.
+- **A message can still come** for up to two minutes after its sender's
+  connection was ended, if the page had fetched it before.
 - **A message can come twice** if the page or its worker ends before the member
   has noted that it was handled. `message.key` stays the same.
 - **Without `onMessage`,** messages wait in the browser, the newest 10,000.

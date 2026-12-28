@@ -456,7 +456,27 @@ test("a message without text says what it is, and nothing of its content", async
   }
 });
 
-test("a text with a file says that there is more", async () => {
-  const m = await shown((row) => row.a2a.parts.push({ url: "https://x.example/a" }));
-  assert.deepEqual([m.kind, m.untrusted.text, m.otherParts], ["text", "hello", true]);
+test("whatever comes with a text is told, wherever it is", async () => {
+  const more = [
+    { parts: [{ text: "hi" }, { url: "https://x.example/a" }] },
+    { parts: [{ text: "hi", data: { a: 1 } }] },
+    { parts: [{ text: "hi" }, "what"] },
+    ...["text", "data", "file", "raw", "url"].map((field) => ({ parts: [{ text: "hi" }], [field]: "x" })),
+  ];
+  const plain = [{ parts: [{ text: "hi" }] }, { messageId: "m", role: "ROLE_AGENT", parts: [{ text: "hi", metadata: {} }] }];
+  // A text is one of the parts (SPEC 7.2), and nothing else is taken for one.
+  const none = [{ text: "hi" }, { text: "hi", parts: [{ data: { a: 1 } }] }, { text: "hi", data: { a: 1 } }];
+  for (const [bodies, expected] of [
+    [more, ["text", "hi", true]],
+    [plain, ["text", "hi", false]],
+    [none, ["other", null, undefined]],
+  ]) {
+    for (const body of bodies) {
+      got = [];
+      queue = new Queue();
+      messages = new Messages((...args) => queue.ask(...args), (m) => void got.push(m));
+      const m = await shown((row) => (row.a2a = body));
+      assert.deepEqual([m.kind, m.untrusted.text, m.otherParts], expected, JSON.stringify(body));
+    }
+  }
 });
