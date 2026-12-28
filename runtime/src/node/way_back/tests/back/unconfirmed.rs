@@ -374,6 +374,10 @@ async fn a_connection_that_the_person_was_wrong_about_goes_on() {
         let ending = if revoked { " revoked" } else { "" };
         assert_eq!(w.texts(WENT_ON), [format!("{cat} 0 {limit}{ending}")]);
         assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"]);
+        // Still without her: nothing is decided by that.
+        w.back_through(&mut dan);
+        w.confirmed_by(word);
+        assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"]);
         w.cat_is_in_dans_copy(&mut dan);
         w.back_through(&mut dan);
         w.confirmed();
@@ -668,6 +672,11 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
     ] {
         assert!(message.contains(&part), "{part}: {message}");
     }
+    // The refusal needs the core, and there is another if it can't be read.
+    let databases = w.node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    assert_eq!(w.abandons(&cat).unwrap_err().0, "internal");
+    databases.core_faults().heal();
     assert!(w.held());
     assert_eq!(w.texts(QUEUED).len(), 1);
     w.back_in_the_real_group();
