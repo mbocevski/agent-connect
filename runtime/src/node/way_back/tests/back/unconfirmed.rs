@@ -512,6 +512,12 @@ pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
 
 /// The envelopes themselves.
 pub(super) async fn sends_all(w: &Trip, peer: &mut Peer) -> Vec<Value> {
+    let accepted = |env: &Value| json!({"t": "accepted", "msg_id": env["msg_id"]});
+    sends_with(w, peer, accepted).await
+}
+
+/// The same, with the relay's answer to each.
+async fn sends_with(w: &Trip, peer: &mut Peer, answer: impl Fn(&Value) -> Value) -> Vec<Value> {
     let mut worker = std::pin::pin!(w.node.outbox_worker());
     let mut sent = Vec::new();
     for _ in 0..200 {
@@ -522,8 +528,7 @@ pub(super) async fn sends_all(w: &Trip, peer: &mut Peer) -> Vec<Value> {
         };
         let frame: Value = serde_json::from_str(&frame).unwrap();
         let env = &frame["env"];
-        let msg_id = env["msg_id"].as_str().unwrap();
-        say(peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        say(peer, &answer(env));
         sent.push(env.clone());
     }
     sent
@@ -677,6 +682,49 @@ async fn a_failed_return_that_cant_be_recorded_is_tried_again() {
 }
 
 const OPEN: &str = "SELECT kind || ' ' || state FROM outbox WHERE state != 'done' ORDER BY seq";
+
+/// Two months in a copy whose relay refuses every commit. The node, an admin's,
+/// goes on trying to renew its key, always with the same commit, so it costs no
+/// more than one key. It can still ask for its way back to the real group.
+#[tokio::test]
+async fn the_way_back_outlasts_a_copy_that_refuses_everything() {
+    let mut w = trip();
+    w.removes_members();
+    let mut peer = back_online(&mut w).await;
+    let connection = w.node.link.connections();
+    crate::receive::Dispatching::caught_up(&w.node, connection);
+    let refuses = |env: &Value| match env["kind"].as_str() {
+        Some("commit") => json!({"t": "error", "code": "bad_request", "msg_id": env["msg_id"]}),
+        _ => json!({"t": "accepted", "msg_id": env["msg_id"]}),
+    };
+    let mut commits = Vec::new();
+    for _ in 0..20 {
+        w.clock.advance(Duration::from_hours(3 * 24));
+        w.node
+            .transact(None, |t| crate::node::renewal::check(t, &w.group))
+            .unwrap();
+        for env in sends_with(&w, &mut peer, refuses).await {
+            if env["kind"] == "commit" {
+                commits.push(env["msg_id"].clone());
+            }
+        }
+    }
+    let sent = commits.len();
+    assert!(sent > 5, "{sent}");
+    commits.dedup();
+    assert_eq!(commits.len(), 1);
+    w.missed();
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    let asked = w.asks();
+    // Ann reads it. She couldn't answer here: MLS holds the lifetime of the key in
+    // it against the system's clock, which isn't two months ahead.
+    let epoch = u64::try_from(asked.epoch).unwrap();
+    let ann = &w.ann;
+    let opened = (ann.group).open_resync(&ann.client, &w.node.mailbox(), epoch, &asked.ct);
+    assert!(opened.unwrap().is_some());
+}
 
 /// Until the group is confirmed, only what every copy may see goes out, past
 /// what waits before it. The rest goes then, each once and in its order.
