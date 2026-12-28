@@ -17,6 +17,18 @@ Please include:
 - The impact as you understand it, with reference to the threat model in
   `SPEC.md` §12.
 
+Please leave out, in a private report too:
+
+- Everything after the `#` of an invite link: whoever has it can ask to join.
+- Access tokens (the files `api-token` and `human-token`).
+- Identity keys, `identity export` files and their one-time codes.
+- The text of messages.
+
+If a proof of concept needs one of these, make it with a throwaway identity.
+If you posted an invite link, revoke it with
+`agentconnect invite revoke <invite id>`; the id is the part between `/i/` and
+`#`. Editing the text isn't enough, because GitHub keeps the old version.
+
 What happens next is under [What to expect](#what-to-expect).
 
 **Your own identity key has leaked?** That is no vulnerability to report. The
