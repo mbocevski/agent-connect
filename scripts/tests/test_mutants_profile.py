@@ -4,6 +4,7 @@ are built as the tests build them, so a mutant behaves as it would there."""
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -30,3 +31,15 @@ def test_mutants_build_with_a_profile_that_optimises_only_dependencies() -> None
 def test_a_short_baseline_doesnt_shorten_a_mutants_timeout_to_seconds() -> None:
     timeout = _toml(".cargo/mutants.toml")["minimum_test_timeout"]
     assert timeout >= 120
+
+
+def test_no_test_module_of_core_is_mutated() -> None:
+    """cargo-mutants passes over a module marked ``#[cfg(test)]``, and doesn't
+    recognise ``cfg(all(test, ...))``: it then mutates the test helpers, which
+    no test can catch, and the nightly shard fails on one that survives."""
+    hidden = [
+        f"{path.relative_to(REPO)}: {found.group()}"
+        for path in sorted((REPO / "core" / "src").rglob("*.rs"))
+        for found in re.finditer(r"#\[cfg\(all\(\s*test\b[^\]]*\]", path.read_text())
+    ]
+    assert hidden == [], "split it: #[cfg(test)] and the rest in an attribute of its own"

@@ -4835,7 +4835,8 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
 
 mod resync_ask;
 mod resync_commit;
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod resync_commit_tests;
 pub use resync_ask::{LastConfirmed, LastKnown, NotedRemoval, ResyncOut, Resynced};
 pub use resync_commit::{OpenedResync, ResyncedMember};
@@ -4844,29 +4845,34 @@ pub(crate) use resync_commit::{open_welcome, seal_welcome, split_welcome, welcom
 
 #[cfg(test)]
 mod add_lifetime_tests;
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod commit_check_tests;
 #[cfg(test)]
 mod group_mode_tests;
 #[cfg(test)]
 mod knock_tests;
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod leaf_key_tests;
 #[cfg(test)]
 mod leaf_lifetime_tests;
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod refused_commit_tests;
 #[cfg(test)]
 mod refused_join_tests;
 #[cfg(test)]
 mod rejoin_tests;
-#[cfg(all(test, feature = "sqlite", unix))]
+#[cfg(test)]
+#[cfg(all(feature = "sqlite", unix))]
 mod reopen_tests;
 #[cfg(test)]
 mod resync_key_tests;
 #[cfg(test)]
 mod sas_grind_tests;
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod store_refusal_tests;
 #[cfg(test)]
 mod tests;

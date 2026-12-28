@@ -754,6 +754,7 @@ impl Group {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 #[path = "resync_ask_tests.rs"]
 mod tests;
