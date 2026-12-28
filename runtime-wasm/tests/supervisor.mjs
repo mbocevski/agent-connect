@@ -677,6 +677,11 @@ console.log("supervisor: a worker that ended is replaced, later each time, and n
   await supervisor.stop();
   offline();
   assert.deepEqual(workers.map(told), [2, 1]);
+  // Nobody could stop one that couldn't even begin: it leaves nothing behind.
+  let listening = 0;
+  const other = { addEventListener: () => (listening += 1), removeEventListener() {} };
+  assert.throws(() => made({ page: other, refuse: () => true }), /no worker/);
+  assert.equal(listening, 0);
 }
 
 // The worker closes its connections then, and the module hears at once that they

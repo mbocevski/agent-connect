@@ -126,9 +126,9 @@ export class Supervisor {
       cancel: (timer) => clearTimeout(timer),
       ...time,
     };
+    this.#begin();
     this.#page = page;
     page.addEventListener?.("offline", this.#offline);
-    this.#begin();
   }
 
   // Calls the export `name` in the worker.
