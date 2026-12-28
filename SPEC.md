@@ -1719,7 +1719,11 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    implementation), and MUST wait longer still after each connection that it
    dropped for want of an answer, until one is answered: the relay sends an
    unacknowledged message again from its start, and with the same wait it would
-   never arrive. `ping` tells the relay nothing about the user that the open
+   never arrive. The page's own long message hides the `ping` behind it in the
+   same way, and a browser doesn't show when a message has left. So the page
+   SHOULD also wait at least until everything it sent before the `ping` should
+   have arrived at the lowest rate a relay accepts (4 KiB/s in this
+   implementation). `ping` tells the relay nothing about the user that the open
    connection doesn't: it holds no data and comes at fixed times, and that the
    client is a page shows in the headers a browser sends when it connects. A
    `rate_limited` with the detail `frame rate exceeded` or `send rate

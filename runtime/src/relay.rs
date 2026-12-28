@@ -611,6 +611,8 @@ struct Outbound {
 /// under the same `msg_id` (the link went down and the frame was sent again).
 struct Waiter {
     request: u64,
+    /// When its frame has arrived, at the slowest ([`Link::arrived_by`]).
+    arrived_by: Duration,
     answer: oneshot::Sender<Result<Value, RelayError>>,
 }
 
@@ -796,6 +798,9 @@ fn ping_after(traffic: &Traffic, names_ping: bool) -> u32 {
 /// that answer waits behind whatever the relay is sending, and a long message
 /// on a slow line can take longer than the ping is given. Where only whole
 /// frames show, that message shows too late, and the ping is given longer.
+/// There the ping itself also waits behind what was sent before it, unseen, so
+/// it is given at least the time in which that has arrived
+/// ([`SLOWEST_UPLOAD`]).
 struct Silence {
     traffic: Traffic,
     /// Looks without anything received after which to ping.
@@ -811,6 +816,9 @@ struct Silence {
     looks: u32,
     /// A ping waits for its answer.
     pinged: bool,
+    /// When what was sent before that ping has arrived, at the slowest, on
+    /// [`Timer::running`]'s time; zero where the host sees what leaves.
+    arrived_by: Duration,
 }
 
 impl Silence {
@@ -823,6 +831,7 @@ impl Silence {
             looked: now,
             looks: 0,
             pinged: false,
+            arrived_by: Duration::ZERO,
         }
     }
 
@@ -852,8 +861,10 @@ impl Silence {
         *self = Self::new(self.traffic.clone(), self.after, given, now);
     }
 
-    /// Look at the connection, [`LOOK_EVERY`] after the last time.
-    fn look(&mut self, now: SystemTime) -> Look {
+    /// Look at the connection, [`LOOK_EVERY`] after the last time. `running`
+    /// and `arrived_by` (see [`Link::arrived_by`]) are on
+    /// [`Timer::running`]'s time.
+    fn look(&mut self, now: SystemTime, running: Duration, arrived_by: Duration) -> Look {
         // The clock moved much further than the timer waited: the machine
         // slept, most likely. The connection may be long gone, so ask.
         let slept = now
@@ -872,12 +883,15 @@ impl Silence {
             self.pinged = false;
         }
         if self.pinged {
-            if self.looks >= self.given {
+            if self.looks >= self.given && running >= self.arrived_by {
                 return Look::Gone;
             }
         } else if slept || self.looks >= self.after {
             self.looks = 0;
             self.pinged = true;
+            if self.traffic.whole_frames() {
+                self.arrived_by = arrived_by;
+            }
             return Look::Ping;
         }
         Look::Wait
@@ -1243,7 +1257,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                         self.link().heard = Some(at);
                     }
                     let Some(silence) = silence.as_mut() else { continue };
-                    let look = silence.look(now);
+                    let arrived_by = self.link().arrived_by;
+                    let look = silence.look(now, self.timer.running(), arrived_by);
                     self.link().patience = Some(silence.given);
                     match look {
                         Look::Gone => {
@@ -1428,6 +1443,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if let Some(waiter) = link.pending.remove(msg_id) {
+                    // Only what was handed over after it is still on its way.
+                    let rest = link.arrived_by.saturating_sub(waiter.arrived_by);
+                    link.arrived_by = link.arrived_by.min(self.timer.running() + rest);
                     return Route::Answer(waiter.answer, Value::Object(frame));
                 }
             }
@@ -1594,6 +1612,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 msg_id.to_owned(),
                 Waiter {
                     request,
+                    arrived_by: Duration::MAX, // until it is queued
                     answer: tx,
                 },
             );
@@ -1606,7 +1625,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         };
         let down = || RelayError::NotConnected("relay link is down".into());
         let (written, done) = oneshot::channel();
-        let until = self.queue(Some(frame.to_string()), written)? + ON_ITS_WAY;
+        let arrived_by = self.queue(Some(frame.to_string()), written)?;
+        if let Some(waiter) = self.link().pending.get_mut(msg_id) {
+            waiter.arrived_by = arrived_by;
+        }
+        let until = arrived_by + ON_ITS_WAY;
         let pings = OnceLock::new();
         let mut exchange = std::pin::pin!(async {
             let _ = pings.set(done.await.unwrap_or_else(|_| Err(down()))?);

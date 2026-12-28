@@ -18,7 +18,8 @@
 //! - A page can't send a WebSocket ping, nor see the bytes of a message that
 //!   is still arriving. [`Connection::ping`] sends the frame `ping` instead
 //!   (SPEC §8.2), and [`Connection::traffic`] counts whole frames, as they
-//!   arrive.
+//!   arrive. Nor does it see a message leave: `bufferedAmount` is zero long
+//!   before, in every engine, so the relay client goes by the size.
 //! - `fetch` decodes a compressed body itself. A response the native
 //!   transport hands over still encoded (`content-encoding: gzip`), which
 //!   the owner-file readers refuse, arrives here decoded. [`MAX_BODY`]

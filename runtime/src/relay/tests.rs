@@ -834,6 +834,7 @@ async fn a_request_that_ends_leaves_a_later_one_on_the_same_msg_id_alone() {
     link.link().pending.insert(
         "m".into(),
         Waiter {
+            arrived_by: Duration::ZERO,
             request: u64::MAX,
             answer: later,
         },
@@ -2341,6 +2342,79 @@ async fn a_long_message_on_a_slow_line_arrives_on_a_page_in_the_end() {
     assert!(peer.pings.try_recv().is_ok(), "no ping");
     looks(&w, 2 * GONE_AFTER).await;
     assert!(!link.connected(), "the longer wait stayed");
+}
+
+/// Looks after its ping until the link gives this connection up.
+async fn patience(w: &World, link: &Link) -> u32 {
+    let mut waited = 0;
+    while link.connected() {
+        looks(w, 1).await;
+        waited += 1;
+        assert!(waited < 200, "never given up");
+    }
+    waited
+}
+
+/// What `messages` large ones take at [`SLOWEST_UPLOAD`], in looks.
+fn takes(messages: usize) -> u32 {
+    u32::try_from((messages * LARGE).div_ceil(5 * (4 << 10))).unwrap()
+}
+
+/// A page's long upload hides the ping behind it, so the connection is kept
+/// until all of it has arrived at the slowest. The line that died meanwhile is
+/// given up then, and one without an upload as soon as ever. What is sent after
+/// the ping doesn't hide it.
+#[tokio::test]
+async fn a_page_waits_for_its_upload_before_it_gives_the_connection_up() {
+    for (before, after) in [(0, 0), (0, 2), (1, 0), (3, 1)] {
+        let w = world("relay-page-upload");
+        let (link, mut incoming, _frames) = on_a_page(&w);
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        let ids = ["a", "b", "c", "d"];
+        let sent: Vec<_> = (0..before)
+            .map(|n| requested(&link, ids[n], LARGE))
+            .collect();
+        settle().await;
+        looks(&w, PING_AFTER).await;
+        assert!(peer.pings.try_recv().is_ok(), "no ping");
+        let more: Vec<_> = (before..before + after)
+            .map(|n| requested(&link, ids[n], LARGE))
+            .collect();
+        settle().await;
+        let waited = PING_AFTER + patience(&w, &link).await;
+        let usual = PING_AFTER + 2 * GONE_AFTER;
+        let expected = takes(before).max(usual);
+        assert!(
+            (expected..=expected + 1).contains(&waited),
+            "{before} before the ping, {after} after: {waited}, not {expected}"
+        );
+        for request in sent.into_iter().chain(more) {
+            assert!(request.await.unwrap().is_err());
+        }
+    }
+}
+
+/// An answered message has arrived, and so has what was sent before it: a line
+/// that dies later is given up as soon as ever.
+#[tokio::test]
+async fn an_answered_upload_gives_a_dead_line_no_time() {
+    for page in [true, false] {
+        let w = world("relay-page-uploaded");
+        let (link, mut incoming, _frames) = if page { on_a_page(&w) } else { pinging(&w, 1) };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        for msg_id in ["a", "b"] {
+            let sent = requested(&link, msg_id, LARGE);
+            assert_eq!(next(&mut peer).await["msg_id"], msg_id);
+            settle().await;
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            assert!(sent.await.unwrap().is_ok());
+        }
+        let gone = if page { 2 * GONE_AFTER } else { GONE_AFTER };
+        looks(&w, PING_AFTER + gone + 1).await;
+        assert!(!link.connected(), "page {page}");
+    }
 }
 
 /// However often nothing answers, the wait ends: it is doubled so many times
