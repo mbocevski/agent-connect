@@ -111,6 +111,10 @@ export class PersonSide {
   readonly #differing = new Map<string, Promise<void>>();
   /** Groups that wait for the answer to other labels. */
   readonly #asking = new Set<string>();
+  /** Groups that had ended by themselves when the person said that codes differ. */
+  readonly #ended = new Set<string>();
+  /** What the person said that isn't recorded yet. */
+  readonly #open = new Set<Promise<unknown>>();
   /** What waits for its next try. */
   readonly #waiting = new Set<() => void>();
   #hint: (() => void) | undefined;
@@ -152,16 +156,30 @@ export class PersonSide {
 
   /** Before the member stops: gives what isn't recorded `ms` more. */
   async finish(ms: number): Promise<void> {
-    if (this.#differing.size) {
+    if (this.#open.size) {
       this.#wake();
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        Promise.allSettled([...this.#differing.values()]),
+        Promise.allSettled([...this.#open]),
         new Promise((done) => (timer = setTimeout(done, ms))),
       ]);
       clearTimeout(timer);
     }
     this.close();
+  }
+
+  /** `said` is waited for when the member stops. */
+  #keep<T>(said: Promise<T>): Promise<T> {
+    this.#open.add(said);
+    const done = () => void this.#open.delete(said);
+    said.then(done, done);
+    return said;
+  }
+
+  /** Every few seconds as the member runs. */
+  tick(): void {
+    void this.look();
+    for (const groupId of this.#ended) void this.#endedStill(groupId);
   }
 
   close(): void {
@@ -240,7 +258,7 @@ export class PersonSide {
       otherLabels: async (theirs, mine, options) => {
         this.#clicks.take(since);
         if (!now.code) throw refusal("compare_again");
-        return this.#otherLabels(track, run, now.code, [theirs, mine], options?.sure === true);
+        return this.#keep(this.#otherLabels(track, run, now.code, [theirs, mine], options?.sure === true));
       },
       different: () => this.#differ(track.groupId, track.run),
       cancel: async () => {
@@ -321,15 +339,17 @@ export class PersonSide {
       }
       // The person has said that they are sure: that is codes that differ.
       if (sure) {
+        if (this.#over) throw refusal("interrupted");
         await this.#differ(groupId, run);
         return { outcome: "left" };
       }
       // It may have been recorded all the same.
       for (let ms = AGAIN_MS; ; ms = Math.min(ms * 2, LONGEST_MS)) {
         if (this.#over) throw refusal("interrupted");
+        const last = this.#messages?.newest ?? 0;
         const state = await this.#state(groupId);
         if (state === "left") {
-          this.#recorded(groupId);
+          this.#endedItself(groupId, last);
           return { outcome: "left" };
         }
         // Blocked until the person says `different`, or compares again.
@@ -349,7 +369,7 @@ export class PersonSide {
   #differ(groupId: string, run?: string): Promise<void> {
     let going = this.#differing.get(groupId);
     if (!going) {
-      going = this.#sayDifferent(groupId, run).finally(() => this.#differing.delete(groupId));
+      going = this.#keep(this.#sayDifferent(groupId, run).finally(() => this.#differing.delete(groupId)));
       this.#differing.set(groupId, going);
     }
     return going;
@@ -364,10 +384,11 @@ export class PersonSide {
       const said = await this.#call("different", groupId, run).catch(() => null);
       if (said?.status === 200) return this.#recorded(groupId);
       if (said?.status === 400) return this.#refused(groupId, "bad_request");
+      const last = this.#messages?.newest ?? 0;
       const state = await this.#state(groupId);
-      if (state === "left") return this.#recorded(groupId);
+      if (state === "left") return this.#endedItself(groupId, last);
       if (said?.status === 404 && state === "none") {
-        if (wasActive) return this.#recorded(groupId);
+        if (wasActive) return this.#endedItself(groupId, last);
         return this.#refused(groupId, "not_found");
       }
       wasActive ||= state === "active";
@@ -384,7 +405,26 @@ export class PersonSide {
 
   /** The runtime dropped all that waited of the group. */
   #recorded(groupId: string): void {
+    this.#ended.delete(groupId);
     this.#messages?.forget(groupId);
+  }
+
+  /** The group had ended before the runtime heard that codes differ, or nobody
+   * knows: then it may still have messages of it, up to number `last` so far.
+   * They stay away, and so does the group until it is joined anew. */
+  #endedItself(groupId: string, last: number): void {
+    this.#ended.add(groupId);
+    this.#messages?.seal(groupId, last);
+  }
+
+  async #endedStill(groupId: string): Promise<void> {
+    // What came before this question is from before a new start, if any.
+    const last = this.#messages?.newest ?? 0;
+    const state = await this.#state(groupId);
+    if (state === "unknown" || !this.#ended.has(groupId)) return;
+    if (state !== "active") return void this.#messages?.seal(groupId, last);
+    this.#ended.delete(groupId);
+    this.#release(groupId);
   }
 
   async #state(groupId: string): Promise<"active" | "left" | "none" | "unknown"> {

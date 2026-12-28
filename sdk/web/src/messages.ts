@@ -32,7 +32,7 @@ interface Held {
 }
 
 interface Entry extends Held {
-  /** Its group was left as its handler was at work: it is over with that. */
+  /** Its group ended as its handler was at work: it is over with that. */
   gone?: boolean;
   /** When the call that got it began: the lease is no older. */
   at: number;
@@ -72,6 +72,11 @@ export class Messages {
   /** Groups of which everything was dropped, with the last call begun before
    * that: what comes with it or an earlier one is dropped too. */
   readonly #forgotten = new Map<string, number>();
+  /** Groups that ended without the runtime dropping anything, with the number up
+   * to which nothing of them is given out, however often it comes. */
+  readonly #sealed = new Map<string, number>();
+  /** The highest number so far, of any group: numbers only go up. */
+  #newest = 0;
   /** Counts the starts and pauses: what belongs to an earlier one ends. */
   #turn = 0;
   #running = false;
@@ -104,6 +109,10 @@ export class Messages {
     }
   }
 
+  get newest(): number {
+    return this.#newest;
+  }
+
   /** Gives out nothing more of this group. What is held stays, for `release`. */
   block(groupId: string): void {
     this.#blocked.add(groupId);
@@ -118,15 +127,31 @@ export class Messages {
   /** The runtime dropped all it had of this group, and so does this. What comes
    * with a later call is given out: the group can be joined anew. */
   forget(groupId: string): void {
-    this.#blocked.delete(groupId);
     this.#forgotten.set(groupId, this.#calls);
+    this.#drop(groupId, Infinity);
+    this.release(groupId);
+  }
+
+  /** The group ended, but the runtime may still have messages of it: those up
+   * to number `last` are never given out, and later ones not until `release`. */
+  seal(groupId: string, last: number): void {
+    this.block(groupId);
+    this.#sealed.set(groupId, Math.max(last, this.#sealed.get(groupId) ?? 0));
+    this.#drop(groupId, last);
+  }
+
+  #drop(groupId: string, last: number): void {
     const group = this.#groups.get(groupId);
     if (!group) return;
-    if (group.retry !== null) clearTimeout(group.retry);
-    for (const { id } of group.ready) this.#attempts.delete(id);
-    [group.ready, group.parked, group.retry, group.asked] = [[], [], null, 0];
-    if (group.working) group.working.gone = true;
-    else this.#groups.delete(groupId);
+    const [old, later] = [group.ready.filter(({ id }) => id <= last), group.ready.filter(({ id }) => id > last)];
+    for (const { id } of old) this.#attempts.delete(id);
+    [group.ready, group.parked] = [later, group.parked.filter(({ id }) => id > last)];
+    if (group.working && group.working.id <= last) group.working.gone = true;
+    // It waited for the next try of one that is dropped.
+    if ((old.length || !later.length) && group.retry !== null) {
+      clearTimeout(group.retry);
+      group.retry = null;
+    }
   }
 
   async #take(turn: number): Promise<void> {
@@ -155,9 +180,10 @@ export class Messages {
 
   #came(entry: Entry, call: number): void {
     const { id, lease, at, payload } = entry;
+    this.#newest = Math.max(this.#newest, id);
     if (this.#done.has(id)) return this.#acknowledge(id, lease);
     const groupId = String((payload["group"] as { id?: unknown } | undefined)?.id);
-    if (call <= (this.#forgotten.get(groupId) ?? 0)) return;
+    if (call <= (this.#forgotten.get(groupId) ?? 0) || id <= (this.#sealed.get(groupId) ?? 0)) return;
     let group = this.#groups.get(groupId);
     if (!group) {
       group = { ready: [], parked: [], working: null, retry: null, asked: 0 };

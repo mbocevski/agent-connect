@@ -15,26 +15,38 @@ const origin = (event: Event): EventTarget | null => event.composedPath()[0] ?? 
 export class Clicks {
   /** When the last click was that nobody used yet. */
   #at = -Infinity;
-  #key: { at: number; on: EventTarget | null } = { at: -Infinity, on: null };
+  /** The key that was pressed last: where it went down, when it was heard last,
+   * and whether it is held so long that the browser repeats it. */
+  #key: { on: EventTarget | null; at: number; held: boolean } = { on: null, at: -Infinity, held: false };
 
   readonly #pressed = (event: Event) => {
-    if (event.isTrusted) this.#key = { at: event.timeStamp, on: origin(event) };
+    if (!event.isTrusted) return;
+    const held = (event as KeyboardEvent).repeat;
+    // The focus may have moved since it went down.
+    this.#key = { on: held ? this.#key.on : origin(event), at: event.timeStamp, held };
+  };
+  // Space clicks as it is let go, once, however long it was held.
+  readonly #released = (event: Event) => {
+    if (event.isTrusted) this.#key = { ...this.#key, at: event.timeStamp, held: false };
   };
   readonly #clicked = (event: Event) => {
     if (!event.isTrusted) return;
-    const elsewhere = this.#key.on !== origin(event) && event.timeStamp - this.#key.at < KEY_MS;
-    if ((event as MouseEvent).detail === 0 && elsewhere) return;
+    const { on, at, held } = this.#key;
+    const byKey = (event as MouseEvent).detail === 0 && event.timeStamp - at < KEY_MS;
+    if (byKey && (held || on !== origin(event))) return;
     this.#at = event.timeStamp;
   };
 
   /** Before the page's own handlers: on the window, on the way down. */
   listen(): void {
     globalThis.addEventListener?.("keydown", this.#pressed, true);
+    globalThis.addEventListener?.("keyup", this.#released, true);
     globalThis.addEventListener?.("click", this.#clicked, true);
   }
 
   close(): void {
     globalThis.removeEventListener?.("keydown", this.#pressed, true);
+    globalThis.removeEventListener?.("keyup", this.#released, true);
     globalThis.removeEventListener?.("click", this.#clicked, true);
   }
 

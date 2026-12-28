@@ -187,7 +187,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       }
       // `onState` can stop it or start it anew.
       if (mine !== running) return;
-      void person?.look();
+      person?.tick();
       if (!changed) return;
       changed = false;
       safely(() => onGroups?.());

@@ -223,7 +223,7 @@ test("without onPerson no handle is asked for, and nobody listens to clicks", as
 
 test("after stop nothing is listened to and nothing answers", async () => {
   await opened();
-  assert.deepEqual(Object.keys(heard).sort(), ["click", "keydown"]);
+  assert.deepEqual(Object.keys(heard).sort(), ["click", "keydown", "keyup"]);
   const comparison = await compared();
   const stopped = member.stop();
   await settled();
@@ -307,6 +307,41 @@ test("a click that comes from a key in another element isn't the person's answer
   press(BUTTON, { timeStamp: now, isTrusted: false });
   click({ detail: 0, timeStamp: now });
   await refused(person.stay(G), "needs_click");
+});
+
+test("a key that is held down gives one answer, where it went down", async () => {
+  human.stay = ok({ status: "stays" });
+  await opened();
+  const now = performance.now();
+  const enter = (on, at, repeat) => {
+    press(on, { timeStamp: now + at, repeat });
+    click({ detail: 0, timeStamp: now + at });
+  };
+  enter(BUTTON, 0, false);
+  await person.stay(G);
+  for (const at of [500, 1500, 9000]) {
+    enter(BUTTON, at, true);
+    await refused(person.stay(G), "needs_click");
+  }
+  // Held in a text field as the focus moves to the button.
+  press(FIELD, { timeStamp: now + 10_000 });
+  for (const at of [10_500, 19_000]) {
+    enter(BUTTON, at, true);
+    await refused(person.stay(G), "needs_click");
+  }
+  // The same with Space, whose click comes as it is let go.
+  heard.keyup(event(BUTTON, { timeStamp: now + 19_100 }));
+  click({ detail: 0, timeStamp: now + 19_100 });
+  await refused(person.stay(G), "needs_click");
+  // It was held before the page had the focus.
+  enter(BUTTON, 30_000, true);
+  await refused(person.stay(G), "needs_click");
+  // Somebody who is slow to let go of Space on the button.
+  press(BUTTON, { timeStamp: now + 40_000 });
+  press(BUTTON, { timeStamp: now + 42_000, repeat: true });
+  heard.keyup(event(BUTTON, { timeStamp: now + 42_100 }));
+  click({ detail: 0, timeStamp: now + 42_100 });
+  await person.stay(G);
 });
 
 // -- a comparison ---------------------------------------------------------------
@@ -593,6 +628,44 @@ test("a group that isn't there counts as left only if it was there", async () =>
   await refused(person.different(7), "bad_request");
 });
 
+test("a group that had ended already gives nothing more, until it is joined anew", async () => {
+  for (const again of ["different", "labels"]) {
+    [got.length, queue.length] = [0, 0];
+    agent.groups = ok({ groups: [{ group_id: G, status: "active" }] });
+    let fail;
+    handle = () => new Promise((_, reject) => (fail = reject));
+    const old = [message("1"), message("2"), message("3")];
+    queue.push(...old);
+    await opened();
+    const comparison = await compared();
+    agent.groups = ok({ groups: [{ group_id: G, status: "removed" }] });
+    human.different = no(404, "not_found");
+    human.otherLabels = no(404, "not_found");
+    if (again === "different") await comparison.different();
+    else {
+      click();
+      assert.deepEqual(await comparison.otherLabels("b2b2b2b2", "aaaaaaaa"), { outcome: "left" });
+    }
+    handle = () => {};
+    fail(new Error("mine"));
+    // The runtime dropped nothing, and gives them again, with one that hadn't
+    // been fetched before.
+    const more = message("4");
+    queue.push(...old, more);
+    await restarted();
+    await after(4000);
+    assert.deepEqual(got, ["1"], again);
+    // Joined anew: the old ones stay away, also when they come once more.
+    agent.groups = ok({ groups: [{ group_id: G, status: "active" }] });
+    queue.push(...old, more, message("new"));
+    await restarted();
+    await after(4000);
+    assert.deepEqual(got, ["1", "new"], again);
+    void member.stop();
+    await settled();
+  }
+});
+
 test("messages go on if different was refused", async () => {
   await opened();
   human.different = no(404, "not_found");
@@ -625,6 +698,33 @@ test("stop gives different a little more time, and else says that it isn't done"
   void member.stop();
   await settled();
   await said;
+});
+
+test("stop waits for labels that the person is sure of, too", async () => {
+  await opened();
+  let comparison = await compared();
+  human.otherLabels = no(500, "internal");
+  human.different = no(500, "internal");
+  click();
+  const said = comparison.otherLabels("cccccccc", "dddddddd", { sure: true });
+  human.different = ok({ status: "left" });
+  void member.stop();
+  await settled();
+  assert.deepEqual(await said, { outcome: "left" });
+  assert.equal(worker.person("different").length, 1);
+
+  await opened();
+  comparison = await compared();
+  human.otherLabels = undefined;
+  click();
+  const lost = refused(comparison.otherLabels("cccccccc", "dddddddd", { sure: true }), "interrupted");
+  await settled();
+  let stopped = false;
+  void member.stop().then(() => (stopped = true));
+  await after(4000);
+  assert.equal(stopped, false);
+  await after(1000);
+  await lost;
 });
 
 // -- other labels ---------------------------------------------------------------

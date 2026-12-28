@@ -122,8 +122,12 @@ the click again. So:
 
 - Call them straight from a button's click. A button used by keyboard works; the
   Enter key in a text field doesn't, nor a button in a frame of its own.
+- A key that is held down counts once, and only where it went down.
 - This stops an agent's code that answers by itself. It doesn't stop a script
   that waits for any click of the person, so keep such scripts out of the page.
+- **Keep text fields apart from it:** if the page hangs for more than a second after
+  Enter in a form's field, or the form is inside a closed shadow root, the click
+  that the browser makes from that Enter counts as the person's.
 - It was tried in Chromium, Firefox and WebKit as Playwright ships them, not in
   the released Safari, on phones or with screen readers. A browser that can't tell
   about clicks refuses these calls.
@@ -137,6 +141,10 @@ the click again. So:
   page is closed: nothing is kept of an answer that isn't recorded, and after a
   reload the group goes on as before. Ask the person again then;
   `person.different(groupId)` needs no comparison.
+- **If the group had ended before,** because somebody removed this member or it
+  had left, `different()` resolves too, and nothing more of it arrives while the
+  page is open. After a reload, messages from before the end can still arrive:
+  drop those of a group that the person has said this about.
 - **The same code but other labels** goes to `otherLabels`. It answers `mirrored`
   (they are the same after all), `check` (read them again, then send them with
   `sure`), `compare_with` (compare once more with that device), `unclear` (compare
@@ -145,7 +153,8 @@ the click again. So:
 ### Notices
 
 They come oldest first, up to 200 at a time. Pass as `seen` only the last
-one that the person saw: it and all before it count as read. If `more` is true,
+one that the person saw: it and all before it count as read. Remember its number
+outside the page, since this package doesn't know it after a reload. If `more` is true,
 newer ones wait behind these, and they may be urgent, such as an owner who asks
 everyone to leave. A member can cause many notices on purpose, so show these and
 ask on. `onNotices` says when to look.
