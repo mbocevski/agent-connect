@@ -6,7 +6,9 @@ import { AgentConnectError, openMember } from "@agentconnect/web";
 // become HTML or a script. This lets the package start its worker, from here only.
 globalThis.trustedTypes?.createPolicy("default", {
   createScriptURL(url) {
-    if (new URL(url, location.href).origin !== location.origin) throw new TypeError("another origin");
+    // The protocol too: a `blob:` address has the origin of the page that made it.
+    const { protocol, origin } = new URL(url, location.href);
+    if (protocol !== location.protocol || origin !== location.origin) throw new TypeError("another origin");
     return url;
   },
 });
@@ -32,9 +34,10 @@ const button = (text, does) => {
 
 let member; // The agent's side: groups and messages.
 let person; // The person's: no agent in a page may get this.
-let groupId; // The group that is shown.
+let shown; // The group on the page, as it was read. Every button there acts on this one.
+let wanted; // The id of the group chosen last: shown once its answer is there.
 let comparison;
-let compared; // Whom it is with: [group, person, device to compare with next].
+let compared; // Whom it is with: { group, one, device to compare with next }.
 let answer; // What the person's answer that ended it came to.
 const messages = new Map(); // By group. This page keeps them only while it is open.
 
@@ -64,7 +67,9 @@ function onState(state) {
   say("state", [now === "running" ? running : `${now}${reason ? `: ${reason}` : ""}.`, help].filter(Boolean).join(" "));
 }
 
-async function open({ relay, account, displayName, identity }) {
+async function open(options) {
+  const { relay, account, displayName, identity } = options;
+  show("open", false);
   show("fresh", false);
   try {
     member = await openMember({
@@ -84,30 +89,29 @@ async function open({ relay, account, displayName, identity }) {
       },
     });
   } catch (e) {
+    show("open");
     // Nothing is stored here any more. Only the person can say that they want a new
-    // member. After `another`, the same step would open somebody else's.
+    // member, for this very account, whatever the form says by then. After
+    // `another`, the same step would open somebody else's.
     show("fresh", e.code === "gone");
+    say("fresh", `Open a new member for “${account}” instead`);
+    $("fresh").onclick = () => act(() => open({ ...options, identity: "" }));
     throw e;
   }
-  show("open", false);
   show("app");
   say("identity", member.identity);
-  $("open").elements.identity.value = member.identity;
   member.persisted.then((kept) => {
     say("kept", kept ? "" : "The browser may delete this member when it runs short of room.");
   });
   await showGroups();
 }
 onSubmit("open", open);
-onClick("fresh", () => open({ ...Object.fromEntries(new FormData($("open"))), identity: "" }));
 onClick("restart", () => member.restart());
 onClick("stop", async () => {
   await member.stop();
-  [member, person] = [];
-  show("app", false);
-  show("comparison", false);
-  show("open");
-  say("state", "Stopped.");
+  // The next account must find nothing of this one: no message, no group, and not
+  // which notices were read.
+  location.reload();
 });
 
 // -- groups and messages ---------------------------------------------------------
@@ -136,14 +140,27 @@ async function showGroups() {
       status === "active" ? "" : ` ${status}`,
     ]),
   );
-  if (groupId) await showGroup(groupId);
+  if (wanted) await showGroup(wanted);
 }
 
 const nameOf = ({ untrusted, fingerprint }) => `${untrusted.name ?? "(no name)"}, ${fingerprint}`;
 
+let turn = 0;
 async function showGroup(id) {
-  groupId = id;
-  const group = await member.groupInfo(id);
+  const mine = ++turn;
+  wanted = id;
+  let group;
+  try {
+    group = await member.groupInfo(id);
+  } catch (e) {
+    if (mine === turn) wanted = shown?.id;
+    throw e;
+  }
+  // Another one was chosen meanwhile.
+  if (mine !== turn) return;
+  if (shown?.id !== id) say("sent");
+  // From here on all is about this group, the buttons too.
+  shown = group;
   const active = group.status === "active";
   show("group");
   say("group-name", group.untrusted.name);
@@ -167,7 +184,7 @@ async function showGroup(id) {
     "people",
     group.people.map((one) => [
       `${nameOf(one)} · ${one.role} · ${one.self ? "you" : one.verified ? "compared" : "nobody has compared codes"} `,
-      ...(one.self || !active ? [] : [button("Compare codes", () => compare(id, one))]),
+      ...(one.self || !active ? [] : [button("Compare codes", () => compare({ group, one }))]),
     ]),
   );
   showMessages();
@@ -178,18 +195,29 @@ async function showGroup(id) {
 function onMessage(message) {
   const known = messages.get(message.groupId) ?? new Map();
   messages.set(message.groupId, known);
-  const { senderName, text } = message.untrusted;
-  const more = message.kind === "text" && !message.otherParts ? "" : " [Something came that this page can't show.]";
-  known.set(message.key, `${senderName ?? "(no name)"}: ${text ?? ""}${more}`);
-  if (message.groupId === groupId) showMessages();
+  known.set(message.key, message);
+  if (message.groupId === shown?.id) showMessages();
 }
 
+// Two members can use the same name. So each message says whose it is by what
+// nobody can choose, and whether the person has compared codes with that device.
 function showMessages() {
-  items("messages", [...(messages.get(groupId)?.values() ?? [])].map((text) => [text]));
+  const row = ({ sender, untrusted: { senderName, text }, kind, otherParts }) => {
+    const one = shown.people.find(({ identity }) => identity === sender.identity);
+    const from = `${senderName ?? "(no name)"}, ${one?.fingerprint ?? sender.identity}`;
+    const known = sender.verified
+      ? "compared"
+      : sender.newSinceVerified
+        ? "a new device of theirs, not compared"
+        : "nobody has compared codes";
+    const more = kind === "text" && !otherParts ? "" : " [Something came that this page can't show.]";
+    return [`${from} · ${known}: ${text ?? ""}${more}`];
+  };
+  items("messages", [...(messages.get(shown.id)?.values() ?? [])].map(row));
 }
 
 onSubmit("send", async ({ text }, form) => {
-  const { state } = await member.send(groupId, text);
+  const { state } = await member.send(shown.id, text);
   form.reset();
   const told = {
     queued: "On its way.",
@@ -202,11 +230,11 @@ onSubmit("send", async ({ text }, form) => {
 // -- the person: each of these needs a click of its own --------------------------
 
 onClick("leave", async () => {
-  await person.leave(groupId);
+  await person.leave(shown.id);
   await showGroups();
 });
 onClick("stay", async () => {
-  await person.stay(groupId);
+  await person.stay(shown.id);
   await showGroups();
 });
 
@@ -215,28 +243,50 @@ let recording = 0;
 addEventListener("beforeunload", (event) => {
   if (recording) event.preventDefault();
 });
-async function codesDiffer(call) {
+async function record(call) {
+  const tell = () => {
+    say("recording", recording ? "This is being recorded. Don't close this page yet." : "");
+    show("stop", !recording);
+  };
   recording += 1;
-  say("state", "Leaving the group. Don't close this page yet.");
+  tell();
   try {
-    await call();
-    say("state", "You have left the group, because the codes differ.");
+    return await call();
   } finally {
     recording -= 1;
+    tell();
   }
-  show("comparison", false);
+}
+async function hasLeft(group) {
+  if (!recording) say("recording", `You have left “${group.untrusted.name}”, because the codes differ.`);
+  if (compared?.group.id === group.id) show("comparison", false);
   await showGroups();
 }
 // Also without a comparison that is open here, such as after a reload.
-onClick("differ", () => codesDiffer(() => person.different(groupId)));
+onClick("differ", async () => {
+  const group = shown;
+  await record(() => person.different(group.id));
+  await hasLeft(group);
+});
 
-async function compare(group, one, options) {
-  const mine = await person.compare(group, one.identity, options);
-  compared = [group, one, undefined];
+// After two comparisons that ended with a warning the person is told what that
+// can mean. Only the click after that goes on.
+const warned = new Set();
+async function compare({ group, one, device }) {
+  const whom = `${group.id} ${one.identity}`;
+  let first;
+  try {
+    first = await person.compare(group.id, one.identity, { again: warned.has(whom), ...(device && { device }) });
+  } catch (e) {
+    if (e.code === "comparison_stopped") warned.add(whom);
+    throw e;
+  }
+  warned.delete(whom);
+  compared = { group, one, device };
   answer = undefined;
-  say("with", `${nameOf(one)}. Nobody has confirmed the name.`);
+  say("with", `${nameOf(one)}, in “${group.untrusted.name}”. Nobody has confirmed the name.`);
   show("comparison");
-  await follow(mine);
+  await follow(first);
 }
 
 // Each state of the comparison, until it is over or another one is shown.
@@ -252,17 +302,19 @@ async function follow(next) {
   }
 }
 
-async function showComparison({ state, code, help, warning, endedBy, stoppedBy, offerDifferent }) {
-  const [group] = compared;
-  // The comparison's own end can be told after the answer, and says less.
-  say("step", answer ?? help ?? (state === "over" ? "Done." : ""));
+async function showComparison(now) {
+  const { state, code, help, warning, endedBy, stoppedBy, offerDifferent } = now;
   const blamed = [...new Set([...(endedBy ? [endedBy] : []), ...stoppedBy])];
-  const people = blamed.length ? (await member.groupInfo(group)).people : [];
+  const known = blamed.length ? (await member.groupInfo(compared.group.id).catch(() => compared.group)).people : [];
+  // Another state came meanwhile, or another comparison.
+  if (now !== comparison) return;
   const names = blamed.map((id) => {
-    const one = people.find(({ identity }) => identity === id);
+    const one = known.find(({ identity }) => identity === id);
     return one ? nameOf(one) : id;
   });
   say("others", names.length ? `Changes to the group by these members ended a comparison: ${names.join("; ")}.` : "");
+  // The comparison's own end can be told after the answer, and says less.
+  say("step", answer ?? help ?? (state === "over" ? "Done." : ""));
   show("code", code !== null);
   show("read", false);
   if (code) {
@@ -279,22 +331,30 @@ async function showComparison({ state, code, help, warning, endedBy, stoppedBy, 
 }
 
 onClick("same", async () => {
+  const whom = compared;
   const { remaining } = await comparison.same();
-  const more = remaining === null ? "Their other devices couldn't be read." : remaining.length ? "They have more devices: compare with each." : "";
+  if (whom !== compared) return showGroups();
+  // Each device has a comparison of its own.
+  compared.device = remaining?.[0];
+  answer =
+    remaining === null
+      ? "Confirmed. Their other devices couldn't be read."
+      : remaining.length
+        ? `Confirmed, for this one device. They have ${remaining.length} more: compare again for the next.`
+        : "Confirmed.";
+  say("step", answer);
   show("code", false);
   show("different", false);
-  answer = `Confirmed. ${more}`;
-  say("step", answer);
-  await showGroup(compared[0]);
+  await showGroups();
 });
-onClick("different", () => codesDiffer(() => comparison.different()));
+onClick("different", async () => {
+  const { group } = compared;
+  await record(() => comparison.different());
+  await hasLeft(group);
+});
 onClick("cancel", () => comparison.cancel());
 onClick("started", () => comparison.otherStarted());
-// The person asked for it: also after two that ended with a warning.
-onClick("again", () => {
-  const [group, one, device] = compared;
-  return compare(group, one, { again: true, ...(device && { device }) });
-});
+onClick("again", () => compare(compared));
 
 let checked; // The labels that nobody knew, as they were sent.
 onClick("labels", () => {
@@ -302,27 +362,29 @@ onClick("labels", () => {
   show("read");
 });
 onClick("read-send", async () => {
+  const whom = compared;
   const [theirs, mine] = [$("read-theirs").value, $("read-mine").value];
   // Sent as they are only if the person was told, and has changed nothing since.
   const sure = checked === `${theirs} ${mine}`;
   checked = undefined;
-  const said = await comparison.otherLabels(theirs, mine, { sure });
+  // It can end like "The codes differ", so it isn't done before it is recorded.
+  const said = await record(() => comparison.otherLabels(theirs, mine, { sure }));
+  if (said.outcome === "left") return hasLeft(whom.group);
+  if (whom !== compared) return;
   if (said.outcome === "check") checked = `${theirs} ${mine}`;
   const told = {
     mirrored: "These are the same two labels. Ask them again whether all is the same.",
     check: "Nobody here has such a label. Read them again. If they are right, send them once more: you then leave the group.",
     compare_with: "You were paired with another of their devices. Compare once more.",
     unclear: "Nobody knows whether that was recorded. Compare again, or say that the codes differ.",
-    left: "You have left the group.",
   };
   say("step", told[said.outcome]);
   // After the first two the comparison goes on, and has an end of its own.
   if (!["mirrored", "check"].includes(said.outcome)) answer = told[said.outcome];
   if (said.outcome === "compare_with") {
-    compared[2] = said.device;
+    compared.device = said.device;
     show("again");
   }
-  if (said.outcome === "left") await showGroups();
 });
 
 // -- notices ---------------------------------------------------------------------

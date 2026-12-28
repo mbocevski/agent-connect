@@ -123,10 +123,12 @@ test("the document of the API has every name", () => {
     ...["OpenOptions", "Member"].map((name) => names(declared("index", name))),
     ...["GroupSummary", "GroupInfo", "GroupMember", "Invite", "Sent"].map((name) => names(declared("types", name))),
     ...["AnyMessage", "MessageSender", "TextMessage"].map((name) => names(declared("types", name))),
-    ...["Person", "Comparison", "Code", "Notice"].map((name) => names(declared("types", name))),
+    ...["Person", "Comparison", "Code", "Confirmed", "Notice"].map((name) => names(declared("types", name))),
   ];
-  for (const some of listed) assert.ok(some.length > 1);
-  assert.deepEqual(listed.flat().filter((name) => !written.has(name)), []);
+  for (const some of listed) assert.ok(some.length > 0);
+  const outcomes = words(declared("types", "LabelsDiffer"));
+  assert.equal(outcomes.length, 5);
+  assert.deepEqual([...listed.flat(), ...outcomes].filter((name) => !written.has(name)), []);
   const codes = ["Reason", "CallCode"].flatMap((name) => words(declared("errors", name)));
   const [, errors] = api.split("## `AgentConnectError`");
   const said = [...errors.matchAll(/^\| `(\w+)` \| /gm)].map(([, code]) => code).filter((code) => code !== "code");

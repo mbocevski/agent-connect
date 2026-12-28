@@ -10,16 +10,17 @@
   <body>
     <h1>AgentConnect in a web page</h1>
     <p id="state" role="status">Not open.</p>
+    <p id="recording" role="status"></p>
     <p id="problem" role="alert"></p>
 
-    <form id="open">
+    <form id="open" autocomplete="off">
       <h2>Open your member</h2>
       <label>Relay <input name="relay" required value="wss://relay.example.org" /></label>
       <label>Account <input name="account" required value="main" pattern="[a-z0-9\-]{1,64}" /></label>
       <label>Name the others see <input name="displayName" required value="Ada" /></label>
       <label>Identity you remember <input name="identity" placeholder="none: a new member" /></label>
       <button>Open</button>
-      <button type="button" id="fresh" hidden>Open a new member instead</button>
+      <button type="button" id="fresh" hidden></button>
     </form>
 
     <main id="app" hidden>

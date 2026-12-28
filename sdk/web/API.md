@@ -94,10 +94,10 @@ need a click of the person, each one of its own.
 | Name | What it does |
 | --- | --- |
 | `compare(groupId, identity, options)` ● | Starts a `Comparison`; `device` picks one device, `again` goes on after `comparison_stopped` |
-| `different(groupId)` | The codes differ: leaves the group, without a comparison at hand |
+| `different(groupId)` | The codes differ: as in a `Comparison`, without one at hand |
 | `leave(groupId)` ● | Leaves the group |
 | `stay(groupId)` ● | The answer to a request that everyone leaves |
-| `notices(seen)` | The next 200 notices; `seen` marks the earlier ones as read |
+| `notices(seen)` | The next 200 notices after `seen`, and whether there are `more`. `seen` and all before it count as read and may be deleted: pass only what the person saw |
 | `onNotices(there)` | Calls `there` when there may be new ones |
 
 A notice has an `id`, when it came (`at`), its `kind`, the `groupId` and the
@@ -118,8 +118,23 @@ package's words.
 | `same()` ● | The same code and the same labels: confirms this one device |
 | `otherLabels(theirs, mine, options)` ● | The same code, but other labels |
 | `otherStarted()` ● | The other person says that they started it too |
-| `different()` | The codes differ: leaves the group |
+| `different()` | The codes differ: leaves the group. Done only once it resolves: a page that is closed before that forgets it |
 | `cancel()` | Gives it up; nobody is confirmed |
+
+`same()` gives `remaining`: the person's other devices that nobody has confirmed
+here, or `null` if they couldn't be read. Each needs a comparison of its own, with
+`device`.
+
+`otherLabels()` gives an `outcome`. Like `different()`, it isn't done before it
+resolves.
+
+| `outcome` | What it means |
+| --- | --- |
+| `mirrored` | They are the same two labels. Nothing was sent: ask the person again |
+| `check` | They name no device in the group. Nothing was sent: let the person read them again, then send them with `sure`, and the member leaves |
+| `compare_with` | Two people with several devices were paired crosswise. Nobody is confirmed: compare once more, with this `device` |
+| `unclear` | The worker ended meanwhile, and the member is still in the group. It gets nothing from there until the person says `different` or compares again |
+| `left` | The member has left the group |
 
 ## `AgentConnectError`
 
