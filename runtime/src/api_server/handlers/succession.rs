@@ -28,16 +28,16 @@ pub(super) const VECTORS: &[&str] = &["runtime-api-routes-succession.json"];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_succession" => status(node, req),
-        "_succession_vote" => vote(node, req),
-        "_succession_withdraw" => withdraw(node, req),
-        "_succession_present" => present(node, req),
+        "_succession" if ALL => status(node, req),
+        "_succession_vote" if ALL => vote(node, req),
+        "_succession_withdraw" if ALL => withdraw(node, req),
+        "_succession_present" if ALL => present(node, req),
         _ => return None,
     })
 }

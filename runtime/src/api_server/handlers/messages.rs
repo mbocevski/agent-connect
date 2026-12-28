@@ -20,14 +20,14 @@ pub(super) const VECTORS: &[&str] = &["runtime-api-routes-messages.json"];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
         "_send" => send(node, req),
-        "_floor" => floor(node, req),
+        "_floor" if ALL => floor(node, req),
         _ => return None,
     })
 }

@@ -12,10 +12,10 @@
 set -eu
 
 # The whole member: the core (MLS with its post-quantum suite), SQLite with its
-# cipher, and the runtime with its local API. It measured 2.27 MB brotli when this
+# cipher, and the runtime with its local API. It measured 2.15 MB brotli when this
 # limit was set; the same code in another order can be 12 KB more. Before raising
 # it, look for what a browser doesn't need.
-BUDGET=2330000
+BUDGET=2210000
 
 target=wasm32-unknown-unknown
 # A warning on this target fails the build, as clippy's does for the native one

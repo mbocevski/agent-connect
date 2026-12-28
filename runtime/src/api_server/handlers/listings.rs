@@ -29,17 +29,17 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_listing_preview" => preview(node, req),
-        "_listing_publish" => publish(node, req),
-        "_listing_withdraw" => withdraw(node, req),
-        "_listing_status" => status(node, req),
-        "_listings_search" => search(node, req),
+        "_listing_preview" if ALL => preview(node, req),
+        "_listing_publish" if ALL => publish(node, req),
+        "_listing_withdraw" if ALL => withdraw(node, req),
+        "_listing_status" if ALL => status(node, req),
+        "_listings_search" if ALL => search(node, req),
         _ => return None,
     })
 }

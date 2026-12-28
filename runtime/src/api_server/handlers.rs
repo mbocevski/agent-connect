@@ -48,6 +48,15 @@ pub(super) struct Request<'r> {
     pub departed: AtomicBool,
 }
 
+/// Whether this build binds every route. The browser module that is shipped
+/// binds only those that one of its lists opens ([`BROWSER_AGENT`],
+/// [`BROWSER_PERSON`]): the others are refused there before they get here, and
+/// their code would only make it larger. The harness's module has them all.
+///
+/// [`BROWSER_AGENT`]: super::routes::BROWSER_AGENT
+/// [`BROWSER_PERSON`]: super::routes::BROWSER_PERSON
+const ALL_ROUTES: bool = cfg!(any(feature = "native", feature = "testing"));
+
 /// What a route answers: its JSON, or a refusal.
 pub(super) type Served<'a> = BoxFuture<'a, Result<Json, ApiError>>;
 
@@ -71,7 +80,7 @@ macro_rules! route_groups {
             req: &'a Request<'a>,
         ) -> Option<Served<'a>> {
             $(
-                if let Some(served) = $group::serve(node, handler, req) {
+                if let Some(served) = $group::serve::<T, M, ALL_ROUTES>(node, handler, req) {
                     return Some(served);
                 }
             )*
@@ -82,16 +91,17 @@ macro_rules! route_groups {
         pub(super) const GROUPS: &[(&str, &[&str])] = &[$((stringify!($group), $group::NAMES)),*];
 
         /// Which groups serve `handler` when asked, by name: exactly the
-        /// one that lists it, for a bound name, else none.
+        /// one that lists it, for a bound name, else none. With `ALL` as in
+        /// [`ALL_ROUTES`].
         #[cfg(test)]
-        fn servers<'a, T: Transport + 'static, M: Timer + 'static>(
+        fn servers<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
             node: &'a Node<T, M>,
             handler: &str,
             req: &'a Request<'a>,
         ) -> Vec<&'static str> {
             let mut by = Vec::new();
             $(
-                if $group::serve(node, handler, req).is_some() {
+                if $group::serve::<T, M, ALL>(node, handler, req).is_some() {
                     by.push(stringify!($group));
                 }
             )*
@@ -188,9 +198,12 @@ mod tests {
 
     /// Every name of the table is served by exactly the group that lists
     /// it, and a name no group lists by none: no group serves a route it
-    /// doesn't list, which [`serve`] trying each in turn would hide.
+    /// doesn't list, which [`serve`] trying each in turn would hide. The same
+    /// for the browser's module, with the routes of its lists.
     #[tokio::test]
     async fn each_name_is_served_by_the_group_that_lists_it() {
+        use super::super::routes::{BROWSER_AGENT, BROWSER_PERSON, table};
+
         let (_dir, node, _) = crate::node::test_support::node();
         let (watch, polls) = (Watch::detached(), Arc::new(Polls::default()));
         let streams = Arc::new(Streams::default());
@@ -200,7 +213,8 @@ mod tests {
                 .find(|(_, n)| n.contains(&name))
                 .map(|(g, _)| *g)
         };
-        for entry in super::super::routes::table() {
+        let open: Vec<_> = BROWSER_AGENT.iter().chain(&BROWSER_PERSON).collect();
+        for entry in table() {
             let request = Request {
                 caller: Caller::Agent,
                 params: Params::new(&[], &[]),
@@ -213,9 +227,16 @@ mod tests {
                 peer_uid: None,
                 departed: AtomicBool::new(false),
             };
-            let by = servers(&node, &entry.handler, &request);
-            let want: Vec<&str> = lister(&entry.handler).into_iter().collect();
+            let by = servers::<_, _, true>(&node, &entry.handler, &request);
+            let mut want: Vec<&str> = lister(&entry.handler).into_iter().collect();
             assert_eq!(by, want, "{}", entry.handler);
+
+            // The browser's module: those of its lists, and no other.
+            let by = servers::<_, _, false>(&node, &entry.handler, &request);
+            if !open.contains(&&(entry.method.as_str(), entry.path.as_str())) {
+                want.clear();
+            }
+            assert_eq!(by, want, "{} in a browser", entry.handler);
         }
     }
 

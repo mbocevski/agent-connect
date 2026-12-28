@@ -25,14 +25,14 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_create_invite" => create(node, req),
-        "_revoke" => revoke(node, req),
+        "_create_invite" if ALL => create(node, req),
+        "_revoke" if ALL => revoke(node, req),
         "_inspect" => inspect(node, req),
         "_accept" => accept(node, req),
         _ => return None,

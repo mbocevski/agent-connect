@@ -32,17 +32,17 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_trust_connections" => list(node, req),
-        "_trust_revoke" => revoke(node, req),
-        "_trust_revoke_introduced" => revoke_introduced(node, req),
-        "_agent_introductions" => agent_introductions(node, req),
-        "_introduce" => introduce(node, req),
+        "_trust_connections" if ALL => list(node, req),
+        "_trust_revoke" if ALL => revoke(node, req),
+        "_trust_revoke_introduced" if ALL => revoke_introduced(node, req),
+        "_agent_introductions" if ALL => agent_introductions(node, req),
+        "_introduce" if ALL => introduce(node, req),
         _ => return None,
     })
 }

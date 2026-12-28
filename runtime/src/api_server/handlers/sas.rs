@@ -41,7 +41,7 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
@@ -54,9 +54,9 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_sas_labels" => labels(node, req),
         "_sas_mismatch" => mismatch(node, req),
         "_verify" => verify(node, req),
-        "_devices" => devices(node, req),
-        "_confirm_compared" => confirm_compared(node, req),
-        "_confirm_own" => confirm_own(node, req),
+        "_devices" if ALL => devices(node, req),
+        "_confirm_compared" if ALL => confirm_compared(node, req),
+        "_confirm_own" if ALL => confirm_own(node, req),
         _ => return None,
     })
 }
