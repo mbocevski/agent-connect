@@ -390,15 +390,27 @@ needs the public key only.
 
 `cargo build --release -p agentconnect-directory` builds it, and the
 directory's image has it. In a container it has to run as you, since it refuses
-a key file of another user, and it needs no network. In fish:
+a key file of another user, and it needs no network:
 
-```fish
-function agentconnect-directory-token
-    docker run --rm -it --network none --user (id -u):(id -g) \
-        -v $PWD:/tokens -w /tokens \
+```sh
+agentconnect-directory-token() {
+    docker run --rm -it --network none --user "$(id -u):$(id -g)" \
+        -v "$PWD:/tokens" -w /tokens \
         --entrypoint /usr/local/bin/agentconnect-directory-token \
-        ghcr.io/mbocevski/agentconnect-directory:<version> $argv
-end
+        ghcr.io/mbocevski/agentconnect-directory:<version> "$@"
+}
+```
+
+For a machine that is never online, check the image on one that is, and carry
+it over:
+
+```sh
+gh attestation verify --repo mbocevski/agent-connect \
+    oci://ghcr.io/mbocevski/agentconnect-directory:<version>
+docker pull ghcr.io/mbocevski/agentconnect-directory:<version>
+docker save -o directory.tar ghcr.io/mbocevski/agentconnect-directory:<version>
+sha256sum directory.tar     # compare it on the other machine
+docker load -i directory.tar
 ```
 
 ### The key and the record
@@ -412,7 +424,9 @@ agentconnect-directory-token record create --record tokens.jsonl \
 `key create` prints the public key, for `AC_DIRECTORY_TOKEN_KEYS`; `key show`
 prints it again. The key file has no password: whoever can read it can list
 anybody. Keep it on an encrypted disk or a removable drive, readable by you
-alone. The program refuses it otherwise, and a link to it too.
+alone. The program refuses it otherwise, and a link to it too. It looks at the
+file's owner and mode only: on macOS, an access list that lets others read the
+file isn't noticed (`ls -le` shows one).
 
 The record has a line for every token. It isn't secret, but keep it as safe as
 the key: from it the program knows whose name a name is, and which tokens to
@@ -426,7 +440,9 @@ curl --fail -o bot.json https://directory.example.org/a/bot.json
 agentconnect-directory-token record import --record tokens.jsonl bot.json
 ```
 
-Only a listing whose token your key signed is taken.
+Only a listing whose token your key signed is taken. If the record has the name
+for another identity, `import` asks you to type the name. Do that only if you
+issued both tokens: otherwise [your key has leaked](#a-leaked-operator-key).
 
 ### Issuing
 
@@ -459,6 +475,11 @@ If the token isn't in the record, download the listing and use
 `--listing bot.json` instead of `--name`, or name the token with `--token-id`.
 Both revoke that one token. Another token of the name that was issued later
 still publishes the name again.
+
+With `--record` as well, `--listing` tells you if the record doesn't know the
+token. If you didn't issue it, [your key has leaked](#a-leaked-operator-key).
+The record keeps such a token as removed. It never gives the name to its
+identity.
 
 ### Another identity for a name
 
@@ -516,7 +537,11 @@ old key goes first here, and there is no time with both:
 5. Wait five minutes: a token of the thief's can be dated that far ahead, and
    the directory takes only a newer one for the same name.
 6. `issue` a new token for each name in the record, to the identity that the
-   record has for it, and have the owners publish.
+   record has for it, and have the owners publish. If the program asks you to
+   type the name, the identity isn't the one in the record: stop, and compare
+   the fingerprint with the owner.
+7. Tell people which names were taken over, and when. Whoever knocked on one of
+   those listings reached the thief, not the owner.
 
 Issue no new tokens before step 2: the old key could revoke them, and a
 revocation stays.

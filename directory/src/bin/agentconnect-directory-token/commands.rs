@@ -17,11 +17,13 @@ use agentconnect_core::rng::Rng;
 use crate::args::{Args, Stop, text};
 use crate::files::{self, clean, shown};
 use crate::key;
-use crate::record::{self, Entry, Record};
+use crate::record::{self, Entry, Record, Source};
 
 const DAY: u64 = 24 * 3600;
 const MAX_DAYS: u64 = 90;
 const MAX_REASON_CHARS: usize = 200;
+const LEAKED: &str = "If you didn't issue this token, your key has leaked: see \"A leaked operator \
+                      key\" in the directory's README.";
 
 /// Makes a file of this name, with these bytes, where the operator wants it.
 type Out<'a> = dyn FnMut(&str, &[u8]) -> Result<(), String> + 'a;
@@ -129,13 +131,13 @@ fn listing(path: &str) -> Result<SignedListing, String> {
         .map_err(|e| format!("{} isn't a listing: {e}", shown(Path::new(path))))
 }
 
-fn import(args: &Args, ctx: &Ctx<'_>) -> Result<String, Stop> {
+fn import(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
     let mut record = Record::open(Path::new(args.need("record")?))?;
     if args.rest.is_empty() {
         return Err(Stop::Usage("no listing is given".into()));
     }
     // All or none: a refused file is noticed.
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<ListingToken> = Vec::new();
     for path in &args.rest {
         let found = listing(path)?;
         let name = shown(Path::new(path));
@@ -144,9 +146,29 @@ fn import(args: &Args, ctx: &Ctx<'_>) -> Result<String, Stop> {
             .map_err(|e| format!("{name}: {e}: nothing was recorded"))?;
         tokens.push(found.token().clone());
     }
+    for (n, token) in tokens.iter().enumerate() {
+        let (id, grant) = (&token.token_id, &token.grant);
+        let known = record.find(id).is_some_and(|e| e.gives);
+        let earlier = tokens[..n].iter().map(|t| &t.grant);
+        let earlier = earlier.filter(|g| g.name == grant.name);
+        let holders = record.holder(&grant.name).into_iter();
+        let mut holders = holders.chain(earlier.map(|g| g.identity.as_str()));
+        let Some(other) = holders.find(|h| *h != grant.identity && !known) else {
+            continue;
+        };
+        let told = format!(
+            "The token of this listing:{}\nThe name is another identity's:\n  identity:     \
+             {other}\n  fingerprint:  {}\n{LEAKED}\nIf you issued both, go on: the name is then \
+             the one's with the newer token.",
+            row(id, grant, ctx.now)?,
+            person(other)?,
+        );
+        ctx.agreed(&told, &grant.name)
+            .map_err(|_| Stop::Refused("nothing was recorded".into()))?;
+    }
     let mut added = 0;
     for token in &tokens {
-        added += usize::from(record.token(token, true, ctx.now)?);
+        added += usize::from(record.token(token, Source::Imported, ctx.now)?);
     }
     Ok(format!(
         "{added} recorded, {} known already",
@@ -175,6 +197,15 @@ fn signer(args: &Args, record: Option<&Record>, new: bool) -> Result<DirectoryKe
 fn out(args: &Args) -> Result<PathBuf, String> {
     let folder = PathBuf::from(args.get("out").unwrap_or("."));
     files::is_folder(&folder)?;
+    // It stands in the commands this prints, and shells differ on a backslash.
+    let name = folder.to_string_lossy();
+    if name.contains('\\') || shown(&folder) != name {
+        return Err(format!(
+            "{} has a character in its name that the printed commands can't carry: choose \
+             another folder with --out",
+            shown(&folder)
+        ));
+    }
     Ok(folder)
 }
 
@@ -199,9 +230,10 @@ struct Planned {
 /// its name. Its times are set here.
 fn plan(record: &Record, mut grant: TokenGrant, days: u64, now: u64) -> Result<Planned, String> {
     let of_name = record.of(&grant.name);
-    let newest = of_name.last();
-    let holds = newest.is_none_or(|e| e.grant.identity == grant.identity);
-    if !holds && of_name.iter().any(|e| e.grant.identity == grant.identity) {
+    let holder = record.holder(&grant.name);
+    let holds = holder.is_none_or(|h| h == grant.identity);
+    let held = |e: &&Entry| e.gives && e.grant.identity == grant.identity;
+    if !holds && of_name.iter().copied().any(|e| held(&e)) {
         // SPEC 13.2.1: a newer token would win the name back.
         return Err(format!(
             "this identity was replaced under the name {}, and gets no token for it any more",
@@ -210,9 +242,14 @@ fn plan(record: &Record, mut grant: TokenGrant, days: u64, now: u64) -> Result<P
     }
     // The directory takes a new identity only with a token issued later, and
     // so each token of a name is newer than the one before.
+    // Not after a removed one dated further ahead than a directory takes it:
+    // its date is whatever the thief of a key wrote.
+    let ahead = now + TOKEN_SKEW_SECS;
+    let counts = |e: &&&Entry| e.gives || e.grant.issued_at < ahead;
+    let newest = of_name.iter().rev().find(counts);
     let after = newest.map_or(0, |e| e.grant.issued_at + 1);
     grant.issued_at = now.max(after);
-    if grant.issued_at > now + TOKEN_SKEW_SECS {
+    if grant.issued_at > ahead {
         return Err(
             "the newest token of this name was issued in the future: is this machine's \
                     clock right?"
@@ -232,7 +269,7 @@ fn plan(record: &Record, mut grant: TokenGrant, days: u64, now: u64) -> Result<P
     Ok(Planned {
         grant,
         replaced,
-        known: newest.is_some(),
+        known: holder.is_some(),
     })
 }
 
@@ -264,8 +301,8 @@ fn issue(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
         expires_at: 0,
     };
     let planned = plan(&record, grant, days, ctx.now)?;
-    let replaces = record.of(name).last().map(|e| e.grant.identity.clone());
-    let replaces = replaces.filter(|old| old != identity);
+    let replaces = record.holder(name).filter(|old| *old != identity);
+    let replaces = replaces.map(str::to_owned);
     let mut told = format!(
         "A token for\n  directory:    {}\n  name:         {name}\n  identity:     {identity}\n  \
          fingerprint:  {print}\n  owner domain: {}\n  valid for:    {}\n",
@@ -284,7 +321,7 @@ fn issue(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
         );
     } else if !planned.known {
         told.push_str(
-            "\nThe record has nothing about this name. If it was given out before the record \
+            "\nThe record doesn't say whose this name is. If it was given out before the record \
              was made, import its listing first: another identity may have it.",
         );
     }
@@ -315,9 +352,9 @@ fn issue(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
     if !files.is_empty() {
         let _ = write!(
             said,
-            "\nThe old identity's tokens stay valid until the directory has these. Send them once \
-             the new listing is published, so that the name is never empty; send them now if the \
-             old key was stolen:\n{}",
+            "\nThe other identity's tokens stay valid until the directory has these. Send them once \
+             the new listing is published, so that the name is never empty; send them now if a \
+             key was stolen:\n{}",
             send(&record.directory, &files)
         );
     }
@@ -325,8 +362,10 @@ fn issue(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
 }
 
 /// The token's line in the record first, then the revocations of those it
-/// replaces, and the token itself last: whatever stops this, no token is out
-/// that the record doesn't know, and none whose predecessor isn't revoked.
+/// replaces, and then the token itself: whatever stops this, no token is out
+/// that the record doesn't know, and none whose predecessor has no revocation.
+/// Those are marked as made only at the end. After a stop the next run makes
+/// them again, and says that they have to be sent.
 fn hand_out(
     record: &mut Record,
     key: &DirectoryKey,
@@ -335,15 +374,16 @@ fn hand_out(
     now: u64,
     write: &mut Out<'_>,
 ) -> Result<(), String> {
-    record.token(token, false, now)?;
+    record.token(token, Source::Issued, now)?;
     let ids: Vec<_> = replaced.iter().map(|e| e.token_id).collect();
     sign_revocations(key, &ids, reason, now, write)?;
+    let bytes = token.to_json().map_err(|e| e.to_string())?;
+    let id = b64(&token.token_id);
+    write(&format!("token-{}-{id}.json", token.grant.name), &bytes)?;
     if !ids.is_empty() {
         record.revoked(&ids, now)?;
     }
-    let bytes = token.to_json().map_err(|e| e.to_string())?;
-    let id = b64(&token.token_id);
-    write(&format!("token-{}-{id}.json", token.grant.name), &bytes)
+    Ok(())
 }
 
 fn sign_revocations(
@@ -363,11 +403,17 @@ fn sign_revocations(
     Ok(())
 }
 
+/// `path` in single quotes, for sh and for fish: [`out`] lets no backslash in.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 fn send(directory: &str, files: &[String]) -> String {
     let one = |f: &String| {
         format!(
-            "  curl --fail-with-body -H 'content-type: application/json' --data-binary '@{f}' \
-             https://{directory}/v0/revocations"
+            "  curl --fail-with-body -H 'content-type: application/json' --data-binary {} \
+             https://{directory}/v0/revocations",
+            quoted(&format!("@{f}"))
         )
     };
     files.iter().map(one).collect::<Vec<_>>().join("\n")
@@ -436,17 +482,27 @@ fn by_listing(
     signed.map_err(|e| format!("{}: {e}: nothing was signed", shown(Path::new(path))))?;
     let mut told = "The token of this listing:".to_owned();
     told.push_str(&row(&token.token_id, &token.grant, now)?);
+    let (id, grant) = (&token.token_id, &token.grant);
+    let holder = record.and_then(|r| r.holder(&grant.name));
     let others = record.map_or(0, |r| {
-        r.of(&token.grant.name)
-            .iter()
-            .filter(|e| e.token_id != token.token_id && e.grant.expires_at > now)
-            .count()
+        let valid = |e: &&Entry| e.token_id != *id && e.grant.expires_at > now;
+        r.of(&grant.name).into_iter().filter(valid).count()
     });
-    if others > 0 {
+    if let Some(other) = holder.filter(|h| *h != grant.identity) {
+        let _ = write!(
+            told,
+            "\nThe record has this name for another identity, and that stays so:\n  identity:     \
+             {other}\n  fingerprint:  {}",
+            person(other)?
+        );
+    } else if others > 0 {
         let _ = write!(
             told,
             "\nThe record has other valid tokens of this name ({others}): --name revokes them all."
         );
+    }
+    if record.is_some_and(|r| r.find(id).is_none()) {
+        let _ = write!(told, "\nThe record doesn't know this token. {LEAKED}");
     }
     Ok(Chosen {
         ids: vec![token.token_id],
@@ -517,7 +573,7 @@ fn revoke(args: &Args, ctx: &mut Ctx<'_>) -> Result<String, Stop> {
     sign_revocations(&key, &chosen.ids, reason, ctx.now, &mut write)?;
     if let Some(record) = &mut record {
         if let Some(token) = &chosen.found {
-            record.token(token, true, ctx.now)?;
+            record.token(token, Source::Removed, ctx.now)?;
         }
         record.revoked(&chosen.ids, ctx.now)?;
     }

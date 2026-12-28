@@ -19,6 +19,19 @@ use serde::{Deserialize, Serialize};
 use crate::files;
 use crate::key::public;
 
+/// How the record came to know a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// It was signed here.
+    Issued,
+    /// It was in a listing that the operator took in.
+    Imported,
+    /// It was in a listing that was to be removed. Whoever has a copy of the
+    /// key could have made it, so it gives nobody the name.
+    Removed,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Line {
@@ -26,7 +39,8 @@ enum Line {
     Record { v: u64, directory: String, at: u64 },
     /// An operator key; the last one listed signs new tokens.
     Key { public_key: String, at: u64 },
-    /// A token was signed here, or found in a listing (`imported`).
+    /// A token was signed here, or found in a listing. A second line for the
+    /// same token can only make it one that gives its identity the name.
     Token {
         token_id: String,
         name: String,
@@ -36,7 +50,7 @@ enum Line {
         issued_at: u64,
         expires_at: u64,
         key_id: String,
-        imported: bool,
+        source: Source,
         at: u64,
     },
     /// A revocation of the token was signed. Whether it was sent isn't known.
@@ -49,6 +63,8 @@ pub struct Entry {
     pub token_id: [u8; 16],
     pub grant: TokenGrant,
     pub revoked: bool,
+    /// Whether it gives its identity the name.
+    pub gives: bool,
 }
 
 /// The record, open and held by this process alone.
@@ -156,9 +172,15 @@ impl Record {
                 owner_domain,
                 issued_at,
                 expires_at,
+                source,
                 ..
             } if !first && is_listing_name(&name) => {
                 let token_id = b64_decode_array(&token_id, "token_id").map_err(|_| ())?;
+                let gives = source != Source::Removed;
+                if let Some(known) = self.entries.iter_mut().find(|e| e.token_id == token_id) {
+                    known.gives |= gives;
+                    return Ok(());
+                }
                 self.entries.push(Entry {
                     token_id,
                     grant: TokenGrant {
@@ -170,6 +192,7 @@ impl Record {
                         expires_at,
                     },
                     revoked: self.revoked.contains(&token_id),
+                    gives,
                 });
             }
             Line::Revoked { token_id, .. } if !first => {
@@ -202,10 +225,11 @@ impl Record {
     pub fn token(
         &mut self,
         token: &ListingToken,
-        imported: bool,
+        source: Source,
         now: u64,
     ) -> Result<bool, String> {
-        if self.entries.iter().any(|e| e.token_id == token.token_id) {
+        let known = self.find(&token.token_id);
+        if known.is_some_and(|e| e.gives || source == Source::Removed) {
             return Ok(false);
         }
         let g = &token.grant;
@@ -217,7 +241,7 @@ impl Record {
             issued_at: g.issued_at,
             expires_at: g.expires_at,
             key_id: b64(&token.key_id),
-            imported,
+            source,
             at: now,
         }])?;
         Ok(true)
@@ -289,6 +313,13 @@ impl Record {
         all
     }
 
+    /// Whose `name` is: the identity of its newest token that gives it.
+    pub fn holder(&self, name: &str) -> Option<&str> {
+        let all = self.of(name);
+        let newest = all.into_iter().rev().find(|e| e.gives);
+        newest.map(|e| e.grant.identity.as_str())
+    }
+
     /// Writing to the record fails from now on.
     #[cfg(test)]
     pub fn read_only_for_test(&mut self, path: &Path) {
@@ -335,8 +366,8 @@ mod tests {
     fn what_was_added_is_read_back() {
         let (_dir, path, key, token) = made();
         let mut record = Record::open(&path).unwrap();
-        assert!(record.token(&token, false, 10).unwrap());
-        assert!(!record.token(&token, true, 11).unwrap(), "once");
+        assert!(record.token(&token, Source::Issued, 10).unwrap());
+        assert!(!record.token(&token, Source::Imported, 11).unwrap(), "once");
         record.revoked(&[token.token_id], 12).unwrap();
         drop(record);
         let record = Record::open(&path).unwrap();
@@ -345,6 +376,7 @@ mod tests {
             token_id: token.token_id,
             grant: token.grant.clone(),
             revoked: true,
+            gives: true,
         };
         assert_eq!(record.of("bot"), [&expected]);
         assert_eq!(record.find(&token.token_id), Some(&expected));
@@ -370,7 +402,7 @@ mod tests {
         let before = fs::read_to_string(&path).unwrap();
         Record::open(&path)
             .unwrap()
-            .token(&token, false, 10)
+            .token(&token, Source::Issued, 10)
             .unwrap();
         let whole = fs::read_to_string(&path).unwrap();
         for cut in before.len()..=whole.len() {
@@ -379,7 +411,7 @@ mod tests {
             let there = cut + 1 >= whole.len();
             let mut record = Record::open(&path).unwrap();
             assert_eq!(record.of("bot").len(), usize::from(there), "{cut}");
-            record.token(&token, false, 10).unwrap();
+            record.token(&token, Source::Issued, 10).unwrap();
             drop(record);
             assert_eq!(fs::read_to_string(&path).unwrap(), whole, "{cut}");
         }
@@ -391,7 +423,7 @@ mod tests {
         let good = fs::read_to_string(&path).unwrap();
         let (first, second) = good.split_once('\n').unwrap();
         let bad_token = format!(
-            r#"{{"type":"token","token_id":"{}","name":"No Slug","identity":"x","issued_at":1,"expires_at":2,"key_id":"","imported":false,"at":1}}"#,
+            r#"{{"type":"token","token_id":"{}","name":"No Slug","identity":"x","issued_at":1,"expires_at":2,"key_id":"","source":"issued","at":1}}"#,
             b64(&token.token_id)
         );
         for bad in [

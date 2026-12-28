@@ -136,7 +136,7 @@ fn nothing_is_signed_unless_the_operator_agrees() {
         let (done, told) = desk.issue("bot", &ann, &["--days=30"], typed);
         assert_eq!(why(done), "nothing was signed", "{typed:?}");
         assert!(told.contains("valid for:    30 days"), "{told}");
-        assert!(told.contains("The record has nothing about this name."));
+        assert!(told.contains("The record doesn't say whose this name is."));
         assert!(told.contains(&person(&ann).unwrap()));
     }
     assert!(desk.record().of("bot").is_empty());
@@ -190,7 +190,8 @@ fn a_replaced_identity_loses_its_tokens_and_gets_no_new_one() {
 }
 
 /// A stop after the record's line: no token is out, and the next run for the
-/// new identity still revokes what the first one didn't.
+/// new identity makes the revocations, and says that they have to be sent:
+/// also if the first run got to write them.
 #[test]
 fn a_stop_leaves_an_entry_without_a_token() {
     let desk = Desk::new();
@@ -233,11 +234,48 @@ fn a_stop_leaves_an_entry_without_a_token() {
         let record = desk.record();
         assert!(record.find(&token.token_id).is_some());
         let old = record.of("bot")[0];
-        assert_eq!(
-            old.revoked,
-            stop_at == "token-",
-            "marked once it is written"
-        );
+        assert!(!old.revoked, "{stop_at}: marked after the token only");
+    }
+    let said = desk.issue("bot", &bob, &[], "yes\n").0.unwrap();
+    assert_eq!(said.matches("/v0/revocations").count(), 1, "{said}");
+    assert!(desk.record().of("bot")[0].revoked);
+}
+
+/// The printed command is one command, whatever the folder's name is, and
+/// names the file that was written.
+#[test]
+fn the_printed_command_carries_the_path_it_is_for() {
+    let desk = Desk::new();
+    desk.issue("bot", &someone("ann"), &[], "yes\n").0.unwrap();
+    let revoke = |folder: &str| {
+        let folder = desk.path(folder);
+        fs::create_dir(&folder).unwrap();
+        let args = ["revoke", "--key", "KEY", "--record", "REC"];
+        let more = ["--name", "bot", "--reason", "x", "--out", &folder];
+        (desk.run(&[&args[..], &more].concat(), "yes\n"), folder)
+    };
+    for odd in ["it's; echo INJECTED; '", "a b", "$(echo x)`echo y`"] {
+        let (said, folder) = revoke(odd);
+        let said = said.unwrap();
+        let (_, commands) = said.split_once('\n').unwrap();
+        let shell = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("curl() {{ printf '%s\\n' \"$@\"; }}\n{commands}"),
+            ])
+            .output()
+            .unwrap();
+        let given = String::from_utf8(shell.stdout).unwrap();
+        let given: Vec<_> = given.lines().collect();
+        assert_eq!(given.len(), 6, "{given:?}");
+        let file = given[4].strip_prefix('@').unwrap();
+        assert!(file.starts_with(&folder), "{file}");
+        assert!(Path::new(file).is_file(), "{file}");
+    }
+    for odd in ["a\\b", "a\nb"] {
+        let (said, folder) = revoke(odd);
+        assert!(why(said).contains("choose another folder"), "{odd:?}");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
     }
 }
 
@@ -256,7 +294,7 @@ fn no_token_leaves_without_its_entry() {
         expires_at: NOW + DAY,
     };
     let token = key.issue_token(&Rng::for_test("t"), &grant).unwrap();
-    record.token(&token, false, NOW).unwrap();
+    record.token(&token, Source::Issued, NOW).unwrap();
     record.read_only_for_test(Path::new(&desk.path("REC")));
     let mut other = token.clone();
     other.token_id[0] ^= 1;

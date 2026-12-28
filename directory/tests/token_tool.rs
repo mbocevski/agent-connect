@@ -11,12 +11,17 @@ use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agentconnect_core::encoding::b64;
-use agentconnect_core::listing::ListingToken;
+use agentconnect_core::clock::FakeClock;
+use agentconnect_core::encoding::{b64, b64_decode_array};
+use agentconnect_core::listing::{
+    DirectoryKey, ListingToken, SignedListing, TokenGrant, TokenRevocation, Withdrawal,
+};
+use agentconnect_directory::verify::{CoreVerifier, OwnerVerdict, Rejection, TokenKey, Verifier};
 use axum::http::StatusCode;
-use common::{Agent, Built, HOST, Harness, RELAY, identity};
+use common::{Agent, Built, HOST, Harness, RELAY, identity, rng};
 use serde_json::json;
 
 const TOOL: &str = env!("CARGO_BIN_EXE_agentconnect-directory-token");
@@ -327,7 +332,7 @@ async fn listings_are_taken_into_a_record_made_later() {
     ];
     let said = desk.refused(&args, "yes\n");
     assert!(said.contains(&ann.id()), "{said}");
-    assert!(!said.contains("nothing about this name"), "{said}");
+    assert!(!said.contains("doesn't say whose this name is"), "{said}");
 }
 
 /// A leaked key, as the guide has it: while the directory lists it, its holder
@@ -419,6 +424,218 @@ async fn a_leaked_key_does_nothing_once_the_directory_drops_it() {
             assert!(taken.is_success(), "{taken}");
         }
     }
+}
+
+/// The keys of a directory that is restarted with others: what it stored stays.
+struct Keys(RwLock<CoreVerifier>);
+
+impl Keys {
+    fn of(keys: &[String]) -> Self {
+        Self(RwLock::new(CoreVerifier::new(HOST, keys).unwrap()))
+    }
+    fn now(&self) -> CoreVerifier {
+        self.0.read().unwrap().clone()
+    }
+}
+
+impl Verifier for Keys {
+    fn listing(&self, bytes: &[u8]) -> Result<SignedListing, Rejection> {
+        self.now().listing(bytes)
+    }
+    fn check_publish(&self, l: &SignedListing, now: u64) -> Result<(), Rejection> {
+        self.now().check_publish(l, now)
+    }
+    fn check_token(&self, l: &SignedListing, now: u64) -> Result<(), Rejection> {
+        self.now().check_token(l, now)
+    }
+    fn withdrawal(&self, bytes: &[u8], now: u64) -> Result<Withdrawal, Rejection> {
+        self.now().withdrawal(bytes, now)
+    }
+    fn applies(&self, w: &Withdrawal, l: &SignedListing) -> bool {
+        self.now().applies(w, l)
+    }
+    fn revocation(&self, bytes: &[u8]) -> Result<TokenRevocation, Rejection> {
+        self.now().revocation(bytes)
+    }
+    fn owner_verdict(&self, file: &[u8], identity: &str, name: &str) -> OwnerVerdict {
+        self.now().owner_verdict(file, identity, name)
+    }
+    fn token_keys(&self) -> Vec<TokenKey> {
+        self.now().token_keys()
+    }
+}
+
+/// What the thief of a key does with a copy of its file: a token with the
+/// date they like.
+fn forged(desk: &Desk, to: &Agent, issued_at: u64) -> ListingToken {
+    let text = fs::read_to_string(desk.dir.path().join("key")).unwrap();
+    let secret = b64_decode_array::<32>(text.lines().last().unwrap(), "key").unwrap();
+    let grant = TokenGrant {
+        directory: HOST.into(),
+        name: "bot".into(),
+        identity: to.id(),
+        owner_domain: None,
+        issued_at,
+        expires_at: issued_at + 24 * 3600,
+    };
+    DirectoryKey::from_secret_bytes(&secret)
+        .issue_token(&rng(), &grant)
+        .unwrap()
+}
+
+fn seconds() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap().as_secs()
+}
+
+/// A leaked key, as the guide has it, at one directory that keeps what it
+/// stored: the thief takes a name over with a token dated as far ahead as the
+/// directory lets them, the operator removes that listing with the record, or
+/// only drops the key, and the owner gets the name back after five minutes.
+#[tokio::test]
+async fn the_owner_gets_a_name_back_from_a_thief_of_the_key() {
+    for removed in [true, false] {
+        let desk = Desk::new();
+        let (ann, thief) = (identity(), identity());
+        desk.issue("bot", &ann, "yes\n");
+        let old = desk.ok(&["key", "show", "key"], "").trim().to_owned();
+        // The program has the machine's clock, so the directory's starts that
+        // much behind: by the time the owner's token is made, five minutes
+        // have passed there, or one if the record knows the thief's date.
+        let (behind, wait) = if removed { (250, 60) } else { (301, 300) };
+        let start = seconds() - behind;
+        let clock = Arc::new(FakeClock::default());
+        clock.set(UNIX_EPOCH + Duration::from_secs(start));
+        let keys = Arc::new(Keys::of(&[old]));
+        let directory = Harness::verified_by(HOST, RELAY, keys.clone(), clock, |d| d);
+        let publish = async |of: &Agent, token: &ListingToken, seq: u64| {
+            let mut spec = directory.spec("bot", of);
+            (spec.token, spec.seq) = (Some(token.clone()), seq);
+            let bytes = directory.build(&spec).bytes;
+            let said = directory.post("/v0/listings", bytes.clone()).await;
+            (said.status, bytes)
+        };
+        // Ann's first listing is from before, by the directory's clock.
+        let first = forged(&desk, &ann, start);
+        assert_eq!(publish(&ann, &first, 1).await.0, StatusCode::CREATED);
+        let theirs = forged(&desk, &thief, start + 300);
+        let (taken, listing) = publish(&thief, &theirs, 1).await;
+        assert!(taken.is_success(), "{taken}");
+        if removed {
+            fs::write(desk.dir.path().join("bot.json"), listing).unwrap();
+            let args = ["revoke", "--key", "key", "--reason", "stolen"];
+            let more = ["--record", "record", "--listing", "bot.json"];
+            let done = desk.run(&[&args[..], &more].concat(), "yes\n");
+            let told = String::from_utf8(done.stderr).unwrap();
+            assert!(done.status.success(), "{told}");
+            for part in [
+                "The record has this name for another identity, and that stays so",
+                &ann.id(),
+                "The record doesn't know this token",
+                "your key has leaked",
+            ] {
+                assert!(told.contains(part), "{part}: {told}");
+            }
+        }
+        let new = desk.ok(&["key", "create", "new"], "").trim().to_owned();
+        *keys.0.write().unwrap() = Keys::of(std::slice::from_ref(&new)).now();
+        assert_eq!(
+            directory.get("/a/bot.json").await.status,
+            StatusCode::GONE,
+            "with the key"
+        );
+        let args = ["record", "add-key", "--record", "record"];
+        desk.ok(&[&args[..], &["--public-key", &new]].concat(), "");
+        let issue = |to: &Agent, typed: &str| {
+            let args = ["issue", "--key", "new", "--record", "record"];
+            let to = to.id();
+            let more = ["--name", "bot", "--identity", &to];
+            let args = [&args[..], &more].concat();
+            let files = desk.new_files(|| {
+                let done = desk.run(&args, typed);
+                assert_eq!(done.status.success(), typed == "yes\n");
+            });
+            files
+                .last()
+                .map(|f| ListingToken::from_json(&fs::read(f).unwrap()).unwrap())
+        };
+        // The thief gets none without the name being typed.
+        assert!(issue(&thief, "no\n").is_none());
+        directory.advance(wait);
+        let token = issue(&ann, "yes\n").unwrap();
+        assert!(token.grant.issued_at > theirs.grant.issued_at);
+        let (status, _) = publish(&ann, &token, 2).await;
+        assert!(status.is_success(), "{status}");
+        assert_eq!(
+            directory.get("/a/bot.json").await.status,
+            StatusCode::OK,
+            "the owner's"
+        );
+        assert_eq!(publish(&thief, &theirs, 2).await.0, StatusCode::FORBIDDEN);
+    }
+}
+
+/// A listing that is to be removed can carry any date: one that no directory
+/// takes doesn't keep the name from its owner.
+#[test]
+fn a_date_that_no_directory_takes_doesnt_block_the_name() {
+    let desk = Desk::new();
+    let (ann, thief) = (identity(), identity());
+    desk.issue("bot", &ann, "yes\n");
+    let theirs = forged(&desk, &thief, seconds() + 10 * 24 * 3600);
+    let built = desk.listing("bot", &thief, &theirs, 1);
+    fs::write(desk.dir.path().join("bot.json"), &built.bytes).unwrap();
+    desk.revoke(&["--record", "record", "--listing", "bot.json"]);
+    let (token, revocations) = desk.issue("bot", &ann, "yes\n");
+    assert!(token.grant.issued_at < theirs.grant.issued_at);
+    assert!(revocations.is_empty());
+}
+
+/// Taking a listing into the record can give its name to another identity:
+/// only if the operator says so, and it is all or nothing.
+#[test]
+fn importing_gives_a_name_away_only_if_the_operator_types_it() {
+    let desk = Desk::new();
+    let (ann, bob) = (identity(), identity());
+    desk.issue("bot", &ann, "yes\n");
+    let file = |name: &str, of: &Agent, ahead: u64| {
+        let token = forged(&desk, of, seconds() + ahead);
+        let built = desk.listing("bot", of, &token, 1);
+        fs::write(desk.dir.path().join(name), &built.bytes).unwrap();
+    };
+    file("ann.json", &ann, 50);
+    file("bob.json", &bob, 100);
+    let import = [
+        "record", "import", "--record", "record", "ann.json", "bob.json",
+    ];
+    let before = fs::read_to_string(desk.dir.path().join("record")).unwrap();
+    for typed in ["", "yes\n"] {
+        let said = desk.refused(&import, typed);
+        assert!(said.contains(&ann.id()), "{said}");
+        assert!(said.contains("your key has leaked"), "{said}");
+        assert!(said.contains("nothing was recorded"), "{said}");
+    }
+    let kept = fs::read_to_string(desk.dir.path().join("record")).unwrap();
+    assert_eq!(kept, before);
+    assert_eq!(desk.ok(&import, "bot\n"), "2 recorded, 0 known already\n");
+    assert_eq!(desk.ok(&import, ""), "0 recorded, 2 known already\n");
+    // The one with the newer token has it now.
+    desk.issue("bot", &bob, "yes\n");
+    // In a record that has nothing about the name, two in one call ask too.
+    let public = desk.ok(&["key", "show", "key"], "");
+    let args = ["record", "create", "--record", "later", "--directory", HOST];
+    desk.ok(&[&args[..], &["--public-key", public.trim()]].concat(), "");
+    let import = [
+        "record", "import", "--record", "later", "bob.json", "ann.json",
+    ];
+    let said = desk.refused(&import, "yes\n");
+    assert!(said.contains(&bob.id()), "{said}");
+    // A listing that was removed gives nobody the name, until it is imported.
+    let args = ["--record", "later", "--listing", "bob.json"];
+    desk.revoke(&args);
+    let kept = || fs::read_to_string(desk.dir.path().join("later")).unwrap();
+    assert!(kept().contains(r#""source":"removed""#));
+    assert_eq!(desk.ok(&import, "bot\n"), "2 recorded, 0 known already\n");
 }
 
 /// A listing whose token the record doesn't have, and one that carries text
