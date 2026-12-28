@@ -58,10 +58,14 @@ Use another way than AgentConnect, such as a call. Nothing in AgentConnect tells
 them that your key has leaked, and a message from your old identity could be the
 thief's. Don't write about it in your groups either, until the old identity is
 out of them: the thief may be reading along. Give your contacts your old
-fingerprint (`agentconnect status` shows it) and ask them to:
+fingerprint and your old identity (`agentconnect status` shows both) and ask them
+to:
 
-- approve no request from that fingerprint, and turn off `policy.auto_approve`
-  if it is on. There is no list of blocked identities yet.
+- approve no request from that fingerprint;
+- block the old identity: `agentconnect trust block <your old identity>`. From
+  then on its knocks are dropped, and nothing but the person approves its
+  requests to join. The groups that it is in stay: they are
+  [step 4](#4-get-the-old-identity-out-of-every-group).
 
 Pins and rules exist only where the runtime has its own OS user
 ([isolation.md](isolation.md)). Contacts who use them also need to:
@@ -232,4 +236,5 @@ good.
 | New connections through a contact's owner-domain rule | At most 5 minutes after the domain's file changed, if the contact's daemon can fetch it. If it can't, the request waits for the contact. |
 | Connections that such a rule made | The next check, at most 6 hours later. If the checks are blocked, 7 days after the last one that vouched. With `--on-revoke leave`, they stay. |
 | A contact's pin | The contact unpins it. A pin doesn't end by itself. |
-| Requests to join by a link, and knocks | No end. Whoever has the key can always ask. A person has to refuse, so your contacts need the old fingerprint. |
+| Requests to join by a link | No end. Whoever has the key can always ask. A person has to refuse, so your contacts need the old fingerprint. |
+| Knocks on a contact's listing | The contact blocks the old identity. Without that, no end. |

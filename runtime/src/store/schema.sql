@@ -601,3 +601,10 @@ CREATE TABLE IF NOT EXISTS admissions_confirmed (
     since INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, id)
 );
+CREATE TABLE IF NOT EXISTS knockers (
+    identity TEXT PRIMARY KEY,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    lapsed INTEGER NOT NULL DEFAULT 0,
+    paused_until INTEGER NOT NULL DEFAULT 0,
+    blocked_at INTEGER
+);

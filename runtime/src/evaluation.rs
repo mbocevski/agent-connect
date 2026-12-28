@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
-use crate::store::{kv, trust as rules};
+use crate::store::{knockers, kv, trust as rules};
 use crate::trust::{self, Anchor, DAILY_CONNECTIONS_CEILING, KIND_ORDER, Request};
 
 /// kv key: until when a relay `quota_exceeded` holds every rule at a cap.
@@ -139,7 +139,8 @@ pub fn decide(
     restricted: bool,
     fresh: &mut dyn FnMut() -> String,
 ) -> Result<Decision, StorageError> {
-    if !active {
+    // Whom the human blocks is theirs to approve, whatever a rule says.
+    if !active || knockers::blocked(tx, &request.identity)? {
         return Ok(Decision::default());
     }
     let mut capped: Vec<(String, &'static str)> = Vec::new();
@@ -253,7 +254,7 @@ pub fn evaluate(
 /// (`still_approves`): read again before the approval is carried out and
 /// before the group is shown to the agent. The rule must be the one that
 /// decided, unchanged (`digest`, its content hash then), and its anchor
-/// must still hold.
+/// must still hold. None approves an identity that the human blocked since.
 ///
 /// # Errors
 ///
@@ -270,6 +271,9 @@ pub fn still_approves(
     let Some(row) = row else {
         return Ok(false);
     };
+    if knockers::blocked(tx, &request.identity)? {
+        return Ok(false);
+    }
     if !row.enabled || trust::rule_hash(Some(&row_json(&row))).as_deref() != Some(digest) {
         return Ok(false);
     }

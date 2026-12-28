@@ -55,7 +55,7 @@ use crate::send::BoxFuture;
 use crate::store::invites::{self, InviteRow, NewApproval};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::trust::{self, AutoConnection};
-use crate::store::{GroupRow, groups, inbox};
+use crate::store::{GroupRow, groups, inbox, knockers};
 use crate::trust::{Introduced, Request};
 
 /// What the node keeps for join requests: the replay ledger (read from the
@@ -629,6 +629,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
 
     fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError> {
         Ok(crate::approvals::listed(tx, group_id, mailbox_id)?)
+    }
+
+    fn blocked(&self, tx: &dyn Tx, identity: &str) -> Result<bool, GroupError> {
+        Ok(knockers::blocked(tx, identity)?)
     }
 
     fn group(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {

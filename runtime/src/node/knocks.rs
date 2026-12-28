@@ -990,6 +990,17 @@ pub(super) trait KnockPort: Send + Sync {
         request_id: &str,
     ) -> Result<Value, crate::knocks::owner::OwnerError>;
 
+    /// Block an identity ([`OwnerKnocks::block`]).
+    ///
+    /// # Errors
+    ///
+    /// `400 bad_request` for what can't be blocked, or the store's.
+    fn block(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        identity: &str,
+    ) -> Result<Json, crate::knocks::owner::OwnerError>;
+
     /// The human approves the waiting knock `request_id` (`approve`): its
     /// group created, its frame and the knocker's Add queued, `approving`;
     /// what the approval left for after its commit runs once it committed.
@@ -1061,6 +1072,16 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockPort for NodeKnocks<T, M> 
         request_id: &str,
     ) -> Result<Value, crate::knocks::owner::OwnerError> {
         let out = self.owner.reject(human, request_id);
+        self.owner.host().flush();
+        out
+    }
+
+    fn block(
+        &self,
+        human: &crate::tokens::Human<'_>,
+        identity: &str,
+    ) -> Result<Json, crate::knocks::owner::OwnerError> {
+        let out = self.owner.block(human, identity);
         self.owner.host().flush();
         out
     }

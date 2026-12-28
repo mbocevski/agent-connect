@@ -32,9 +32,9 @@ use crate::errors::ApiError;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::introductions::{self as store, IntroductionRow, Void};
-use crate::store::kv;
 use crate::store::leaves::{LEAVING, agent_is_out};
 use crate::store::trust as rules;
+use crate::store::{knockers, kv};
 use crate::tokens::Human;
 use crate::trust::{
     Anchor, INTRODUCTIONS, Introduced, NOT_INTRODUCERS, Request, anchor, canonical,
@@ -704,7 +704,8 @@ fn refusal(
 
 /// An introduction as the rules see it, with what holds of its introducer
 /// now: listed rules aside, still a member of that active group of two,
-/// one hop, and its signing instance still there (`_introduced`).
+/// one hop, its signing instance still there (`_introduced`), and not blocked by
+/// the human.
 ///
 /// # Errors
 ///
@@ -718,7 +719,8 @@ pub fn introduced(
     let eligible = h.group_status(tx, group_id)?.as_deref() == Some("active")
         && two_of_us(h, tx, group_id, introducer)?
         && one_hop(tx, group_id, introducer)?
-        && signer_here(h, tx, group_id, introducer, &row.instance_id)?;
+        && signer_here(h, tx, group_id, introducer, &row.instance_id)?
+        && !knockers::blocked(tx, introducer)?;
     Ok(Introduced {
         intro_id: row.intro_id.clone(),
         introducer: introducer.to_owned(),

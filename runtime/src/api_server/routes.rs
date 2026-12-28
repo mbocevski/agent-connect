@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn the_table_holds_every_route_the_python_serves() {
         let t = table();
-        assert_eq!(t.len(), 69);
+        assert_eq!(t.len(), 72);
         assert_eq!(
             (t[0].method.as_str(), t[0].path.as_str()),
             ("GET", "/v0/status")

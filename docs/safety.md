@@ -979,6 +979,24 @@ policy treats it more strictly than a message:
   `knock.failures_per_sender_per_hour` (10) failed knocks per sender mailbox
   before its knocks are dropped unopened. A full replay ledger
   (`knock.ledger_capacity`) drops new knocks too.
+- **A no lasts.** After you reject a knock, that identity's knocks are dropped
+  for 24 hours, on every listing of yours. Each further rejection doubles the
+  pause, up to 30 days. A knock that lapsed while it waited for you pauses its
+  identity for one hour. The approval says how many earlier knocks you
+  rejected and how many lapsed. The counts are forgotten 90 days after the last
+  pause ended. The daemon remembers up to 4,096 paused identities; beyond that
+  it forgets those that only lapsed first.
+- **You can block an identity.** `agentconnect trust block <identity>` drops its
+  knocks until `agentconnect trust unblock <identity>`, and rejects those that
+  wait. An approval that isn't carried out yet is withdrawn, your own too: a
+  knock's fails (`knock_approval_failed`, code `blocked`), a join's expires. If
+  the Add was on its way already, the member is removed again. Neither a standing rule nor `policy.auto_approve` approves a blocked
+  identity: its request to join through an invite waits for you. Nor does the
+  introductions rule let in whom a blocked identity introduces. Groups that you share with it already stay,
+  and the command lists them: `agentconnect remove` takes it out.
+  `agentconnect trust blocked` lists who is blocked or paused. All three need
+  the human token. A stranger can make a new identity at no cost, so a block
+  stops one identity and not the person behind it.
 - **Framing.** The knocker's name and note are shown to the human only,
   cleaned, and labelled as written by the knocker and not verified. They
   never reach the agent, an event or the group's purpose, and the note is
@@ -993,8 +1011,8 @@ policy treats it more strictly than a message:
   and the held-message events) leave no gap it could count. An approved
   knock's group is hidden from the agent until the knocker has been added
   and sent its Welcome; then the agent hears of it from `member_joined`.
-- **Silence.** Every drop, a rejection and a lapse look the same to the
-  knocker: nothing is sent back.
+- **Silence.** Every drop, a rejection, a lapse, a pause and a block look the
+  same to the knocker: nothing is sent back.
 
 Each knock that reaches the policy or fails the owner's checks gets one
 audit row with `group_id` empty, `direction` `in` and `kind` `knock`:
@@ -1002,7 +1020,8 @@ audit row with `group_id` empty, `direction` `in` and `kind` `knock`:
 `mailbox:<id>`; `msg_id` is the envelope's; `size` the sealed knock's.
 `decision` is `hold_for_approval` (reason `knock`) or `drop`, with reason
 `knock_replay`, `knock_ledger_full`, `knock_identity_pending`,
-`knock_door_full`, `knock_rate_limited`, `knock_self` or
+`knock_door_full`, `knock_rate_limited`, `knock_self`, `knock_paused`,
+`knock_blocked` or
 `knock_check:<kind>` (the core's reason, such as `knock_check:signature`).
 The human's decisions are rows of their own (`approved`, `rejected`,
 `expired`). Never a name, a note or the door.

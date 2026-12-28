@@ -575,7 +575,7 @@
     "method": "GET",
     "path": "/v0/approvals",
     "handler": "_list_approvals",
-    "summary": "Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. A request under this daemon's own identity has `device_key`, the key it is signed with, to compare with the one `status` prints on that device (null if the stored request can't be read). It also has `claims: own_identity` and a `warning` that says what to check, unless you pinned its replica invite to that device key. A request under the identity of the group's owner or of an admin has the three too, with `claims: group_owner` or `group_admin`; nothing but you approves a request with a `warning`. The `pending_approval` event has these fields too; it is sent again if a request that was approved without asking you turns out to need you. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.",
+    "summary": "Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity, and `earlier_knocks` counts the ones you rejected and the ones that lapsed, if there were any), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. A request under this daemon's own identity has `device_key`, the key it is signed with, to compare with the one `status` prints on that device (null if the stored request can't be read). It also has `claims: own_identity` and a `warning` that says what to check, unless you pinned its replica invite to that device key. A request under the identity of the group's owner or of an admin has the three too, with `claims: group_owner` or `group_admin`; nothing but you approves a request with a `warning`. The `pending_approval` event has these fields too; it is sent again if a request that was approved without asking you turns out to need you. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.",
     "request": null,
     "response": {
       "approvals": [
@@ -610,6 +610,10 @@
             "verified_in": [
               "str"
             ]
+          },
+          "earlier_knocks?": {
+            "rejected": "int",
+            "lapsed": "int"
           },
           "owner_domain?": "str",
           "owner_domain_check?": {
@@ -1565,6 +1569,65 @@
       "owner_domain": {
         "$opt": "str"
       }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/trust/blocks",
+    "handler": "_blocks",
+    "summary": "The identities you block (`blocked_at`), and those whose knocks are dropped for a while because you rejected one or one lapsed (`paused_until`), with how many of each there were.",
+    "request": null,
+    "response": {
+      "blocks": [
+        {
+          "identity": "str",
+          "fingerprint": "str",
+          "blocked_at": {
+            "$opt": "int"
+          },
+          "paused_until": {
+            "$opt": "int"
+          },
+          "rejected": "int",
+          "lapsed": "int"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/trust/blocks",
+    "handler": "_block",
+    "summary": "Block an identity: its knocks are dropped from now on, those that wait are rejected (`rejected` says how many), its approvals that aren't carried out yet are withdrawn, yours too (`withdrawn`), and neither a standing rule nor `policy.auto_approve` approves it: its request to join waits for you. An introduction by it approves nobody. The groups you share with it stay: `groups` lists them.",
+    "request": {
+      "identity": "str"
+    },
+    "response": {
+      "identity": "str",
+      "rejected": "int",
+      "withdrawn": "int",
+      "groups": [
+        "str"
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/v0/trust/blocks/{identity}",
+    "handler": "_unblock",
+    "summary": "End the block and the pause of an identity, and forget how many of its knocks were rejected or lapsed. `404 not_found` if there is nothing to end or forget. Both routes take the whole identity (`ac:v0:…`), not a fingerprint.",
+    "request": null,
+    "response": {
+      "identity": "str"
     },
     "query": "",
     "human": true,

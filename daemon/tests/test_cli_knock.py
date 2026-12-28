@@ -476,6 +476,61 @@ def test_a_knock_is_rejected_with_the_human_token(fake: Fake) -> None:
     assert code == 0
     assert data == {"request_id": rid, "status": "rejected"}
     assert fake.calls[-1][:2] == (True, f"POST /v0/approvals/{rid}/reject")
+    said = fake.run("approvals", "reject", rid).stdout
+    assert "dropped for at least 24 hours" in said
+    assert "agentconnect trust block ac:v0:bob" in said
+
+
+def test_an_approval_says_how_earlier_knocks_ended(fake: Fake) -> None:
+    assert "before:" not in fake.run("approvals", "list").stdout
+    again = {**KNOCK_APPROVAL, "earlier_knocks": {"rejected": 2, "lapsed": 1}}
+    fake.routes["GET /v0/approvals"] = {"approvals": [again], "messages": []}
+    said = fake.run("approvals", "list").stdout
+    assert "before: 2 rejected, 1 lapsed" in said
+    assert "ac:v0:bob" in said
+    code, data = fake.json("approvals", "list")
+    assert (code, conforms(data, SCHEMAS["approvals list"])) == (0, True)
+    assert data["approvals"][0]["earlier_knocks"] == {"rejected": 2, "lapsed": 1}
+
+
+def test_a_block_names_the_groups_that_stay(fake: Fake) -> None:
+    done = {"identity": "ac:v0:bob", "rejected": 1, "withdrawn": 2, "groups": [GID]}
+    fake.routes["POST /v0/trust/blocks"] = done
+    code, data = fake.json("trust", "block", "ac:v0:bob")
+    assert (code, data) == (0, done)
+    assert conforms(data, SCHEMAS["trust block"])
+    assert fake.calls[-1] == (True, "POST /v0/trust/blocks", {"identity": "ac:v0:bob"})
+    said = fake.run("trust", "block", "ac:v0:bob").stdout
+    assert "Rejected 1 of its knocks" in said
+    assert "Withdrew 2 approvals" in said
+    assert f"agentconnect remove {GID} ac:v0:bob" in said
+    fake.routes["POST /v0/trust/blocks"] = {**done, "rejected": 0, "withdrawn": 0, "groups": []}
+    said = fake.run("trust", "block", "ac:v0:bob").stdout
+    assert said.strip() == "Blocked ac:v0:bob."
+
+
+def test_an_unblock_uses_the_human_token(fake: Fake) -> None:
+    fake.routes["DELETE /v0/trust/blocks/ac:v0:bob"] = {"identity": "ac:v0:bob"}
+    code, data = fake.json("trust", "unblock", "ac:v0:bob")
+    assert (code, conforms(data, SCHEMAS["trust unblock"])) == (0, True)
+    assert fake.calls[-1][:2] == (True, "DELETE /v0/trust/blocks/ac:v0:bob")
+    assert "Unblocked ac:v0:bob" in fake.run("trust", "unblock", "ac:v0:bob").stdout
+
+
+def test_the_blocked_list_tells_a_block_from_a_pause(fake: Fake) -> None:
+    fake.routes["GET /v0/trust/blocks"] = {"blocks": []}
+    assert "Nobody is blocked or paused" in fake.run("trust", "blocked").stdout
+    row = {"fingerprint": "1a2b", "rejected": 1, "lapsed": 0}
+    rows = [
+        {**row, "identity": "ac:v0:eve", "blocked_at": 1_790_000_000, "paused_until": None},
+        {**row, "identity": "ac:v0:bob", "blocked_at": None, "paused_until": 1_790_000_000},
+    ]
+    fake.routes["GET /v0/trust/blocks"] = {"blocks": rows}
+    code, data = fake.json("trust", "blocked")
+    assert (code, conforms(data, SCHEMAS["trust blocked"])) == (0, True)
+    said = fake.run("trust", "blocked").stdout
+    assert "ac:v0:eve  blocked since" in said
+    assert "ac:v0:bob  paused until" in said
 
 
 def test_purpose_is_for_knocks_only(fake: Fake) -> None:

@@ -748,6 +748,109 @@ async fn the_pinned_rule_approves_a_pinned_join() {
     w.node.stop().await;
 }
 
+/// Neither a rule nor `policy.auto_approve` approves the join of an identity
+/// that the human blocks: the request waits for them, and no rule is used.
+/// After the unblock the next one is approved.
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocked_identitys_join_waits_for_the_human() {
+    for by in ["rule", "setting"] {
+        let w = world(&format!("blocked-{by}"), |c| {
+            c.auto_approve = by == "setting";
+        });
+        let identity = w.joiner.instance().identity().to_owned();
+        pin(&w, &identity);
+        let now = w.node.now_secs();
+        w.node
+            .tx(|tx| crate::store::knockers::block(tx, &identity, now))
+            .unwrap();
+        let ask = async || {
+            let secret = invite_pinned(&w, 1, by == "rule");
+            let (raw, mailbox) = request(&w.joiner, &secret);
+            w.node
+                .route_env(&envelope(&w, &mailbox, &raw))
+                .await
+                .unwrap();
+        };
+        ask().await;
+        let statuses = "SELECT identity, status FROM approvals ORDER BY rowid";
+        let waits = vec![text(&identity), text("pending")];
+        assert_eq!(
+            query(&w.node, statuses),
+            std::slice::from_ref(&waits),
+            "{by}"
+        );
+        assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+        assert_eq!(count(&w, "SELECT COUNT(*) FROM rule_uses"), 0);
+        w.node
+            .tx(|tx| crate::store::knockers::unblock(tx, &identity))
+            .unwrap();
+        ask().await;
+        let goes_in = vec![text(&identity), text("approving")];
+        assert_eq!(query(&w.node, statuses), [waits, goes_in], "{by}");
+        w.node.stop().await;
+    }
+}
+
+/// Blocking the joiner ends an approved join whose Add isn't in yet, whoever
+/// approved it (the human, a rule or `policy.auto_approve`): its use of the
+/// invite is given back, and an Add that lands all the same isn't followed by a
+/// Welcome.
+#[tokio::test(flavor = "current_thread")]
+async fn a_block_withdraws_an_approved_join() {
+    for by in ["human", "rule", "setting"] {
+        let by_rule = by == "rule";
+        let w = world(&format!("withdrawn-{by}"), |c| {
+            c.auto_approve = by == "setting";
+        });
+        let identity = w.joiner.instance().identity().to_owned();
+        if by_rule {
+            pin(&w, &identity);
+        }
+        let secret = invite_pinned(&w, 1, by_rule);
+        let (raw, mailbox) = request(&w.joiner, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        let id = env["msg_id"].as_str().unwrap();
+        if by == "human" {
+            approve(&w, id).unwrap();
+        }
+        let (group, other) = (w.group.clone(), joiner(&w.clock, "node-join-request/other"));
+        let World { dir, node, .. } = w;
+        let node = Arc::new(node);
+        node.start_knocks();
+        let state = || {
+            let adds = "SELECT state FROM outbox WHERE kind = 'commit'";
+            let live = "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL";
+            (
+                query(&node, "SELECT status FROM approvals"),
+                query(&node, adds),
+                query(&node, live),
+            )
+        };
+        let one = |s: &str| vec![vec![text(s)]];
+        let live = |n: i64| vec![vec![SqlValue::Integer(n)]];
+        let before = (one("approving"), one("queued"), live(i64::from(by_rule)));
+        assert_eq!(state(), before);
+        let block = |who: &str| {
+            let digest = crate::tokens::HumanDigest::for_tests("t");
+            let human = digest.admit("t").unwrap();
+            let done = node.block(&human, who).unwrap();
+            Value::from(&done)["withdrawn"].clone()
+        };
+        assert_eq!(block(other.instance().identity()), 0);
+        assert_eq!(state(), before);
+        assert_eq!(block(&identity), 1, "{by}");
+        assert_eq!(state(), (one("expired"), one("failed"), live(0)), "{by}");
+        let approval = node
+            .tx(|tx| crate::store::invites::approval(tx, id))
+            .unwrap()
+            .unwrap();
+        assert!(crate::node::joins::join_withdrawn(&node, &group, &approval).unwrap());
+        node.stop().await;
+        drop(dir);
+    }
+}
+
 /// A pin is authority for joins only on an invite made `--pinned-only`
 /// (ADR-007 Decision 4): on an ordinary one the pinned identity's request
 /// waits for the human, and no rule is used.

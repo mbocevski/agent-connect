@@ -105,6 +105,10 @@ async def test_the_guide_replaces_an_identity_whose_key_has_leaked(  # noqa: PLR
         await cluster.node("thief", identity_of=old.node, directories=(directory.config,))
     )
 
+    # The contact blocks the old identity. The groups with it stay for now.
+    blocked = await contact("trust", "block", old.node.me)
+    assert sorted(blocked["groups"]) == sorted([owned, theirs])
+
     # The listing goes first, and an open invite.
     invite = await old("invite", "create", "--group", owned)
     await old("listing", "withdraw", "--yes")

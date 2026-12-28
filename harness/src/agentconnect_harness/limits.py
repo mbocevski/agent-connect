@@ -90,7 +90,7 @@ RELAY_CODES = (
 )
 
 # store/schema.rs
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # api_server
 EVICT_AFTER_MS = 500

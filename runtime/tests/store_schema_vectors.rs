@@ -25,7 +25,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The tables that versions after the recorded one added.
-const ADDED: [&str; 4] = ["sas_held", "admissions", "resyncs", "admissions_confirmed"];
+const ADDED: [&str; 5] = [
+    "sas_held",
+    "admissions",
+    "resyncs",
+    "admissions_confirmed",
+    "knockers",
+];
 
 /// And the `kv` keys they write into every file.
 const NEW_KEYS: [&str; 4] = [
@@ -247,7 +253,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 78);
+    assert_eq!(statements.len(), 79);
     assert!(
         statements
             .iter()
@@ -789,4 +795,27 @@ fn an_older_files_stored_vouches_are_marked_once() {
             assert_eq!(states(&db, table), want, "{table}, opened again");
         }
     }
+}
+
+/// A file at version 7 gains the table of who is paused or blocked when it is
+/// opened, empty.
+#[test]
+fn a_version_7_file_gains_the_knockers_table_on_open() {
+    let made = "SELECT sql FROM sqlite_master WHERE tbl_name = 'knockers' ORDER BY name";
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let fresh = query(&db, made);
+    assert!(!fresh.is_empty());
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE knockers", &[])?;
+        tx.execute("PRAGMA user_version = 7", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(query(&db, made), fresh);
+    assert_eq!(
+        query(&db, "SELECT * FROM knockers"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
 }
