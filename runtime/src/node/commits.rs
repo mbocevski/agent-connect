@@ -288,6 +288,14 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
     /// nothing ends by that. A return after this makes the core drop the commit.
     fn build_known(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
         let waits = !crate::resync::commit_goes_unconfirmed(intent);
+        if !crate::resync::commit_goes_before_removal(intent) {
+            // The node may have come back and been confirmed since the row was
+            // chosen, with somebody to be removed first.
+            let first = |tx: &mut dyn Tx| crate::store::membership::is_removal_first(tx, group_id);
+            if self.stored(first).map_err(NotBuilt::Retry)? {
+                return Err(NotBuilt::Retry(Stop::Transient));
+            }
+        }
         // Before too: building an Add may end a connection.
         if waits && matches!(self.core(group_id, |c, g| g.unconfirmed(c)), Ok(Some(_))) {
             return Err(NotBuilt::Retry(Stop::Transient));

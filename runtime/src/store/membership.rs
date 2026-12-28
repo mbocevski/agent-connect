@@ -168,6 +168,8 @@ pub struct EndedByWord {
     pub at: i64,
     /// Why it is to end if it goes on, by what the human decided since.
     pub then: Option<String>,
+    /// And whether that is for every instance of the peer.
+    pub whole: bool,
 }
 
 /// Those of the group, by identity.
@@ -216,6 +218,39 @@ pub fn end_marked(
         set_ended_by_word(tx, &group_id, &marked)?;
     }
     Ok(())
+}
+
+/// The human revokes the connection with `identity` in the group, which ended by
+/// their word alone (`None`: the only one that did), with every instance of the
+/// peer if `whole`. It is kept until the connection goes on. The connection, if
+/// there is such a one.
+///
+/// # Errors
+///
+/// [`ended_by_word`]'s, or a corrupt connection row's.
+pub fn revoke_marked(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: Option<&str>,
+    whole: bool,
+) -> Result<Option<super::trust::AutoConnection>, StorageError> {
+    let mut marked = ended_by_word(tx, group_id)?;
+    let only = marked.keys().next().filter(|_| marked.len() == 1);
+    let Some(identity) = identity.map(str::to_owned).or_else(|| only.cloned()) else {
+        return Ok(None);
+    };
+    let Some(mark) = marked.get_mut(&identity) else {
+        return Ok(None);
+    };
+    let mut autos = super::trust::autos(tx, group_id)?;
+    let same = autos.remove(&identity);
+    let Some(connection) = same.filter(|c| c.request_id == mark.request_id) else {
+        return Ok(None);
+    };
+    mark.then.get_or_insert_with(|| "revoked".to_owned());
+    mark.whole |= whole;
+    set_ended_by_word(tx, group_id, &marked)?;
+    Ok(Some(connection))
 }
 
 /// Keep [`ended_by_word`].

@@ -3258,6 +3258,15 @@ def test_trust_revoke_all_instances_warns_what_else_it_removes(fake: Fake) -> No
     assert fake.run("trust", "revoke", GID, BOB, "--all-instances", input="n\n").exit_code == 3
 
 
+def test_trust_revoke_of_one_that_ended_says_when_it_counts(fake: Fake) -> None:
+    answer = {"group_id": GID, "identity": BOB, "status": "ended", "rules_still_matching": []}
+    fake.routes["POST /v0/trust/connections/revoke"] = answer
+    result = fake.run("trust", "revoke", GID, BOB, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "has ended already" in result.output
+    assert "removed next" not in result.output
+
+
 def test_trust_revoke_abandon_says_the_peer_stays(fake: Fake) -> None:
     answer = {"group_id": GID, "identity": BOB, "status": "abandoned", "rules_still_matching": []}
     fake.routes["POST /v0/trust/connections/revoke"] = answer

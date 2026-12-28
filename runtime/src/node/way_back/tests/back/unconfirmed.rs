@@ -373,6 +373,7 @@ async fn a_connection_that_the_person_was_wrong_about_goes_on() {
         let live = i32::from(word);
         assert_eq!(w.texts(WENT_ON), [format!("{cat} {live} {limit}{ending}")]);
         assert_eq!(w.held(), revoked);
+        assert_eq!(w.texts(QUEUED).len(), usize::from(revoked), "{word}");
         let mut told = vec!["auto_connection_ended"];
         told.extend(word.then_some("auto_connection_resumed"));
         assert_eq!(w.texts(TOLD_OF_IT), told);
@@ -383,20 +384,32 @@ async fn a_connection_that_the_person_was_wrong_about_goes_on() {
 
 /// What the person decided while the connection had ended holds when it goes on:
 /// it isn't live for a moment beyond its time limit, nor after its rule was
-/// disabled with its connections, or those of whoever introduced her revoked. It
-/// is held at once, and her removal queued.
+/// disabled with its connections, or it was revoked itself or with those of whoever
+/// introduced her. It is held at once, and her removal queued.
 #[tokio::test]
 async fn a_connection_that_goes_on_lifts_no_decision() {
     let proof = HumanDigest::for_tests("human token");
     let human = proof.admit("human token").unwrap();
-    for how in ["lifetime", "rule_disabled", "revoked", "another rule's"] {
+    let ways = [
+        "lifetime",
+        "rule_disabled",
+        "revoked",
+        "revoked by name",
+        "revoked with every device",
+        "another rule's",
+    ];
+    for how in ways {
         let mut w = trip();
         let (cat, mut dan) = w.in_dans_copy();
-        write(
-            &w.node,
-            "INSERT INTO trust_rules VALUES ('od', 'pinned', 1, 0, 0, '{}', 'standard', NULL, '{}'), \
-             ('other', 'pinned', 1, 0, 0, '{}', 'standard', NULL, '{}')",
-        );
+        for rule in ["od", "other"] {
+            write(
+                &w.node,
+                &format!(
+                    "INSERT INTO trust_rules VALUES ('{rule}', 'pinned', 1, 0, 0, '{{}}', \
+                     'standard', NULL, '{{\"entries\": [{{\"identity\": \"{cat}\"}}]}}')"
+                ),
+            );
+        }
         write(&w.node, "UPDATE auto_connections SET introducer = 'ivy'");
         if how == "lifetime" {
             let soon = w.node.now_secs() + 3600;
@@ -422,17 +435,34 @@ async fn a_connection_that_goes_on_lifts_no_decision() {
             let said = w.node.trust_revoke_introduced(&human, "ivy", &[]);
             said.unwrap();
         }
+        let whole = how == "revoked with every device";
+        if whole || how == "revoked by name" {
+            let named = (!whole).then_some(cat.as_str());
+            let said = w.node.trust_revoke(&human, &w.group, named, whole, false);
+            let said: Value = serde_json::from_str(&pyjson::dumps(&said.unwrap())).unwrap();
+            assert_eq!(
+                (&said["status"], &said["identity"]),
+                (&json!("ended"), &json!(cat))
+            );
+        }
         assert_eq!(w.texts(QUEUED), Vec::<String>::new(), "{how}");
         w.cat_is_in_dans_copy(&mut dan);
         w.back_through(&mut dan);
         w.confirmed();
         let held = how != "another rule's";
+        let reason = if how.starts_with("revoked") {
+            "revoked"
+        } else {
+            how
+        };
         assert_eq!(w.held(), held, "{how}");
         let ending = "SELECT COALESCE(ending, '') FROM auto_connections WHERE ended_at IS NULL";
-        assert_eq!(w.texts(ending), [if held { how } else { "" }]);
+        assert_eq!(w.texts(ending), [if held { reason } else { "" }]);
         let removals = w.texts(QUEUED);
         assert_eq!(removals.len(), usize::from(held), "{how}: {removals:?}");
         assert!(removals.iter().all(|r| r.contains(&cat)), "{how}");
+        let by_instance = removals.iter().any(|r| r.contains("remove_instances"));
+        assert_eq!(by_instance, held && !whole, "{how}: {removals:?}");
         let told = "SELECT json_extract(data, '$.held') FROM events \
                     WHERE type = 'auto_connection_resumed'";
         assert_eq!(w.texts(told), [i32::from(held).to_string()], "{how}");

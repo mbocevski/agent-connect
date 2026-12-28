@@ -71,9 +71,19 @@ pub fn goes_unconfirmed(row: &OutboxRow) -> bool {
 /// as the others may wait for it.
 #[must_use]
 pub fn goes_before_removal(row: &OutboxRow) -> bool {
-    let kind = row.payload.get("intent").and_then(|i| i.get("type"));
-    let removes = matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances");
+    let removes = row.payload.get("intent").is_some_and(is_removal);
     row.kind == "commit" && removes || is_beacon(row) || goes_unconfirmed(row)
+}
+
+/// [`goes_before_removal`] for a commit, by its `intent`.
+#[must_use]
+pub fn commit_goes_before_removal(intent: &Json) -> bool {
+    is_removal(intent) || commit_goes_unconfirmed(intent)
+}
+
+fn is_removal(intent: &Json) -> bool {
+    let kind = intent.get("type");
+    matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances")
 }
 
 /// Whether the outbox row is a beacon.

@@ -76,24 +76,24 @@ pub(in crate::node) fn resume<T: Transport + 'static, M: Timer + 'static>(
                 && returned_at.is_some_and(|epoch| a.since > epoch)
         });
         if !added {
-            resumed.push((c.clone(), mark.then.clone()));
+            resumed.push((c.clone(), mark.clone()));
         }
         false
     });
     t.stored(|tx| membership::set_ended_by_word(tx, group_id, &marked))?;
     let host = GroupsHost::new(t);
-    for (mut c, then) in resumed {
+    for (mut c, mark) in resumed {
         c.ended_at = None;
         let held = host
             .connections(|h, tx| {
                 trust::resume_auto(tx, group_id, &c.identity)?;
-                if c.ending.is_some() {
-                    return Ok(true);
-                }
                 let over = connections::ends_at(h, tx, &c)?.is_some_and(|ends| ends <= h.now());
-                let reason = then.or_else(|| over.then(|| "lifetime".to_owned()));
+                let reason = c.ending.clone().or(mark.then);
+                let reason = reason.or_else(|| over.then(|| "lifetime".to_owned()));
+                // Held as a whole already, if no instance is named.
+                let all = c.ending.is_some() && c.instances.is_none();
                 if let Some(reason) = &reason {
-                    connections::end_now(h, tx, &c, reason, false)?;
+                    connections::end_now(h, tx, &c, reason, mark.whole || all)?;
                 }
                 Ok(reason.is_some())
             })
@@ -131,6 +131,7 @@ pub(in crate::node) fn mark<T: Transport + 'static, M: Timer + 'static>(
                     request_id,
                     at,
                     then: None,
+                    whole: false,
                 };
                 marked.insert(identity, mark);
             }

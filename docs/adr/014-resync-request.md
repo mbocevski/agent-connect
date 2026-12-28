@@ -828,7 +828,7 @@ Some of what stays is looked at again, as after any commit:
   If only the human confirmed the group, a connection that ended because its peer was
   missing is marked. It goes on as it was if the peer is there after a later return
   and nobody was seen to add them. It lifts nothing that the human decided: a
-  connection that was revoked, one whose time limit has passed since, and one whose
+  connection that was revoked, before it ended or since, one whose time limit has passed since, and one whose
   rule was disabled with its connections or whose introducer's were revoked
   meanwhile is held in the same step, and its removal queued.
 - **A removal under way** goes first once the group is confirmed, whether or not a
