@@ -1,43 +1,16 @@
 // What an application may use: what is exported here. Everything else in this
 // package can change in any release.
 import { Supervisor } from "./runtime/supervisor.js";
+import { AgentConnectError, answered, failed, type Reason } from "./errors.js";
+import { groupCalls } from "./groups.js";
+import { Messages, type Ask } from "./messages.js";
 import type { AgentRoutes } from "./routes.gen.js";
 import type { State as Told } from "./runtime/supervisor.js";
+import type { GroupInfo, GroupSummary, Invite, OnGroups, OnMessage, SendOptions, Sent } from "./types.js";
 
-/** Why a member doesn't run. `help` says what to do about it. */
-export type Reason =
-  /** Its program failed. */
-  | "panicked"
-  /** The device or the browser has no room left. */
-  | "full"
-  /** The stored data can't be used now. */
-  | "storage"
-  /** Stored data is damaged. */
-  | "damaged"
-  /** Another tab or window runs this member. */
-  | "held"
-  /** Part of the stored data is gone, so this member can't go on. */
-  | "lost"
-  /** The stored data is from another version of this package. */
-  | "version"
-  /** The options are refused. */
-  | "settings"
-  /** The worker or the module didn't load. */
-  | "worker"
-  | "other";
-
-export type ErrorCode = Reason | "bad_request";
-
-/** What this package's functions fail with. Its message is for people, and
- * holds nothing that was given to the call. */
-export class AgentConnectError extends Error {
-  override readonly name = "AgentConnectError";
-  readonly code: ErrorCode;
-  constructor(code: ErrorCode, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
+export { AgentConnectError } from "./errors.js";
+export type { CallCode, ErrorCode, Reason } from "./errors.js";
+export type * from "./types.js";
 
 /** What a member does now. Each `help` is a text to show to the person. */
 export type State =
@@ -67,11 +40,25 @@ export interface OpenOptions {
   /** What the others in a group see. */
   readonly displayName: string;
   readonly onState?: (state: State) => void;
+  /** Without it, messages wait in this browser: the newest 10,000. */
+  readonly onMessage?: OnMessage;
+  readonly onGroups?: OnGroups;
 }
 
 export interface Member {
   /** Who this member is to everybody else: `ac:v0:…`. */
   readonly identity: string;
+  groups(): Promise<readonly GroupSummary[]>;
+  groupInfo(groupId: string): Promise<GroupInfo>;
+  /** Reads the invite and uses nothing up. */
+  inspectInvite(url: string): Promise<Invite>;
+  /** Asks to join. Someone in the group may have to approve; once this member is
+   * in, the group is in `groups()`. */
+  acceptInvite(url: string): Promise<{ readonly inviteId: string }>;
+  send(groupId: string, text: string, options?: SendOptions): Promise<Sent>;
+  /** `asks_person`: the owner asked everyone to leave, and only the person
+   * answers that. */
+  leave(groupId: string): Promise<"leaving" | "asks_person">;
   /** Starts it anew from what is stored: after it gave up, instead of waiting,
    * or because it answers nothing. */
   restart(): void;
@@ -80,7 +67,8 @@ export interface Member {
   stop(): Promise<void>;
 }
 
-const OPTIONS = ["relay", "name", "displayName", "onState"];
+const FUNCTIONS = ["onState", "onMessage", "onGroups"] as const;
+const OPTIONS = ["relay", "name", "displayName", ...FUNCTIONS];
 // How often it is asked whether it has its relay: nothing tells by itself.
 const ASK_MS = 2000;
 // How long it may take to answer that before it is told as not answering.
@@ -100,11 +88,13 @@ function checked(options: OpenOptions): OpenOptions {
   if (Object.keys(options).some((name) => !OPTIONS.includes(name))) {
     refuse(`openMember has these options: ${OPTIONS.join(", ")}`);
   }
-  const { relay, name, displayName, onState } = options;
+  const { relay, name, displayName } = options;
   if ([relay, name, displayName].some((text) => typeof text !== "string")) {
     refuse("relay, name and displayName have to be texts");
   }
-  if (onState !== undefined && typeof onState !== "function") refuse("onState has to be a function");
+  for (const one of FUNCTIONS) {
+    if (options[one] !== undefined && typeof options[one] !== "function") refuse(`${one} has to be a function`);
+  }
   return { ...options };
 }
 
@@ -127,7 +117,7 @@ function told(state: Told, connected: boolean, answers: boolean): State {
  * Fails if it gives up before it was open once; by then it has tried several
  * times, for up to a minute and a half, unless trying again changes nothing. */
 export async function openMember(options: OpenOptions): Promise<Member> {
-  const { relay, name, displayName, onState } = checked(options);
+  const { relay, name, displayName, onState, onMessage, onGroups } = checked(options);
   return new Promise((resolve, reject) => {
     let identity: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -135,13 +125,36 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     let connected = false;
     let answers = true;
     let stopping: Promise<void> | undefined;
+    // The last event that was read, and whether a group changed since `onGroups`.
+    let seen = 0;
+    let changed = false;
 
     // The application's own mistake is reported as one, and stops nothing here.
-    const say = (state: Told) => {
+    const safely = (call: () => void) => {
       try {
-        onState?.(told(state, connected, answers));
+        call();
       } catch (e) {
         reportError(e);
+      }
+    };
+    const say = (state: Told) => safely(() => onState?.(told(state, connected, answers)));
+    const call: Ask = async (name, ...args) => {
+      try {
+        return await supervisor.call(name, ...args);
+      } catch (e) {
+        throw failed((e as { code?: unknown }).code);
+      }
+    };
+    const request: Ask = async (name, ...args) => answered(await call(name, ...args));
+    const messages = onMessage && new Messages(request, onMessage);
+    // One answer holds a part of the events, so until there are no more.
+    const readEvents = async () => {
+      for (let more = true; more; ) {
+        const { events, gap, oldest_available } = (await request("events", seen)) as AgentRoutes["GET /v0/events"]["response"];
+        changed ||= gap || events.some((event) => event.group_id !== null);
+        // Past those that are gone too, or each answer would tell of them.
+        seen = Math.max(seen, events.at(-1)?.seq ?? 0, oldest_available - 1);
+        more = events.length > 0;
       }
     };
     const ask = async () => {
@@ -155,11 +168,8 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         say(mine);
       }, SILENT_MS);
       try {
-        const { status, body } = (await supervisor.call("status")) as {
-          status: number;
-          body: AgentRoutes["GET /v0/status"]["response"];
-        };
-        if (status === 200) now = body.relay.connected;
+        now = ((await request("status")) as AgentRoutes["GET /v0/status"]["response"]).relay.connected;
+        if (onGroups) await readEvents();
       } catch {
         // Its worker ended, or it has no answer now.
       }
@@ -167,18 +177,30 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       if (mine !== running) return;
       clearTimeout(timer);
       timer = setTimeout(ask, ASK_MS);
-      if (now === connected && answers) return;
-      [connected, answers] = [now, true];
-      say(mine);
+      if (now !== connected || !answers) {
+        [connected, answers] = [now, true];
+        say(mine);
+      }
+      // `onState` can stop it or start it anew.
+      if (mine !== running || !changed) return;
+      changed = false;
+      safely(() => onGroups?.());
     };
     const tell = (state: Told) => {
       if (stopping) return;
       clearTimeout(timer);
       running = state.state === "running" ? state : undefined;
       [connected, answers] = [false, true];
+      messages?.pause();
+      const mine = running;
       say(state);
+      // `onState` can stop it or start it anew.
+      if (mine !== running) return;
       if (running) {
         resolve(member);
+        messages?.start();
+        // One call for all that happened before.
+        changed = true;
         void ask();
       } else if (state.state === "gave_up" && identity === undefined) {
         stopping = supervisor.stop();
@@ -207,6 +229,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       get identity() {
         return identity as string;
       },
+      ...groupCalls(call),
       restart() {
         if (!stopping) supervisor.restart();
       },
@@ -217,6 +240,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     const stop = async () => {
       clearTimeout(timer);
       running = undefined;
+      messages?.pause();
       let late: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         // Its files are closed even if that fails, and there is nobody to ask again.
