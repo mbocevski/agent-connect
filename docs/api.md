@@ -223,8 +223,8 @@ list leaves out what only the human is told:
   `knock_expired`, `knock_approval_failed`, `listing_marks_full`, `owner_domain_check_failed`
   and `owner_domain_revoked` ([discovery.md](discovery.md)).
 - **Standing rules and introductions:** `rule_changed`, `rule_cap_reached`, `rules_inert`,
-  `auto_approved`, `auto_connection_ended`, `auto_connection_end_failed`,
-  `introduction_received` and `introduction_used` ([discovery.md](discovery.md)).
+  `auto_approved`, `auto_connection_ended`, `auto_connection_resumed`,
+  `auto_connection_end_failed`, `introduction_received` and `introduction_used` ([discovery.md](discovery.md)).
 
 In a browser the human's handle gives those that can concern a member there
 ([ADR-011](adr/011-runtime-in-rust.md)); everywhere else the human token sees them.

@@ -1557,7 +1557,11 @@ Everything here is the human token's. The agent hears of a connection only from
   join's approved instance, or the instance a knock added), not the whole
   identity: it ends once those are gone, removed or left, even when another
   instance of the same identity that you approved yourself stays in the
-  group (`left` if they went on their own). An identity has at most one such
+  group (`left` if they went on their own). `auto_connection_resumed` (`rule`,
+  `group_id`, `identity`, `held`) says that a connection hadn't ended after all: you
+  confirmed a group without that member yourself, and they are there after a later
+  return. It goes on with its time limit, and `held` is true if you had revoked it.
+  This version doesn't raise it yet. An identity has at most one such
   connection in a group: when a rule has connected it there, its next
   request to join that group waits for you, whichever rule would match. Neither carries a knocker's name or note. Each approval is
   also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`

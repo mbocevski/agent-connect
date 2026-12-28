@@ -7,7 +7,7 @@ use crate::node::api::Caller;
 use crate::node::outbox::tests::incoming_peer;
 use crate::pyjson;
 use crate::receive::Dispatching as _;
-use agentconnect_core::policy::RemovePermission;
+use agentconnect_core::policy::{InvitePermission, RemovePermission};
 
 /// `who` answers what the node asked, in the group as `who` has it.
 pub(super) fn answer_of(who: &mut Member, w: &Trip, asked: &Live) -> Value {
@@ -188,17 +188,25 @@ impl Trip {
     /// The node came back into a copy of Dan's, in which Cat is missing. She is in
     /// the real group through a rule of the person's. Her identity.
     fn in_a_copy_without_cat(&mut self) -> String {
-        let (cat, welcome) = self.answered_without_cat();
-        self.node.on_welcome_env(&welcome).unwrap();
-        write(&self.node, "DELETE FROM events");
-        cat
+        self.in_dans_copy().0
     }
 
-    /// Cat's identity, and the Welcome into the copy without her.
-    fn answered_without_cat(&mut self) -> (String, Value) {
+    /// The same, and Dan, whose copy it is.
+    fn in_dans_copy(&mut self) -> (String, Member) {
+        let (cat, welcome, dan) = self.answered_without_cat();
+        self.node.on_welcome_env(&welcome).unwrap();
+        write(&self.node, "DELETE FROM events");
+        (cat, dan)
+    }
+
+    /// Cat's identity, the Welcome into the copy without her, and Dan.
+    fn answered_without_cat(&mut self) -> (String, Value, Member) {
         let mut dan = self.dan_joins();
         let me = self.node.me();
-        let commit = self.both_read(|policy| policy.admins.push(me));
+        let commit = self.both_read(|policy| {
+            policy.admins.push(me);
+            policy.invite = InvitePermission::Members;
+        });
         dan.group.process(&dan.client, &commit).unwrap();
         let cat = self.ruled_cat();
         let commit = self.missed();
@@ -206,7 +214,7 @@ impl Trip {
         let asked = self.asks();
         takes_out(&mut dan, &cat);
         let welcome = answer_of(&mut dan, self, &asked);
-        (cat, welcome)
+        (cat, welcome, dan)
     }
 
     /// The core joins by `welcome`, and the node can't record it: the message
@@ -255,6 +263,37 @@ impl Trip {
         write(&self.node, joined);
     }
 
+    /// Dan has Cat in his copy again: his commit, as the relay delivers it.
+    fn cat_is_in_dans_copy(&self, dan: &mut Member) -> Value {
+        let before = dan.group.epoch();
+        let hour = Duration::from_hours(1);
+        let (rng, clock) = (dan.client.rng(), dan.client.clock());
+        let invite = Invite::create(rng, clock, "relay.example.org", hour).unwrap();
+        let request = self.cat.client.create_join_request(invite.secret(), "x");
+        let cats = request.unwrap().key_package;
+        let out = (dan.group)
+            .commit_unchecked(&dan.client, &[cats], &[], None, None)
+            .unwrap();
+        json!({"v": 0, "kind": "commit", "msg_id": out.msg_id, "group_id": self.group,
+            "epoch": before, "sender": dan.client.instance().mailbox_id(),
+            "routing": {"add": out.routing.add, "remove": out.routing.remove},
+            "ct": b64(&out.commit)})
+    }
+
+    /// The node missed a commit of Dan's, and comes back through him.
+    fn back_through(&self, dan: &mut Member) {
+        (dan.group)
+            .commit_unchecked(&dan.client, &[], &[], None, None)
+            .unwrap();
+        self.clock.advance(Duration::from_hours(25));
+        self.node
+            .out_of_sync(&self.group, "queue_overflow", None, Vec::new())
+            .unwrap();
+        let asked = self.asks();
+        let welcome = answer_of(dan, self, &asked);
+        self.node.on_welcome_env(&welcome).unwrap();
+    }
+
     /// The human blocks `cat`, whose approved join isn't known to be in yet.
     fn blocks_a_joiner(&self, cat: &str) {
         write(&self.node, "DELETE FROM knock_requests");
@@ -278,6 +317,68 @@ impl Trip {
             .unwrap();
         self.returns();
         self.confirmed();
+    }
+}
+
+const WENT_ON: &str = "SELECT identity || ' ' || (ended_at IS NULL) || ' ' || expires_at \
+     || COALESCE(' ' || ending, '') FROM auto_connections";
+const TOLD_OF_IT: &str = "SELECT type FROM events WHERE type LIKE 'auto_connection_%' ORDER BY seq";
+
+/// Only the person confirmed a copy without Cat, so her connection ended. If she
+/// is in the group after a later return, she had never left it, and the
+/// connection goes on as it was, with its time limit or its revocation. If the
+/// members had confirmed that she was gone, it has ended for good.
+#[tokio::test]
+async fn a_connection_that_the_person_was_wrong_about_goes_on() {
+    for (word, revoked) in [(true, false), (true, true), (false, false)] {
+        let mut w = trip();
+        let (cat, mut dan) = w.in_dans_copy();
+        if revoked {
+            w.revokes(&cat, false);
+        }
+        w.confirmed_by(word);
+        let limit = w.texts("SELECT expires_at FROM auto_connections").remove(0);
+        let ending = if revoked { " revoked" } else { "" };
+        assert_eq!(w.texts(WENT_ON), [format!("{cat} 0 {limit}{ending}")]);
+        assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"]);
+        w.cat_is_in_dans_copy(&mut dan);
+        w.back_through(&mut dan);
+        w.confirmed();
+        let live = i32::from(word);
+        assert_eq!(w.texts(WENT_ON), [format!("{cat} {live} {limit}{ending}")]);
+        assert_eq!(w.held(), revoked);
+        let mut told = vec!["auto_connection_ended"];
+        told.extend(word.then_some("auto_connection_resumed"));
+        assert_eq!(w.texts(TOLD_OF_IT), told);
+        let marks = "SELECT key FROM kv WHERE key LIKE 'ended-by-word/%'";
+        assert_eq!(w.texts(marks), Vec::<String>::new());
+    }
+}
+
+/// Somebody who was seen to be added again since joined anew, whether or not the
+/// group was confirmed at that time: their old connection doesn't go on.
+#[tokio::test]
+async fn a_connection_of_somebody_added_again_has_ended() {
+    for unconfirmed in [false, true] {
+        let mut w = trip();
+        let (cat, mut dan) = w.in_dans_copy();
+        w.confirmed_by(true);
+        let marks = "SELECT key FROM kv WHERE key LIKE 'ended-by-word/%'";
+        assert_eq!(w.texts(marks).len(), 1);
+        if unconfirmed {
+            w.back_through(&mut dan);
+        }
+        let commit = w.cat_is_in_dans_copy(&mut dan);
+        w.node.route_env(&commit).await.unwrap();
+        let there = format!("SELECT identity FROM members WHERE identity = '{cat}'");
+        assert_eq!(w.texts(&there), [cat.as_str()], "{unconfirmed}");
+        assert_eq!(w.texts(marks).len(), usize::from(unconfirmed));
+        if !unconfirmed {
+            w.back_through(&mut dan);
+        }
+        w.confirmed();
+        assert_eq!(w.texts(marks), Vec::<String>::new());
+        assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"]);
     }
 }
 
@@ -476,7 +577,7 @@ async fn a_return_that_fails_leaves_the_group_unconfirmed() {
     for (bare, leaves) in [(false, false), (false, true), (true, false), (true, true)] {
         let what = format!("bare: {bare}, leaves: {leaves}");
         let mut w = trip();
-        let (cat, welcome) = w.answered_without_cat();
+        let (cat, welcome, _) = w.answered_without_cat();
         w.revokes(&cat, false);
         write(&w.node, "UPDATE members SET verified = 1");
         let id = w.group.clone();

@@ -188,7 +188,15 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         &self,
         group_id: &str,
         request: Option<&[u8; 32]>,
+        by_word: bool,
     ) -> Result<(), GroupError> {
+        use super::way_back::{by_word as word, removal};
+        let failed = |f: crate::inbound::Failure| GroupError::Failed(f.reason);
+        let returned_at = self.with_group(group_id, |g, client| {
+            Ok(g.unconfirmed(client)?.map(|last| last.returned_at))
+        })?;
+        word::resume(self.t, group_id, returned_at).map_err(failed)?;
+        let before = word::live(self.t, group_id).map_err(failed)?;
         if let Some(request) = request {
             self.in_core_mut(group_id, |g, client| g.confirm_resync(client, request))
                 .map_err(|e| Self::core(&e))?;
@@ -204,8 +212,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             .owe_beacon(group_id)
             .map_err(|_| GroupError::Failed("beacon".into()))?;
         crate::groups::rejoin::confirmed(self, group_id)?;
-        super::way_back::removal::goes_first(self.t, group_id)
-            .map_err(|f| GroupError::Failed(f.reason))
+        word::mark(self.t, group_id, &before, by_word).map_err(failed)?;
+        removal::goes_first(self.t, group_id).map_err(failed)
     }
 
     /// The groups' error for where a service of the node's stopped: a seam
@@ -588,6 +596,7 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
             Ok(changed)
         })?;
         super::way_back::removal::settle(self.t, group_id)
+            .and_then(|()| super::way_back::by_word::added(self.t, group_id))
             .map_err(|f| GroupError::Failed(f.reason))?;
         Ok(changed)
     }

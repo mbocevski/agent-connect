@@ -222,6 +222,11 @@ impl Trip {
 
     /// The group that the node came back to is confirmed.
     fn confirmed(&self) {
+        self.confirmed_by(false);
+    }
+
+    /// The same, by the person's word alone or by the members.
+    fn confirmed_by(&self, word: bool) {
         let gid = b64_decode(&self.group, "group_id").unwrap();
         let request = {
             let databases = self.node.databases().unwrap();
@@ -231,7 +236,7 @@ impl Trip {
         };
         let confirm = |t: &InTx<'_, _, _>| {
             let host = crate::node::groups::GroupsHost::new(t);
-            host.confirm(&self.group, Some(&request)).unwrap();
+            host.confirm(&self.group, Some(&request), word).unwrap();
             Ok(())
         };
         self.node.transact(None, confirm).unwrap();

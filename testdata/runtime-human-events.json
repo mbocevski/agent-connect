@@ -37,6 +37,7 @@
     "auto_approved",
     "auto_connection_end_failed",
     "auto_connection_ended",
+    "auto_connection_resumed",
     "changes_unseen",
     "introduction_received",
     "introduction_used",

@@ -1936,6 +1936,11 @@ def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
     assert "The removal goes first" in lines[2]
 
 
+def test_events_say_that_a_connection_goes_on(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "auto_connection_resumed", {"held": False})
+    assert "had not ended after all" in lines[1]
+
+
 def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:
     hint = "confirm the group yourself: compare short codes with bob"
     data = {"since": 0, "ways": ["wait", "confirm", "leave"], "hint": hint, "others_wait": False}

@@ -18,7 +18,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 25] = [
+pub const GROUP_KEYS: [&str; 26] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -45,6 +45,7 @@ pub const GROUP_KEYS: [&str; 25] = [
     UNCONFIRMED,
     CONFIRMED_AT,
     REMOVAL_FIRST,
+    ENDED_BY_WORD,
 ];
 
 /// The `kv` key of a group that this instance came back to by re-sync and that
@@ -59,6 +60,10 @@ const CONFIRMED_AT: &str = "confirmed-at";
 /// The `kv` key of a group that was confirmed while somebody was in it whom the
 /// human was removing: everything else waits until they are out.
 const REMOVAL_FIRST: &str = "removal-first";
+
+/// The `kv` key of the connections that ended because their peer was missing from
+/// a group that only the human confirmed.
+const ENDED_BY_WORD: &str = "ended-by-word";
 
 /// What is kept while the group isn't confirmed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -151,6 +156,41 @@ pub fn set_removal_first(tx: &mut dyn Tx, group_id: &str, first: bool) -> Result
     } else {
         delete_keys(tx, group_id, &[REMOVAL_FIRST])
     }
+}
+
+/// The connections that ended because their peer was missing from a group that
+/// only the human confirmed, by identity: the request that made each, and when
+/// it ended.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and [`StorageError::Corrupt`] if it can't be read.
+pub fn ended_by_word(
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<BTreeMap<String, (String, i64)>, StorageError> {
+    let kept = super::kv::get(tx, &format!("{ENDED_BY_WORD}/{group_id}"))?;
+    let kept = kept.map(|text| {
+        serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(ENDED_BY_WORD.into()))
+    });
+    Ok(kept.transpose()?.unwrap_or_default())
+}
+
+/// Keep [`ended_by_word`].
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_ended_by_word(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    ended: &BTreeMap<String, (String, i64)>,
+) -> Result<(), StorageError> {
+    if ended.is_empty() {
+        return delete_keys(tx, group_id, &[ENDED_BY_WORD]);
+    }
+    let text = json!(ended).to_string();
+    super::kv::set(tx, &format!("{ENDED_BY_WORD}/{group_id}"), &text)
 }
 
 /// Whether the outbox `row` of the group waits after this instance came back to

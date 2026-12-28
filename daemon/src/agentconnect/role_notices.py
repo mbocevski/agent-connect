@@ -291,6 +291,15 @@ def _failed_change(data: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+# What was said to be over, and isn't.
+_AFTER_ALL = {
+    "auto_connection_resumed": [
+        "This connection had not ended after all: the member is still in the group."
+    ],
+    "change_landed": ["This change was reported as failed. It has taken effect after all."],
+}
+
+
 def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
     if kind == "send_failed" and data.get("sent") is False:
         return ["This message was never sent: nobody has it."]
@@ -300,10 +309,9 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return _still_held(data)
     if kind == "changes_unseen":
         return _unseen(data)
-    if kind == "change_landed":
-        return ["This change was reported as failed. It has taken effect after all."]
-    waits = kind in ("change_waiting", "messages_waiting", "group_unconfirmed")
-    return _waiting(kind, data) if waits else []
+    if kind in ("change_waiting", "messages_waiting", "group_unconfirmed"):
+        return _waiting(kind, data)
+    return _AFTER_ALL.get(str(kind), [])
 
 
 def _unconfirmed(data: Mapping[str, Any]) -> list[str]:

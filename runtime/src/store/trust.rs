@@ -446,6 +446,20 @@ pub fn end_auto(
     Ok(done.changes == 1)
 }
 
+/// The connection of `identity` never ended: its peer was there all along. It
+/// goes on as it was, with its time limit, and held if it was ending.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn resume_auto(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE auto_connections SET ended_at = NULL WHERE group_id = ? AND identity = ?",
+        &[t(group_id), t(identity)],
+    )?;
+    Ok(())
+}
+
 /// End at `at` the live connection that `request_id` made, as its admission is
 /// taken back. One that another request made with the same identity goes on: the
 /// human may have revoked it, and its hold lasts until its removal lands. So

@@ -139,7 +139,7 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
             Some(seen.last.request)
         }
     };
-    host.confirm(group_id, request.as_ref())
+    host.confirm(group_id, request.as_ref(), false)
         .map_err(|e| host.failure(group_id, e))?;
     tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed");
     Ok(())
@@ -246,7 +246,7 @@ pub(in crate::node) fn by_hand<T: Transport + 'static, M: Timer + 'static>(
         t.stored(|tx| audit_add(tx, &row, t.node.kept.audit))?;
     }
     let host = GroupsHost::new(t);
-    host.confirm(group_id, Some(&shown.last.request))
+    host.confirm(group_id, Some(&shown.last.request), true)
         .map_err(|e| host.failure(group_id, e))?;
     tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed_by_hand");
     Ok(())
