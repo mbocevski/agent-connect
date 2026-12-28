@@ -395,6 +395,29 @@ export interface PersonRoutes {
       status: string;
     };
   };
+  "POST /v0/groups/{gid}/members/{identity}/verify": {
+    request: {
+      verified?: boolean;
+      run?: string;
+      instance?: string;
+    };
+    response: {
+      verified: boolean;
+    };
+  };
+  "POST /v0/groups/{gid}/leave": {
+    request: null;
+    response: {
+      status: string;
+      waiting?: boolean;
+    };
+  };
+  "POST /v0/groups/{gid}/stay": {
+    request: null;
+    response: {
+      status: string;
+    };
+  };
   "GET /v0/events": {
     request: null;
     response: {
