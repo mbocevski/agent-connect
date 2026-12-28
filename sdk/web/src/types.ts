@@ -21,6 +21,9 @@ export interface GroupSummary {
 
 export interface GroupInfo extends GroupSummary {
   readonly leaving: boolean;
+  /** The owner asked everyone to leave, and the person hasn't answered yet: only
+   * they can. */
+  readonly closeRequested: boolean;
   /** Messages are held back until codes were compared with every device. */
   readonly needsComparison: boolean;
   readonly people: readonly GroupMember[];

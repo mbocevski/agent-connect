@@ -315,6 +315,7 @@ const INFO = {
   ...ROW,
   purpose: "to talk",
   leaving: null,
+  close_pending: false,
   policy: { require_verified: true },
   trust_state: { self: "unverified", members: 2 },
   members: [
@@ -337,7 +338,9 @@ test("groups say what others wrote under untrusted only", async () => {
   });
   assert.equal(two.status, "other");
   const info = await member.groupInfo("g");
-  assert.deepEqual([info.members, info.needsComparison, info.leaving], [2, true, false]);
+  assert.deepEqual([info.members, info.needsComparison, info.leaving, info.closeRequested], [2, true, false, false]);
+  routes.group = ok({ ...INFO, close_pending: true });
+  assert.equal((await member.groupInfo("g")).closeRequested, true);
   assert.deepEqual(info.untrusted, { name: "Eve's", purpose: "to talk" });
   assert.deepEqual(info.people[1], {
     identity: "ac:v0:other",

@@ -30,6 +30,7 @@ function info(said: Body<"GET /v0/groups/{gid}">): GroupInfo {
     outOfSync: said.out_of_sync,
     stale: said.stale,
     leaving: said.leaving !== null,
+    closeRequested: said.close_pending,
     needsComparison: said.policy["require_verified"] === true && self !== "verified" && members > 1,
     people: said.members.map((one) => ({
       identity: one.identity,

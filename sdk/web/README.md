@@ -65,7 +65,8 @@ await member.acceptInvite(link);
   `otherParts` says the same of a text that has something with it.
 - **`onGroups`** is a hint: read `groups()` again. It comes once after each
   start, and one call can stand for several changes. It doesn't come when an
-  owner asks everyone to leave: only the person is told that.
+  owner asks everyone to leave. `groupInfo()` has `closeRequested` then, and
+  `leave()` gives `asks_person`: only the person can answer.
 - **`send`** gives `queued`, `waiting` (until the group is up to date) or `held`
   (until a person approves it). None of these says that somebody got it.
 - **Errors** have a `code` from a fixed list. `interrupted` means that nobody
