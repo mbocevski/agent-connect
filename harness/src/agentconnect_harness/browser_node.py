@@ -35,6 +35,8 @@ DRIVER = REPO / "runtime-wasm" / "tests" / "member.mjs"
 #: with a message, a stop, or a scenario that moves the clock so far.
 TAKE_WAIT = 60
 
+NOT_ALL = "a browser member doesn't show its person all events: read them as the agent"
+
 
 def bindings() -> Path | None:
     """Where the bindings are, if they were built."""
@@ -214,13 +216,30 @@ class BrowserNode(RustNode):
         if kind in self._human_events:
             msg = f"a browser member shows nobody its {kind} events"
             raise RuntimeError(msg)
-        rows = super().event_rows(group_id)
+        rows = self._event_rows(group_id, "agent")
         return [dict(e["data"]) for e in rows if e["type"] == kind]
 
     @override
     def event_rows(self, group_id: str) -> list[dict[str, Any]]:
-        msg = "a browser member doesn't show all of a group's events"
-        raise RuntimeError(msg)
+        raise RuntimeError(NOT_ALL)
+
+    @override
+    async def request(
+        self, method: str, path: str, body: Any = None, *, token: str | None
+    ) -> tuple[int, dict[str, Any]]:
+        self._refuse_events(path, token)
+        return await super().request(method, path, body, token=token)
+
+    @override
+    def api_now(self, method: str, path: str, *, scope: str = "human") -> dict[str, Any] | None:
+        self._refuse_events(path, self.token(scope))
+        return super().api_now(method, path, scope=scope)
+
+    def _refuse_events(self, path: str, token: str | None) -> None:
+        """A read of the events as the person: its answer would leave out what
+        only a person sees, and say nothing about it."""
+        if path.startswith("/v0/events") and token == self.token("human"):
+            raise RuntimeError(NOT_ALL)
 
     @property
     @override

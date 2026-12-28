@@ -43,6 +43,7 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
 #: which that member, and not the native first one, does what is tested belongs
 #: here: the rest would pass without saying anything about it.
 BROWSER_SCENARIOS: Mapping[str, tuple[str, ...]] = {
+    "browser_host": ("test_what_only_a_person_sees_is_never_taken_for_absent",),
     "dead_connection": ("test_a_member_that_joined_notices_it_too",),
     "freshness": (
         "test_a_member_that_joins_starts_stale_and_beacons",

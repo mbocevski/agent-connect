@@ -156,8 +156,9 @@ What a browser member may not do is refused there as it is in a browser.
 The one read past the handles is the view's fingerprint (`state`).
 
 A browser member shows nobody the events that only a person sees (ADR-011,
-section 7). Asking it for one raises, as does `event_rows`: "none" would let a
-scenario pass that checks for its absence. So does a node with `identity_of`,
+section 7). Asking it for one raises, as do `event_rows` and any read of
+`GET /v0/events` with the human's token: "none" would let a scenario pass that
+checks for its absence. So does a node with `identity_of`,
 adapters or a data directory.
 
 List a scenario only if the browser member does what it tests. The first node

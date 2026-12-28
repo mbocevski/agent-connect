@@ -601,10 +601,13 @@ class RustNode:
 
     def event_rows(self, group_id: str) -> list[dict[str, Any]]:
         """All the group's events for the human, in order."""
+        return self._event_rows(group_id, "human")
+
+    def _event_rows(self, group_id: str, scope: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         after = 0
         while True:
-            page = self.api_now("GET", f"/v0/events?group={group_id}&after={after}")
+            page = self.api_now("GET", f"/v0/events?group={group_id}&after={after}", scope=scope)
             if page is None:
                 msg = f"no such group: {group_id}"
                 raise LookupError(msg)
