@@ -14,7 +14,7 @@ fn told(w: &Trip) -> Vec<(String, Value)> {
             [SqlValue::Text(kind), SqlValue::Text(data)] => {
                 (kind.clone(), serde_json::from_str(data).unwrap())
             }
-            other => panic!("{other:?}"),
+            _ => panic!("another row"),
         })
         .collect()
 }
@@ -78,11 +78,7 @@ async fn the_human_hears_what_a_return_changed() {
     let changes = &data["changes"];
     assert_eq!(changes["owner_before"], owner);
     assert_eq!(changes["joined"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        changes["joined"][0]["identity"],
-        dan.instance().identity(),
-        "{changes}"
-    );
+    assert_eq!(changes["joined"][0]["identity"], dan.instance().identity());
     assert_eq!(changes["gone"][0]["identity"], cat);
     assert_eq!(changes["policy"], json!(["invite"]));
     assert_eq!(data["policy_before"], json!({"invite": before}));

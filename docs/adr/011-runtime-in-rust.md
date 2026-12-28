@@ -522,6 +522,8 @@ calling:
     That version opens two routes to the person: what changed in the group
     (`GET /v0/groups/{gid}/resync`) and confirming it
     (`POST /v0/groups/{gid}/resync/confirm`).
+    Asking for another way back (`POST /v0/groups/{gid}/resync`) isn't part of that
+    decision, and stays closed.
     - **Why:** usually the members confirm the group by themselves. If too few of
       them are left, only the person can, as in a group of three that one member
       has left. Without the routes they could only leave and ask for a new invite.

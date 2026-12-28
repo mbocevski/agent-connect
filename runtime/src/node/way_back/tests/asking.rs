@@ -16,7 +16,7 @@ fn told(w: &World) -> Vec<(String, String)> {
                 let reason = data["reason"].as_str().unwrap_or_default();
                 (kind.clone(), reason.to_owned())
             }
-            other => panic!("{other:?}"),
+            _ => panic!("another row"),
         })
         .collect()
 }
@@ -149,7 +149,7 @@ async fn the_human_hears_whose_version_is_too_old() {
     assert_eq!(told(&w), [unanswered("old_member")]);
     let data = query(&w.node, "SELECT data FROM events WHERE type LIKE 'resync%'");
     let [SqlValue::Text(data)] = &data[0][..] else {
-        panic!("{data:?}")
+        panic!("another row")
     };
     let data: Value = serde_json::from_str(data).unwrap();
     assert_eq!(data["members"], json!([w.node.me()]));

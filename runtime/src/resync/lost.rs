@@ -107,14 +107,14 @@ mod tests {
             (full, "new invite", "resync"),
         ] {
             let text = refusal("g", Some("queue_overflow"), false, &way);
-            assert!(text.contains(named), "{named}: {text}");
-            assert!(!text.contains(not), "{not}: {text}");
+            assert!(text.contains(named), "{named}");
+            assert!(!text.contains(not), "{not}");
             // Nobody else can remove an owner's instance.
             let text = refusal("g", None, true, &way);
-            assert!(!text.contains("admin"), "{text}");
+            assert!(!text.contains("admin"));
         }
         let owner = WayBack::Over.says("g", true);
-        assert!(owner.contains("start a new group"), "{owner}");
+        assert!(owner.contains("start a new group"));
     }
 
     #[test]

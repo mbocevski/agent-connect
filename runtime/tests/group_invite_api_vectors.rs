@@ -644,7 +644,7 @@ fn invites_are_created_revoked_inspected_and_accepted_as_the_python_does() {
                 let now = ended["refused"][2].as_str().unwrap();
                 let begins =
                     format!("this device lost track of the group (out of sync: {why}), so ");
-                assert!(now.starts_with(&begins), "case {i}: {now}");
+                assert!(now.starts_with(&begins), "case {i}");
                 want["refused"][2] = now.into();
             }
             _ => {}

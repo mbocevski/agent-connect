@@ -67,7 +67,7 @@ async fn a_change_from_an_instance_that_lost_track_names_the_next_step() {
         assert_eq!(said.len(), 4);
         for (code, text) in said {
             assert_eq!(code, "out_of_sync");
-            assert!(text.contains(part), "{part}: {text}");
+            assert!(text.contains(part));
         }
     };
     all(w.wants().await, "by itself");
@@ -107,12 +107,12 @@ async fn without_a_way_back_none_is_named() {
         core.keep_leaf_keys_for_testing(false);
     }
     for (_, text) in w.wants().await {
-        assert!(text.contains("remove this device"), "{text}");
-        assert!(!text.contains("resync"), "{text}");
+        assert!(text.contains("remove this device"));
+        assert!(!text.contains("resync"));
     }
     let (code, text) = w.asks_again().unwrap_err();
     assert_eq!(code, "resync_unsupported");
-    assert!(text.contains("remove this device"), "{text}");
+    assert!(text.contains("remove this device"));
 }
 
 /// The person has it ask again. It goes out at once, the days begin anew, and
