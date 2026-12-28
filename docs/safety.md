@@ -1544,8 +1544,9 @@ Everything here is the human token's. The agent hears of a connection only from
 - **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
   `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
   when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
-  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled`, `owner_domain_revoked`
-  or `left`) when its
+  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled`, `owner_domain_revoked`,
+  `withdrawn` (its approval was taken back while this instance was back in the
+  group, but the group not confirmed yet) or `left`) when its
   connection ends. A connection is the instances the rule brought in (a
   join's approved instance, or the instance a knock added), not the whole
   identity: it ends once those are gone, removed or left, even when another

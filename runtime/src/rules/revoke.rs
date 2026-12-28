@@ -23,7 +23,7 @@ use crate::owner_domains;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::trust::{self as store, AutoConnection};
-use crate::store::{corrupt_kv, kv};
+use crate::store::{corrupt_kv, kv, membership};
 use crate::tokens::Human;
 use crate::trust::{Anchor, Introduced, OWNER_DOMAIN, Request, anchor, kind};
 
@@ -254,6 +254,10 @@ pub fn revoke(
     };
     let chosen = connection.identity.clone();
     if abandon {
+        if in_tx(h, |tx| membership::is_unconfirmed(tx, group_id))? {
+            // The member stays in the real group, whatever this one shows.
+            return Err(crate::groups::resync_unconfirmed().into());
+        }
         let queued = in_tx(h, |tx| h.queued_removals(tx, group_id, &chosen))?;
         if queued.iter().any(|r| r.built) {
             // Built and sent: the relay may still take it.

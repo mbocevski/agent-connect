@@ -50,6 +50,7 @@ use crate::evaluation::still_approves;
 use crate::groups::{GroupError, role_of};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::rules::connections::{Ended, ended};
 use crate::store::invites::{self, Approval, InviteRow};
 use crate::store::{self, inbox, open_times, outbox, savepoint};
 use crate::tokens::Human;
@@ -518,7 +519,7 @@ pub(crate) fn role_needs_human(
         invites::set_approval_status(tx, request_id, "pending")?;
         let auto = store::trust::autos(&*tx, group_id)?.remove(identity.as_str());
         if auto.is_some_and(|a| &a.request_id == request_id && a.ended_at.is_none()) {
-            store::trust::end_auto(tx, group_id, identity, h.now())?;
+            ended(tx, group_id, identity, Ended::NotAdded, h.now())?;
         }
         outbox::fail_queued_add(tx, request_id)?;
         tracing::info!("join_needs_human");
@@ -717,7 +718,7 @@ pub(crate) fn rule_still_approves(
             return Ok(Ok(()));
         }
         invites::set_approval_status(tx, request_id, "pending")?;
-        store::trust::end_auto(tx, group_id, identity, now)?;
+        ended(tx, group_id, identity, Ended::NotAdded, now)?;
         // In the same step: the intent can't stay queued for a retry to
         // build.
         outbox::fail_queued_add(tx, request_id)?;

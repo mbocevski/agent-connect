@@ -174,6 +174,146 @@ async fn a_decision_about_somebody_missing_holds() {
     }
 }
 
+impl Trip {
+    /// The node came back into a copy of Dan's, in which Cat is missing. She is in
+    /// the real group through a rule of the person's. Her identity.
+    fn in_a_copy_without_cat(&mut self) -> String {
+        let mut dan = self.dan_joins();
+        let me = self.node.me();
+        let commit = self.both_read(|policy| policy.admins.push(me));
+        dan.group.process(&dan.client, &commit).unwrap();
+        let cat = self.ruled_cat();
+        let commit = self.missed();
+        dan.group.process(&dan.client, &commit).unwrap();
+        let asked = self.asks();
+        takes_out(&mut dan, &cat);
+        let welcome = answer_of(&mut dan, self, &asked);
+        self.node.on_welcome_env(&welcome).unwrap();
+        write(&self.node, "DELETE FROM events");
+        cat
+    }
+
+    /// Ann, who has the real group, lets the node back in, and it is confirmed.
+    fn back_in_the_real_group(&mut self) {
+        self.clock.advance(Duration::from_hours(25));
+        self.node
+            .out_of_sync(&self.group, "queue_overflow", None, Vec::new())
+            .unwrap();
+        self.returns();
+        self.confirmed();
+    }
+}
+
+/// An approval that is taken back in a false copy, after its Add came into the
+/// real group unseen: the member is held although the copy doesn't have her, and
+/// goes again once the node is back. If she is gone there too, nothing is held.
+#[tokio::test]
+async fn an_admission_taken_back_in_a_false_copy_is_undone() {
+    for how in ["a join", "a knock", "a knock that can't be read"] {
+        for there in [true, false] {
+            let what = format!("{how}, still there: {there}");
+            let mut w = trip();
+            let cat = w.in_a_copy_without_cat();
+            let ts = if how == "a knock" { "0" } else { "'x'" };
+            write(
+                &w.node,
+                &format!(
+                    "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+                     identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, group_id, \
+                     rule, anchor, rule_hash, knock) VALUES ('kn-1', 'k-1', 'd', \
+                     'directory.example.org', 'cat', '{cat}', '{}', 'kp', {ts}, 0, 0, \
+                     'approving', '{}', 'od', 'owner_domain', 'h', x'00')",
+                    w.cat.client.instance().mailbox_id(),
+                    w.group
+                ),
+            );
+            if how == "a join" {
+                let withdraw = |t: &InTx<'_, _, _>| {
+                    let host = crate::node::api::hosts::ApiHost::new(t);
+                    t.stored(|tx| {
+                        crate::rules::connections::withdraw_join(&host, tx, &w.group, &cat, "kn-1")
+                    })
+                };
+                w.node.transact(None, withdraw).unwrap();
+            } else {
+                crate::node::knocks::add_failed(&w.node, "kn-1", "failed").unwrap();
+            }
+            assert!(w.held(), "in the copy, {what}");
+            assert_eq!(w.texts(QUEUED).len(), 1, "in the copy, {what}");
+
+            if !there {
+                w.cat_goes();
+            }
+            w.back_in_the_real_group();
+            assert_eq!(w.held(), there, "back, {what}");
+            let live = if there { "withdrawn" } else { "" };
+            let connection = w.texts(CONNECTIONS);
+            assert!(connection[0].starts_with(live), "{what}: {connection:?}");
+            assert!(connection[0].ends_with(if there { "1" } else { "0" }));
+            let removals = w.texts(QUEUED);
+            assert_eq!(removals.len(), usize::from(there), "{what}: {removals:?}");
+            assert!(removals.iter().all(|r| r.contains(&cat)), "back, {what}");
+        }
+    }
+}
+
+/// Nobody is removed on a guess by who is in a false copy: if it can't be told
+/// who knocked, the person hears that.
+#[tokio::test]
+async fn an_unknown_knocker_is_not_guessed_in_a_false_copy() {
+    let mut w = trip();
+    let mut dan = w.dan_joins();
+    let me = w.node.me();
+    let commit = w.both_read(|policy| policy.admins.push(me));
+    dan.group.process(&dan.client, &commit).unwrap();
+    let commit = w.missed();
+    dan.group.process(&dan.client, &commit).unwrap();
+    let asked = w.asks();
+    for who in [&w.cat, &w.ann] {
+        takes_out(&mut dan, who.client.instance().identity());
+    }
+    let welcome = answer_of(&mut dan, &w, &asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    write(&w.node, "DELETE FROM invites");
+    write(
+        &w.node,
+        &format!(
+            "INSERT INTO knock_requests (request_id, knock_id, door_id, directory, name, \
+             identity, mailbox_id, kp_ref, ts, lapses_at, received_at, status, group_id, knock) \
+             VALUES ('kn-1', 'k-1', 'd', 'directory.example.org', 'x', x'00', 'mb', 'kp', 0, 0, \
+             0, 'approving', '{}', x'00')",
+            w.group
+        ),
+    );
+    crate::node::knocks::add_failed(&w.node, "kn-1", "failed").unwrap();
+    assert_eq!(w.texts(QUEUED), Vec::<String>::new());
+    let code =
+        "SELECT json_extract(data, '$.code') FROM events WHERE type = 'knock_approval_failed'";
+    assert_eq!(w.texts(code), ["knocker_unknown"]);
+}
+
+/// Nobody is let go in a false copy: the person can't give up on removing a
+/// member there, who would go on in the real group.
+#[tokio::test]
+async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
+    let mut w = trip();
+    let cat = w.in_a_copy_without_cat();
+    w.revokes(&cat, false);
+    let abandon = |w: &Trip| {
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let (group, cat) = (&w.group, Some(cat.as_str()));
+        let done = w.node.trust_revoke(&human, group, cat, false, true);
+        done.map(drop).map_err(|e| e.code)
+    };
+    assert_eq!(abandon(&w), Err("resync_unconfirmed".into()));
+    assert!(w.held());
+    assert_eq!(w.texts(QUEUED).len(), 1);
+    w.back_in_the_real_group();
+    assert_eq!(abandon(&w), Ok(()));
+    assert!(!w.held());
+}
+
 /// What the outbox sends: the `msg_id` of a message, the kind of the rest.
 pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
     let mut worker = std::pin::pin!(w.node.outbox_worker());

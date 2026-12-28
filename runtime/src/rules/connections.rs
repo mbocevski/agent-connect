@@ -536,7 +536,9 @@ fn end_failed(
 
 /// A join a rule approved whose lifetime passed before its Add: the
 /// approval expires, which gives the invite's use back, and the connection
-/// ends. The queued Add then builds nothing (`withdraw_join`). In the
+/// ends. The queued Add then builds nothing (`withdraw_join`). If the group
+/// isn't confirmed, the Add may be in the real one: the connection is held then,
+/// and the removal of what it brought in queued. In the
 /// caller's transaction: a rule's removal withdraws its joins in its own,
 /// so both commit together or not at all.
 ///
@@ -555,7 +557,20 @@ pub fn withdraw_join(
     {
         h.set_approval_status(tx, request_id, "expired")?;
     }
-    store::end_auto_of(tx, group_id, identity, request_id, h.now())?;
+    if membership::is_unconfirmed(tx, group_id)? {
+        let live = store::autos(tx, group_id)?.remove(identity);
+        if let Some(c) = live.filter(|c| c.request_id == request_id && c.ended_at.is_none()) {
+            end_now(h, tx, &c, WITHDRAWN, false)?;
+        }
+    } else {
+        ended(
+            tx,
+            group_id,
+            identity,
+            Ended::TakenBack(request_id, &[]),
+            h.now(),
+        )?;
+    }
     h.fail_queued_add(tx, request_id)
 }
 
@@ -687,6 +702,59 @@ pub fn approved(
 /// longer in the group.
 const LEFT: &str = "left";
 
+/// What a connection is ending for whose admission was taken back before the
+/// group was confirmed.
+const WITHDRAWN: &str = "withdrawn";
+
+/// Why a connection ends.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Ended<'a> {
+    /// Its peer, or what it brought in, is no longer in the group.
+    Gone,
+    /// The human gives up on removing its peer.
+    ByHuman,
+    /// The admission by this request is taken back, and the caller queues the
+    /// removal of these instances (none: of the whole identity).
+    TakenBack(&'a str, &'a [String]),
+    /// Its request goes back to the human before the Add is built, which can't be
+    /// while the group is unconfirmed.
+    NotAdded,
+}
+
+/// The only place where a connection ends; whether it did. While the group is
+/// unconfirmed none does because somebody is missing: whoever made a false copy
+/// chose who is in it. One whose admission is taken back is held instead, until
+/// the removal lands or its peer isn't in the confirmed group either.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn ended(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    why: Ended<'_>,
+    now: i64,
+) -> Result<bool, StorageError> {
+    let unconfirmed = membership::is_unconfirmed(tx, group_id)?;
+    match why {
+        Ended::Gone if unconfirmed => Ok(false),
+        Ended::Gone | Ended::ByHuman | Ended::NotAdded => {
+            store::end_auto(tx, group_id, identity, now)
+        }
+        Ended::TakenBack(request_id, brought) if unconfirmed => {
+            let live = store::autos(tx, group_id)?.remove(identity);
+            if live.is_some_and(|c| c.request_id == request_id) {
+                store::set_ending(tx, group_id, identity, WITHDRAWN, Some(brought))?;
+            }
+            Ok(false)
+        }
+        Ended::TakenBack(request_id, _) => {
+            store::end_auto_of(tx, group_id, identity, request_id, now)
+        }
+    }
+}
+
 /// End a live connection a rule made, and tell the human why
 /// (`auto_connection_ended`, `connection_ended`). Nothing, if it had ended
 /// already. In the caller's transaction; returns the event to notify.
@@ -701,14 +769,14 @@ pub fn connection_ended(
     identity: &str,
     reason: &str,
 ) -> Result<Vec<Json>, StorageError> {
-    if reason == LEFT && membership::is_unconfirmed(tx, group_id)? {
-        // Whoever made a false copy chose who is missing from it.
-        return Ok(Vec::new());
-    }
     let Some(auto) = store::autos(tx, group_id)?.remove(identity) else {
         return Ok(Vec::new());
     };
-    if !store::end_auto(tx, group_id, identity, h.now())? {
+    let by = match reason {
+        "human" => Ended::ByHuman,
+        _ => Ended::Gone,
+    };
+    if !ended(tx, group_id, identity, by, h.now())? {
         return Ok(Vec::new());
     }
     // One the human revoked, or ended with its rule, ended for that reason.
@@ -811,7 +879,7 @@ fn under_way(
     let status = if c.via == "join" {
         h.approval(tx, &c.request_id)?.map(|a| a.status)
     } else {
-        knocks::get(tx, &c.request_id)?.map(|k| k.status)
+        knocks::status_of(tx, &c.request_id)?
     };
     Ok(status.is_some_and(|s| ["pending", "auto", "approving"].contains(&s.as_str())))
 }

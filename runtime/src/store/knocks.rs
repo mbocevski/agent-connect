@@ -479,6 +479,15 @@ pub fn knocker_of(tx: &dyn Tx, request_id: &str) -> Result<Option<String>, Stora
     column(tx, request_id, "identity")
 }
 
+/// The status of a request, read alone: its other columns may be unreadable.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn status_of(tx: &dyn Tx, request_id: &str) -> Result<Option<String>, StorageError> {
+    column(tx, request_id, "status")
+}
+
 /// Whether the approval of a request failed, also if [`get`] can't read its row.
 ///
 /// # Errors

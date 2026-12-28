@@ -141,7 +141,7 @@ impl Trip {
     }
 
     /// Ann takes Cat out of the group, which the node misses.
-    fn cat_goes(&mut self) {
+    pub(super) fn cat_goes(&mut self) {
         let cat = self.cat.client.instance().identity().to_owned();
         let ann = &mut self.ann;
         let out = ann.group.remove(&ann.client, &cat).unwrap();

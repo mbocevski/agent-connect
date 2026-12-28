@@ -450,7 +450,7 @@ pub fn end_auto(
 /// taken back. One that another request made with the same identity goes on: the
 /// human may have revoked it, and its hold lasts until its removal lands. So
 /// does one that holds every instance of the identity while one that the request
-/// didn't bring is there, or while it can't be told.
+/// didn't bring is there, or while it can't be told. Whether it ended.
 ///
 /// # Errors
 ///
@@ -461,8 +461,8 @@ pub fn end_auto_of(
     identity: &str,
     request_id: &str,
     at: i64,
-) -> Result<(), StorageError> {
-    tx.execute(
+) -> Result<bool, StorageError> {
+    let done = tx.execute(
         "UPDATE auto_connections AS c SET ended_at = ? \
          WHERE group_id = ? AND identity = ? AND request_id = ? AND ended_at IS NULL \
          AND NOT (ending IS NOT NULL AND COALESCE(instances, '') = '' AND EXISTS ( \
@@ -480,8 +480,8 @@ pub fn end_auto_of(
             t(identity),
             t(request_id),
         ],
-    )
-    .map(drop)
+    )?;
+    Ok(done.changes == 1)
 }
 
 /// The instances an ending connection holds back, as the store keeps them:
