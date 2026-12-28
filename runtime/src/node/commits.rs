@@ -58,6 +58,7 @@ use crate::joins::add::AddError;
 use crate::outbox::Refused;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
+use crate::rules::connections::{Ended, ended};
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::Approval;
 use crate::store::outbox::OutboxRow;
@@ -964,8 +965,11 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let now = self.node.now_secs();
         let queued = self.stored(|tx| {
             fail_add(tx, &approval.request_id)?;
-            store::trust::end_auto_of(tx, &group.group_id, identity, &approval.request_id, now)?;
-            let Some(instance) = instance.filter(|i| !i.is_empty()) else {
+            let instance = instance.filter(|i| !i.is_empty());
+            let brought: Vec<String> = instance.into_iter().map(str::to_owned).collect();
+            let why = Ended::TakenBack(&approval.request_id, &brought);
+            ended(tx, &group.group_id, identity, why, now)?;
+            let Some(instance) = instance else {
                 return Ok(false);
             };
             if removal_queued(&*tx, &group.group_id, identity, instance)? {
