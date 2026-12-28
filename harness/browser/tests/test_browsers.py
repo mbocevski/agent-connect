@@ -42,7 +42,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
-import { HELP, SLOW_MS, Supervisor, noCodes } from "./supervisor.js";
+import { HELP, SLOW_MS, END_MS, Supervisor, noCodes } from "./supervisor.js";
 window.HELP = HELP;
 await init();
 window.call = async (name, ...args) => {
@@ -125,7 +125,7 @@ window.supervise = (settings, human = false) => {
     open: (call) => call("memberOpen", "main", settings, false, human),
     human: human ? (handle) => window.people.push(handle) : null,
     tell: (state) => window.told.push(state),
-    time: { after: (ms, f) => setTimeout(f, ms === SLOW_MS ? ms : 20) },
+    time: { after: (ms, f) => setTimeout(f, [SLOW_MS, END_MS].includes(ms) ? ms : 20) },
   });
 };
 const answered = (call) => call.then(
@@ -217,6 +217,16 @@ const letGo = async (file) => {
     }
     await new Promise((go) => setTimeout(go, 50));
   }
+};
+// How many files there are, if nobody has one open.
+self.opfsFree = async (dir) => {
+  let free = 0;
+  for await (const [, entry] of (dir ?? await navigator.storage.getDirectory()).entries()) {
+    if (entry.kind === "directory") { free += await self.opfsFree(entry); continue; }
+    (await entry.createSyncAccessHandle()).close();
+    free += 1;
+  }
+  return free;
 };
 // Page `page` of the database `name` in OPFS's SAH pool, which no worker may
 // hold: overwritten in part (`wrong` null; gives what was there and what is
@@ -1607,6 +1617,34 @@ async def wait_gone(thread_of: set[int], left: int) -> set[int]:
             break
         await asyncio.sleep(0.1)
     return thread_of & webkit_workers()
+
+
+@pytest.mark.timeout(240)
+async def test_a_worker_lets_go_before_it_is_ended(page: Page, listed_relay: RelayProcess) -> None:
+    """While the old worker is still there, it has closed the databases' files:
+    Firefox can lose the tab otherwise. The next one goes on with everything in
+    them."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    await other.done("POST", path, {"text": "text 1"})
+    await main.until("GET", "/v0/deliveries", lambda b: b["deliveries"])
+    # In place of being ended, the worker is kept until its files were tried.
+    await page.evaluate("""() => {
+      const real = Worker.prototype.terminate;
+      window.ended = new Promise((done) => {
+        Worker.prototype.terminate = function () {
+          Worker.prototype.terminate = real;
+          window.callIn("probe", "opfsFree").then(done, (e) => done(String(e)))
+            .finally(() => real.call(this));
+        };
+      });
+      window.member.restart();
+    }""")
+    tried = await page.evaluate("() => window.ended")
+    assert isinstance(tried, int), tried
+    assert tried > 0
+    await main.running()
+    assert await texts(main, 1) == ["text 1"]
 
 
 @pytest.mark.timeout(240)

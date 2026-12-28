@@ -370,7 +370,11 @@ contract.
     module (`end`): no call through a handle is answered, no task takes
     another step, and the worker tells the page why in one fixed word. The
     page's script (`js/supervisor.js`) ends the worker and starts another,
-    which opens the node from what is stored. A call under way fails as
+    which opens the node from what is stored. Before that it asks the worker's
+    script (`js/worker.js`) to close its connection and files, and waits 2 s at
+    most: Firefox can lose the whole tab if a worker is ended with them open
+    while the next one opens its files. The node isn't told, so for what is
+    stored it is the same as being ended at any other moment. A call under way fails as
     `interrupted`, since nobody knows whether it was carried out, and is
     never made again by the script. Each start in a row waits longer, and
     after five the script gives up, or at once if another try changes nothing

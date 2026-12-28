@@ -2,13 +2,13 @@
 // (js/worker.js), with made-up workers and a made-up time.
 import assert from "node:assert/strict";
 
-import { CallError, DELAYS_MS, HELP, SLOW_MS, SOUND_MS, Supervisor, noCodes } from "../js/supervisor.js";
+import { CallError, DELAYS_MS, END_MS, HELP, SLOW_MS, SOUND_MS, Supervisor, noCodes } from "../js/supervisor.js";
 import { storageLock } from "../js/storage.js";
 import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
 
-function made({ open = async () => {}, tell = () => {}, refuse = () => false, human } = {}) {
+function made({ open = async () => {}, tell = () => {}, refuse = () => false, human, hangs = false } = {}) {
   // `slow` are the timers of a start that takes long, `timers` all others.
   const workers = [], told = [], timers = [], slow = [];
   const time = { at: 0 };
@@ -19,7 +19,14 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false, hu
       Object.assign(worker, {
         sent: [],
         ended: false,
+        asked: false,
+        // Asked to end, a worker lets go and says so, unless it hangs.
         postMessage: (m, ports) => {
+          if (m[0] === "end") {
+            worker.asked = true;
+            if (!hangs) worker.dispatchEvent(new MessageEvent("message", { data: ["gone"] }));
+            return;
+          }
           worker.sent.push(m);
           if (ports) worker.port = ports[0];
         },
@@ -158,6 +165,57 @@ const refused = (call, code) =>
   assert.deepEqual(workers.map((w) => w.ended), [true, true, false]);
   await workers[2].say("ready");
   assert.deepEqual(told.at(-1), RUNNING);
+}
+
+// A worker lets go of its connection and files before it is ended, and the next
+// one starts only then. One that hangs is ended by force after a while. Its own
+// late word changes nothing about the next.
+for (const answers of [true, false]) {
+  const { supervisor, workers, told, timers, next } = made({ hangs: true });
+  await workers[0].say("ready");
+  const open = refused(supervisor.call("hang"), "interrupted");
+  supervisor.restart();
+  await open;
+  assert.deepEqual(told.at(-1), { state: "starting" });
+  assert.deepEqual([workers[0].asked, workers[0].ended, workers.length], [true, false, 1]);
+  // Asked again meanwhile, it is still one that comes.
+  supervisor.restart();
+  assert.deepEqual(timers.map((t) => t.ms), [END_MS]);
+  if (answers) await workers[0].say("gone"); else await next();
+  assert.deepEqual([workers[0].ended, workers.length, timers.length], [true, 2, 0]);
+  await workers[0].say("gone");
+  await workers[1].say("ready");
+  assert.deepEqual(told.at(-1), RUNNING);
+  assert.ok(!workers[1].ended);
+}
+// Stopped for good, also while the next one waits: none comes. A module that
+// broke is asked too, and one that isn't ready yet has nothing to let go of.
+{
+  const { supervisor, workers, next, timers } = made({ hangs: true });
+  await workers[0].say("ready");
+  supervisor.restart();
+  supervisor.stop();
+  await next();
+  assert.deepEqual([workers[0].ended, workers.length, timers.length], [true, 1, 0]);
+  const broken = made({ hangs: true });
+  await broken.workers[0].say("ready");
+  await broken.workers[0].say("ended", "panicked");
+  assert.deepEqual([broken.workers[0].asked, broken.workers[0].ended], [true, false]);
+  const early = made({ hangs: true });
+  early.supervisor.stop();
+  assert.deepEqual([early.workers[0].asked, early.workers[0].ended], [false, true]);
+}
+// The wait before another try can be over before the old worker is.
+{
+  const { workers, timers } = made({ hangs: true });
+  await workers[0].say("ready");
+  await workers[0].say("ended", "panicked");
+  const again = timers.find((t) => t.ms === DELAYS_MS[0]);
+  timers.splice(timers.indexOf(again), 1);
+  again.f();
+  assert.equal(workers.length, 1);
+  await workers[0].say("gone");
+  assert.deepEqual([workers[0].ended, workers.length], [true, 2]);
 }
 
 // A start that takes long, in loading or in opening: the page hears what helps
@@ -549,3 +607,39 @@ for (const [error, ends] of [
   }
 }
 console.log("supervisor: a worker that ended is replaced, later each time, and no call is made twice");
+
+// Asked to end, the worker closes its connections and files, also a file that
+// is being opened, and only then says so. It answers nothing more and opens
+// nothing more.
+{
+  const closed = [], opening = [], said = [];
+  class Socket { constructor(name) { this.name = name; } close() { closed.push(this.name); } }
+  class Handle {
+    createSyncAccessHandle() {
+      return new Promise((done) => opening.push((name) => done({ close: () => closed.push(name) })));
+    }
+  }
+  const scope = Object.assign(new EventTarget(), {
+    postMessage: (m) => said.push(m), WebSocket: Socket, FileSystemFileHandle: Handle,
+  });
+  const ask = async (...data) => {
+    scope.dispatchEvent(new MessageEvent("message", { data }));
+    await settled();
+  };
+  serve({ add: (a, b) => a + b }, scope);
+  new scope.WebSocket("socket");
+  const file = new Handle().createSyncAccessHandle();
+  opening.shift()("file");
+  await file;
+  const late = assert.rejects(new Handle().createSyncAccessHandle(), /has ended/);
+  await ask("end");
+  assert.deepEqual([closed, said], [["socket", "file"], [["ready"]]]);
+  await ask(1, "add", [1, 2]);
+  opening.shift()("late");
+  await late;
+  await settled();
+  assert.deepEqual([closed, said], [["socket", "file", "late"], [["ready"], ["gone"]]]);
+  await assert.rejects(new Handle().createSyncAccessHandle(), /has ended/);
+  assert.throws(() => new scope.WebSocket("later"), /has ended/);
+  assert.deepEqual(opening, []);
+}
