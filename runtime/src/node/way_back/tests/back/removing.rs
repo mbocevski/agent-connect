@@ -4,6 +4,7 @@
 use super::unconfirmed::{answer_of, back_online, goes_online, message, queues, sends, takes_out};
 use super::*;
 use crate::json_object;
+use crate::pyjson::Json;
 use crate::tokens::HumanDigest;
 
 const WAITING: &str = "SELECT json_extract(payload, '$.msg_id') FROM outbox \
@@ -151,4 +152,26 @@ async fn nobody_left_to_remove_holds_nothing() {
         let first = "SELECT key FROM kv WHERE key LIKE 'removal-first/%'";
         assert_eq!(w.texts(first), Vec::<String>::new());
     }
+}
+
+/// If the person was removing one device of the member, only that one is named
+/// again.
+#[tokio::test]
+async fn a_pending_removal_of_one_device_stays_one() {
+    let mut w = trip();
+    w.removes_members();
+    let cat = w.cat.client.instance();
+    let (identity, device) = (cat.identity().to_owned(), cat.cert().instance_id_hex());
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let body = json_object! {"instances": Json::Array(vec![Json::from(device.as_str())])};
+    w.node
+        .remove_member(&human, &w.group, &identity, &body)
+        .unwrap();
+    back_online(&mut w).await;
+    w.confirmed();
+    let removal = "SELECT json_extract(payload, '$.intent.type') || ' ' || \
+         json_extract(payload, '$.intent.instances') FROM outbox WHERE kind = 'commit'";
+    let one = format!("remove_instances [\"{device}\"]");
+    assert_eq!(w.texts(removal), [one]);
 }

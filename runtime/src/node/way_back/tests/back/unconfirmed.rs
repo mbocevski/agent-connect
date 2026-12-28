@@ -271,17 +271,22 @@ impl Trip {
 
     /// Dan has Cat in his copy again: his commit, as the relay delivers it.
     fn cat_is_in_dans_copy(&self, dan: &mut Member) -> Value {
-        let before = dan.group.epoch();
+        self.lets_in(dan, &self.cat.client)
+    }
+
+    /// `by` lets `joiner` in: the commit, as the relay delivers it.
+    pub(super) fn lets_in(&self, by: &mut Member, joiner: &Client<MemoryStore>) -> Value {
+        let before = by.group.epoch();
         let hour = Duration::from_hours(1);
-        let (rng, clock) = (dan.client.rng(), dan.client.clock());
+        let (rng, clock) = (by.client.rng(), by.client.clock());
         let invite = Invite::create(rng, clock, "relay.example.org", hour).unwrap();
-        let request = self.cat.client.create_join_request(invite.secret(), "x");
-        let cats = request.unwrap().key_package;
-        let out = (dan.group)
-            .commit_unchecked(&dan.client, &[cats], &[], None, None)
+        let request = joiner.create_join_request(invite.secret(), "x");
+        let theirs = request.unwrap().key_package;
+        let out = (by.group)
+            .commit_unchecked(&by.client, &[theirs], &[], None, None)
             .unwrap();
         json!({"v": 0, "kind": "commit", "msg_id": out.msg_id, "group_id": self.group,
-            "epoch": before, "sender": dan.client.instance().mailbox_id(),
+            "epoch": before, "sender": by.client.instance().mailbox_id(),
             "routing": {"add": out.routing.add, "remove": out.routing.remove},
             "ct": b64(&out.commit)})
     }
@@ -501,6 +506,34 @@ async fn a_connection_of_somebody_added_again_has_ended() {
         w.confirmed();
         assert_eq!(w.texts(marks), Vec::<String>::new());
         assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"]);
+    }
+}
+
+/// Cat has another connection since, or it is no longer kept: the ended one is
+/// neither revoked nor goes on.
+#[tokio::test]
+async fn a_connection_that_another_one_followed_has_ended() {
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    for since in [
+        "UPDATE auto_connections SET request_id = 'kn-2'",
+        "DELETE FROM auto_connections",
+    ] {
+        let mut w = trip();
+        let (cat, mut dan) = w.in_dans_copy();
+        w.confirmed_by(true);
+        write(&w.node, since);
+        let said = w
+            .node
+            .trust_revoke(&human, &w.group, Some(&cat), false, false);
+        assert_eq!(said.unwrap_err().code, "not_found", "{since}");
+        w.cat_is_in_dans_copy(&mut dan);
+        w.back_through(&mut dan);
+        w.confirmed();
+        assert_eq!(w.texts(TOLD_OF_IT), ["auto_connection_ended"], "{since}");
+        assert!(!w.held(), "{since}");
+        let marks = "SELECT key FROM kv WHERE key LIKE 'ended-by-word/%'";
+        assert_eq!(w.texts(marks), Vec::<String>::new(), "{since}");
     }
 }
 

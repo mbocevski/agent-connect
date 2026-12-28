@@ -311,6 +311,10 @@ async fn somebody_new_confirms_nothing() {
     let heard = |w: &Trip| {
         w.texts("SELECT json_array_length(value, '$.heard') FROM kv WHERE key LIKE 'unconfirmed/%'")
     };
+    let new = dan.client.instance();
+    let new = json!([{"identity": new.identity(), "display_name": null,
+        "instance_id": new.cert().instance_id_hex()}]);
+    assert_eq!(w.looks()["changes"]["joined"], new);
     let messages = [&mut dan, &mut w.ann, &mut w.cat].map(|from| beacon(from, &w.group));
     for (message, counted) in messages.iter().zip(["0", "1", "2"]) {
         w.node.route_env(message).await.unwrap();
@@ -476,5 +480,186 @@ async fn a_comparison_is_taken_back_after_the_member_left() {
         assert!(named(&shown["to_account_for"]).contains(&cat.as_str()));
         let refused = w.confirms(&shown, &[]).unwrap_err();
         assert_eq!(refused, "resync_unaccounted");
+    }
+}
+
+/// If nobody is left whose codes would count, the refusal says so, and names whom
+/// it is about: the person was removing one device of Eve's, which had let in her
+/// other one, and Ann let the node in.
+#[tokio::test]
+async fn codes_that_say_nothing_are_named_in_the_refusal() {
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let mut w = trip();
+    w.removes_members();
+    w.both_read(|policy| policy.invite = InvitePermission::Members);
+    let cat = w.cat.client.instance().identity().to_owned();
+    let rng = Rng::for_test("way-back/eve");
+    let identity = Identity::generate(&rng).unwrap();
+    let [first, second] = ["first", "second"].map(|which| {
+        let instance = identity.create_instance(&rng, w.clock.as_ref()).unwrap();
+        let (store, rng) = (
+            MemoryStore::new(),
+            Rng::for_test(&format!("way-back/eves/{which}")),
+        );
+        let mut client = Client::new(store, rng, instance, w.clock.clone()).unwrap();
+        keeping(&mut client);
+        client
+    });
+    let (group, commit) = let_in(&w.ann.client, &mut w.ann.group, &first);
+    w.cat_reads(&commit);
+    w.node_reads(&commit);
+    let device = first.instance().cert().instance_id_hex();
+    let eve = first.instance().identity().to_owned();
+    // What the node records of a join that the relay delivers.
+    write(
+        &w.node,
+        &format!(
+            "INSERT INTO admissions (group_id, id, identity, instance_id, mailbox_id, confirmed, \
+             in_group, since, before) VALUES ('{}', 9, '{eve}', '{device}', '{}', 0, 1, {}, 0)",
+            w.group,
+            first.instance().mailbox_id(),
+            group.epoch()
+        ),
+    );
+    let mut first = Member {
+        client: first,
+        group,
+    };
+    let lets_in = w.lets_in(&mut first, &second);
+    let commit = b64_decode(lets_in["ct"].as_str().unwrap(), "ct").unwrap();
+    w.cat_reads(&commit);
+    w.ann.group.process(&w.ann.client, &commit).unwrap();
+    w.node.route_env(&lets_in).await.unwrap();
+
+    let body = json!({"instances": [device]}).to_string();
+    let body = loads(body.as_bytes(), 1 << 16).unwrap();
+    w.node.remove_member(&human, &w.group, &eve, &body).unwrap();
+    w.missed();
+    w.cat_goes();
+    w.returns();
+    w.compares(w.ann.client.instance());
+    let shown = w.looks();
+    assert_eq!(named(&shown["removing"]), [&eve]);
+    let body = json!({"shown": shown["shown"], "out": [cat]}).to_string();
+    let body = loads(body.as_bytes(), 1 << 16).unwrap();
+    let refused = w.node.confirm_resync(&human, &w.group, &body).unwrap_err();
+    assert_eq!(refused.code, "resync_unaccounted");
+    assert!(refused.message.contains("say nothing"), "{refused:?}");
+    assert!(refused.message.contains(&eve), "{refused:?}");
+}
+
+/// While the core's database can't work, the person sees nothing of the group and
+/// confirms nothing. Afterwards all is as it was.
+#[tokio::test]
+async fn a_core_that_cant_be_read_confirms_nothing() {
+    let mut w = trip();
+    w.missed();
+    w.returns();
+    w.compares(w.cat.client.instance());
+    let shown = w.looks();
+    let proof = HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    let databases = w.node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    let looked = w.node.resync_view(&human, &w.group).unwrap_err();
+    assert_eq!((looked.status, looked.code.as_str()), (500, "internal"));
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "internal");
+    databases.core_faults().heal();
+    assert!(!w.is_confirmed());
+    assert_eq!(w.texts(SAID), Vec::<String>::new());
+    assert_eq!(w.looks(), shown);
+    w.confirms(&shown, &[]).unwrap();
+    assert!(w.is_confirmed());
+}
+
+/// The core confirmed the group, and the store lost that. Whatever touches the
+/// group next finishes it: a beacon, a matching code, or the person's look.
+#[tokio::test]
+async fn a_confirmation_that_the_store_lost_is_finished() {
+    for how in ["a beacon", "a code", "a look"] {
+        let mut w = trip();
+        w.missed();
+        w.returns();
+        {
+            let gid = b64_decode(&w.group, "group_id").unwrap();
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let mut group = core.load_group(&gid).unwrap().unwrap();
+            let request = group.unconfirmed(&core).unwrap().unwrap().request;
+            group.confirm_resync(&core, &request).unwrap();
+        }
+        assert_eq!(w.texts(WAITS).len(), 1);
+        match how {
+            "a beacon" => {
+                let from_ann = beacon(&mut w.ann, &w.group);
+                w.hears(&from_ann).await;
+            }
+            "a code" => w.compares(w.cat.client.instance()),
+            _ => assert_eq!(w.looks(), json!({"status": "confirmed"})),
+        }
+        assert!(w.is_confirmed(), "{how}");
+        assert_eq!(w.texts(WAITS), Vec::<String>::new(), "{how}");
+    }
+}
+
+/// A group with an anchor is confirmed when the node looks at its anchor: if it
+/// is fresh there, everybody is in it, and the anchor is confirmed itself.
+#[tokio::test]
+async fn an_anchor_confirms_its_group() {
+    const ANCHOR: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    for (anchor_confirmed, fresh) in [(true, true), (false, true), (true, false)] {
+        let mut w = trip();
+        w.both_read(|policy| {
+            policy.freshness = Some(agentconnect_core::policy::Freshness {
+                interval: None,
+                anchor: Some(ANCHOR.into()),
+                identities: 1,
+            });
+        });
+        w.missed();
+        w.returns();
+        let id = w.group.clone();
+        let settings = r#"{"freshness": {"interval": 3600, "identities": 1}}"#;
+        write(
+            &w.node,
+            &format!(
+                "INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at, \
+                 last_own_commit_at) SELECT '{ANCHOR}', 'Anchor', '', '{settings}', adapter, 0, 0 \
+                 FROM groups WHERE group_id = '{id}'"
+            ),
+        );
+        write(
+            &w.node,
+            &format!(
+                "INSERT INTO members (group_id, identity, role, instances) \
+                 SELECT '{ANCHOR}', identity, role, instances FROM members WHERE group_id = '{id}'"
+            ),
+        );
+        let ann = w.ann.client.instance().identity();
+        let until = w.node.now_secs() + if fresh { 3600 } else { -1 };
+        let state = json!({"ahead": [], "countable": [ann], "credits": {ann: until},
+            "entered": null, "members": [ann], "newcomers": {}, "stale": false, "turns": 1});
+        write(
+            &w.node,
+            &format!("INSERT INTO kv (key, value) VALUES ('freshness/{ANCHOR}', '{state}')"),
+        );
+        if !anchor_confirmed {
+            write(
+                &w.node,
+                &format!(
+                    "INSERT INTO kv (key, value) SELECT 'unconfirmed/{ANCHOR}', value FROM kv \
+                     WHERE key = 'unconfirmed/{id}'"
+                ),
+            );
+        }
+        w.node.fresh_step().unwrap();
+        let waits = format!("SELECT key FROM kv WHERE key = 'unconfirmed/{id}'");
+        let confirmed = anchor_confirmed && fresh;
+        assert_eq!(
+            w.texts(&waits).is_empty(),
+            confirmed,
+            "anchor confirmed: {anchor_confirmed}, fresh: {fresh}"
+        );
     }
 }
