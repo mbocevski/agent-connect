@@ -85,6 +85,10 @@ export interface AgentRoutes {
         weekly: boolean;
         paused: string | null;
       } | null;
+      changes_unseen: {
+        changes: number;
+        since: number;
+      } | null;
       policy_summary: {
         invite: string | null;
         remove: string | null;
