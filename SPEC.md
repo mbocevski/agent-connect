@@ -1599,6 +1599,10 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
   acted on. A full bucket of failed requests never refuses a verified
   one, and revoking an invite or closing a door counts per mailbox only,
   so a client can't stop others sharing its address from doing either.
+- **Blocks.** The operator MAY block a source address or a mailbox (§8.2).
+  Every request from a blocked address is answered `rate_limited` (HTTP
+  429), and so is a verified request of a blocked mailbox. The relay MUST
+  verify the signature first, so that nobody else learns of the block.
 - **Source address.** Behind a reverse proxy the relay counts the address
   the operator's own proxy reports: the entry of `X-Forwarded-For` (or
   RFC 7239 `Forwarded`) that the configured hop count names from the
@@ -1693,6 +1697,18 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    `rate_limited` with the detail `frame rate exceeded` or `send rate
    exceeded` means the frame was refused before it was processed, so a
    client MAY send it again later, a `knock` included (§8.3).
+
+5. **Blocks.** The operator MAY block a mailbox or a range of source
+   addresses, for a time or for good. The upgrade of a blocked address is
+   refused with HTTP 429. A client with a blocked mailbox gets
+   `rate_limited` in place of `ready` and close code 1013 once its `auth`
+   is verified, not before, so that nobody else learns of the block. An open
+   connection is closed with 1013. A client SHOULD wait longer after each
+   refusal and start over only after `ready`. While its mailbox is blocked,
+   an invite or door is answered as a revoked or closed one, and works again
+   afterwards if it hasn't expired. Messages for a blocked mailbox queue up as
+   for one that isn't connected, under the same limits. The relay MUST NOT log
+   what is blocked.
 
 ### 8.3 Delivery Service rules
 
@@ -2258,6 +2274,7 @@ Mapping of the cases above:
 | `POST /v0/invites` or `group.create` past a per-mailbox, per-address or relay-wide limit (§4.2, §8.3) | `quota_exceeded` (HTTP 429 on REST) |
 | `POST /v0/invites` whose `group_name`, `inviter_name` or `purpose` isn't one-line text | `bad_request` |
 | A connection that authenticates at the relay's total cap while its own source holds the most; a frame over the per-connection frame rate (§8.2) | `rate_limited` |
+| A client whose address or mailbox the operator blocked (§8.1.1, §8.2) | `rate_limited` |
 
 `queue_overflow` is a marker frame (§8.3), not an error code.
 

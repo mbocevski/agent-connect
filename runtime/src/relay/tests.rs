@@ -1609,6 +1609,36 @@ async fn a_relay_at_its_cap_closes_and_the_link_tries_again_after_its_backoff() 
     link.stop();
 }
 
+/// A relay that refuses the authenticated link before `ready`, as it does a
+/// client its operator blocked, is asked less and less often: only `ready`
+/// takes the backoff back to its start.
+#[tokio::test]
+async fn a_link_refused_before_ready_waits_longer_each_time() {
+    let (_guard, logged) = logging();
+    let w = world("relay-blocked");
+    let (link, mut incoming, _frames) = running(&w);
+    let mut delays = Vec::new();
+    for tries in 1..=6 {
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+        next(&mut peer).await;
+        say(&peer, &json!({"t": "error", "code": "rate_limited"}));
+        drop(peer);
+        while logged().len() < 2 * tries {
+            tokio::task::yield_now().await;
+        }
+        until_waiting(&w).await;
+        delays.push(delay_of(&logged()[2 * tries - 1]));
+        w.timer.advance(Duration::from_secs(8));
+    }
+    assert_eq!(link.connections(), 0, "never up");
+    // Drawn from the upper half of each step.
+    for (delay, step) in delays.iter().zip([1.0, 2.0, 4.0, 8.0, 8.0, 8.0]) {
+        assert!((step / 2.0..=step).contains(delay), "{delays:?}");
+    }
+    link.stop();
+}
+
 /// A REST answer holding an integer no runtime holds exactly (past 64 bits)
 /// is a `bad_response`, never a number read some other way
 /// (`test_rest_maps_transport_and_body_errors`).

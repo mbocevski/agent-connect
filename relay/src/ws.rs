@@ -431,6 +431,20 @@ impl<'r, S: Store> Conn<'r, S> {
         mailbox
     }
 
+    /// Whether the operator lets this client in, which has proved that it
+    /// owns `mailbox`. A blocked one is told `rate_limited`, before `ready`:
+    /// a client's reconnect delay goes on growing until it gets that.
+    async fn allowed(&mut self, mailbox: &str) -> bool {
+        let checked = self.relay.check_address(self.ip);
+        let Err(e) = checked.and_then(|()| self.relay.check_mailbox(mailbox)) else {
+            return true;
+        };
+        let e = self.relay.error_frame(None, e);
+        let _ = self.send_frame(&e).await;
+        self.close(CLOSE_TRY_AGAIN, "rate_limited").await;
+        false
+    }
+
     /// Send every queued message after `last_seq` (see [`Conn::write_stored`]),
     /// then the answers that were held back meanwhile.
     async fn flush(&mut self, registration: &crate::relay::Registration) -> bool {
@@ -561,6 +575,9 @@ impl<'r, S: Store> Conn<'r, S> {
         if fired(&registration.replaced).await {
             return self.replaced();
         }
+        if fired(&registration.blocked).await {
+            return self.blocked();
+        }
         if fired(&self.kick).await {
             return self.evicted();
         }
@@ -656,6 +673,11 @@ impl<'r, S: Store> Conn<'r, S> {
 
     fn replaced(&mut self) -> Flow {
         self.end(CLOSE_NORMAL, "replaced")
+    }
+
+    fn blocked(&mut self) -> Flow {
+        let _ = self.relay.block_refusal();
+        self.end(CLOSE_TRY_AGAIN, "rate_limited")
     }
 
     fn evicted(&mut self) -> Flow {
@@ -870,6 +892,7 @@ impl<'r, S: Store> Conn<'r, S> {
                 // always has a frame waiting would hide them. The rest comes
                 // after it: a readable frame shows that the client is alive.
                 () = registration.replaced.notified() => self.replaced(),
+                () = registration.blocked.notified() => self.blocked(),
                 () = self.kick.notified() => self.evicted(),
                 () = self.rx.evict.notified() => self.shed(),
                 () = crate::relay::until_true(&mut self.stop) => self.stopping(),
@@ -913,6 +936,10 @@ async fn session<S: Store>(
     let Some(mailbox) = conn.authenticate().await else {
         return;
     };
+    // Before a place is taken: a blocked client pushes nobody out.
+    if !conn.allowed(&mailbox).await {
+        return;
+    }
     slots.unauth = None;
     // At the total cap a newcomer takes the place of the oldest connection
     // of the source holding the most, unless that is its own.
@@ -936,7 +963,12 @@ async fn session<S: Store>(
     conn.kick = Arc::clone(&auth.kick);
     // Register before the first flush so nothing queued in between is
     // missed. Past the per-mailbox cap the oldest connection goes.
-    let (registration, replaced) = relay.register(&mailbox, conn.limits.max_per_mailbox);
+    let (registration, replaced) = relay.register(&mailbox, client.ip, conn.limits.max_per_mailbox);
+    // Again now that a new block reaches this connection: one that came
+    // since the first check would be missed otherwise.
+    if !conn.allowed(&mailbox).await {
+        return;
+    }
     if replaced {
         relay.metrics().replaced();
     }

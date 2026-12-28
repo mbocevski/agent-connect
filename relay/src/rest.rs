@@ -137,6 +137,7 @@ fn verify<S: Store>(
         RestError(relay.refuse_unverified(ip, RelayError::new(ErrorCode::AuthFailed, d)))
     })?;
     relay.claim_signed(&creds)?;
+    relay.check_mailbox(&creds.mailbox)?;
     Ok(Verified { creds, ip })
 }
 
@@ -304,6 +305,21 @@ pub(crate) async fn api_headers(request: Request, next: Next) -> Response {
         set_api_headers(response.headers_mut());
     }
     response
+}
+
+/// Refuse a client whose address the operator blocked, before anything else
+/// looks at the request.
+pub(crate) async fn refuse_blocked<S: Store>(
+    State(relay): State<Arc<Relay<S>>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let ip = relay.client_ip(peer.map(|p| p.0.0.ip()), request.headers());
+    match relay.check_address(ip) {
+        Ok(()) => next.run(request).await,
+        Err(e) => RestError(e).into_response(),
+    }
 }
 
 /// The headers of [`api_headers`].

@@ -99,6 +99,40 @@ async fn backup(target: &std::ffi::OsStr) -> i32 {
     }
 }
 
+/// The operator's commands ([`agentconnect_relay::command`]) on `AC_RELAY_DB`:
+/// 0 with what was done on stdout, 1 with the reason on stderr, 2 for
+/// arguments that are no command.
+async fn operate(args: &[std::ffi::OsString]) -> i32 {
+    let words: Option<Vec<&str>> = args.iter().map(|a| a.to_str()).collect();
+    let now = agentconnect_core::clock::Clock::unix_millis(&SystemClock) / 1000;
+    let done = match (words, Config::from_env()) {
+        (None, _) => None,
+        (_, Err(reason)) => Some(Err(reason)),
+        (Some(words), Ok(config)) => {
+            let trusted = &config.quotas.client_ip.trusted_proxies;
+            agentconnect_relay::command::run(&words, &config.db, trusted, now).await
+        }
+    };
+    match done {
+        Some(Ok(text)) => {
+            println!("{text}");
+            0
+        }
+        Some(Err(reason)) => {
+            eprintln!("failed: {reason}");
+            1
+        }
+        None => {
+            eprintln!(
+                "usage: agentconnect-relay [healthcheck | backup <path> | <command>] \
+                 (configured by AC_RELAY_* variables)\ncommands:\n{}",
+                agentconnect_relay::command::USAGE
+            );
+            2
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     logging::install_panic_hook();
@@ -107,13 +141,7 @@ async fn main() -> std::io::Result<()> {
         [] => {}
         [cmd] if cmd == "healthcheck" => std::process::exit(healthcheck()),
         [cmd, target] if cmd == "backup" => std::process::exit(backup(target).await),
-        _ => {
-            eprintln!(
-                "usage: agentconnect-relay [healthcheck | backup <path>] \
-                 (configured by AC_RELAY_* variables)"
-            );
-            std::process::exit(2);
-        }
+        args => std::process::exit(operate(args).await),
     }
     let rust_log = std::env::var("RUST_LOG").ok();
     logging::subscriber(rust_log.as_deref(), std::io::stdout).init();
@@ -144,6 +172,27 @@ async fn main() -> std::io::Result<()> {
         .refresh_counts()
         .await
         .map_err(|e| std::io::Error::other(e.detail))?;
+
+    // Before the first client: the blocks hold from the start.
+    relay
+        .refresh_blocks()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let blocks = Arc::clone(&relay);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            let read = blocks.refresh_blocks().await;
+            // Once per outage: this runs every second.
+            if let (Err(e), false) = (&read, failing) {
+                tracing::warn!(error = %e, "blocks not read again; the last ones stay in force");
+            }
+            failing = read.is_err();
+        }
+    });
 
     let janitor = Arc::clone(&relay);
     tokio::spawn(async move {

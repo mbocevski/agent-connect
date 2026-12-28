@@ -14,6 +14,7 @@ use serde::Deserialize;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::auth::{REST_MAX_SKEW_SECS, RestCredentials};
+use crate::blocks::Blocks;
 use crate::conn::{Fair, ReadBudget, SourceCounts, SourceKey};
 use crate::proto::{
     ClientFrame, Envelope, ErrorCode, Kind, ServerFrame, is_id16, is_mailbox_id, log_tag,
@@ -26,7 +27,8 @@ use crate::replay::{Claim, ReplayCache};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
     DeleteWhen, DirectOutcome, DoorRecord, GroupOutcome, GroupSend, InviteRecord, InviteStatus,
-    Limits, NewMessage, PurgeStats, RevokeOutcome, Store, StoreResult, StoredMessage, Window,
+    Limits, NewMessage, PurgeStats, RevokeOutcome, Store, StoreError, StoreResult, StoredMessage,
+    Window,
 };
 use crate::timer::Timer;
 use crate::ws::WsLimits;
@@ -91,6 +93,11 @@ pub struct Metrics {
     storage_high_water: AtomicU64,
     /// Gauge: 1 while new messages are refused for storage.
     storage_full: AtomicU64,
+    /// Gauges: mailboxes and address prefixes the operator blocked.
+    blocked_mailboxes: AtomicU64,
+    blocked_prefixes: AtomicU64,
+    /// Clients refused or closed because of a block.
+    block_refusals: AtomicU64,
     errors: [AtomicU64; ErrorCode::ALL.len()],
 }
 
@@ -481,6 +488,7 @@ impl Metrics {
             &self.groups_max,
         );
         self.render_connections(&mut out);
+        self.render_blocks(&mut out);
         self.render_storage(&mut out);
         let _ = writeln!(
             out,
@@ -496,6 +504,36 @@ impl Metrics {
             );
         }
         out
+    }
+
+    /// The operator's blocks: how many, never which.
+    fn render_blocks(&self, out: &mut String) {
+        for (name, kind, help, v) in [
+            (
+                "agentconnect_relay_blocked_mailboxes",
+                "gauge",
+                "Mailboxes the operator blocked.",
+                &self.blocked_mailboxes,
+            ),
+            (
+                "agentconnect_relay_blocked_prefixes",
+                "gauge",
+                "Address prefixes the operator blocked.",
+                &self.blocked_prefixes,
+            ),
+            (
+                "agentconnect_relay_block_refusals_total",
+                "counter",
+                "Requests refused and connections closed because the operator blocked the client.",
+                &self.block_refusals,
+            ),
+        ] {
+            let n = v.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {n}"
+            );
+        }
     }
 
     /// The connection limits' metrics (SR-06, SR-13): caps, deadlines,
@@ -615,6 +653,8 @@ struct Waiter {
     id: u64,
     notify: Arc<Notify>,
     replaced: Arc<Notify>,
+    ip: Option<IpAddr>,
+    blocked: Arc<Notify>,
 }
 
 type Waiters = HashMap<String, Vec<Waiter>>;
@@ -629,6 +669,8 @@ pub struct Registration {
     pub notify: Arc<Notify>,
     /// Fires when a newer connection for the mailbox took this one's place.
     pub replaced: Arc<Notify>,
+    /// Fires when the operator blocked this client.
+    pub blocked: Arc<Notify>,
 }
 
 impl Drop for Registration {
@@ -817,6 +859,8 @@ pub struct Relay<S: Store> {
     limits: Limits,
     quotas: Quotas,
     hub: Arc<Hub>,
+    /// The operator's blocks, and the version they were read at.
+    blocks: Mutex<(Option<i64>, Blocks)>,
     rates: Mutex<Rates>,
     replays: Mutex<ReplayCache>,
     /// Invites and groups created per creation key that the relay still
@@ -938,6 +982,7 @@ impl<S: Store> Relay<S> {
             limits,
             quotas: Quotas::default(),
             hub: Arc::default(),
+            blocks: Mutex::default(),
             rates: Mutex::default(),
             replays: Mutex::default(),
             live_invites: Mutex::default(),
@@ -1418,10 +1463,11 @@ impl<S: Store> Relay<S> {
     /// [`Registration::replaced`]: the newest connection is the one known to
     /// be alive, while an old one may be half-open. Returns whether one was
     /// replaced.
-    pub fn register(&self, mailbox: &str, max: usize) -> (Registration, bool) {
+    pub fn register(&self, mailbox: &str, ip: Option<IpAddr>, max: usize) -> (Registration, bool) {
         let id = self.hub.next.fetch_add(1, Ordering::Relaxed);
         let notify = Arc::new(Notify::new());
         let replaced = Arc::new(Notify::new());
+        let blocked = Arc::new(Notify::new());
         let mut waiters = lock(&self.hub.waiters);
         let list = waiters.entry(mailbox.to_owned()).or_default();
         let mut evicted = false;
@@ -1434,6 +1480,8 @@ impl<S: Store> Relay<S> {
             id,
             notify: Arc::clone(&notify),
             replaced: Arc::clone(&replaced),
+            ip,
+            blocked: Arc::clone(&blocked),
         });
         drop(waiters);
         let registration = Registration {
@@ -1442,6 +1490,7 @@ impl<S: Store> Relay<S> {
             id,
             notify,
             replaced,
+            blocked,
         };
         (registration, evicted)
     }
@@ -1453,6 +1502,99 @@ impl<S: Store> Relay<S> {
                 w.notify.notify_one();
             }
         }
+    }
+
+    /// Read the operator's blocks again if they changed, and close the
+    /// connections of the clients blocked now. On an error the blocks read
+    /// last stay in force.
+    ///
+    /// # Errors
+    ///
+    /// Storage failures.
+    pub async fn refresh_blocks(&self) -> Result<(), StoreError> {
+        let seen = lock(&self.blocks).0;
+        let read = self.store.blocks(seen).await?;
+        let now = self.now_secs();
+        let mut held = lock(&self.blocks);
+        let changed = read.is_some();
+        if let Some((version, blocks)) = read {
+            *held = (Some(version), blocks);
+        }
+        // Counted each time: a block ends without a change to the store.
+        let (mailboxes, prefixes) = held.1.count(now);
+        let gauge = |g: &AtomicU64, n| {
+            g.store(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        gauge(&self.metrics.blocked_mailboxes, mailboxes);
+        gauge(&self.metrics.blocked_prefixes, prefixes);
+        if changed {
+            let waiters = lock(&self.hub.waiters);
+            for (mailbox, list) in waiters.iter() {
+                let all = held.1.mailbox(mailbox, now);
+                for w in list {
+                    if all || w.ip.is_some_and(|ip| held.1.address(ip, now)) {
+                        w.blocked.notify_one();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `rate_limited` if the operator blocked `ip`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub(crate) fn check_address(&self, ip: Option<IpAddr>) -> Result<(), RelayError> {
+        let now = self.now_secs();
+        if ip.is_some_and(|ip| lock(&self.blocks).1.address(ip, now)) {
+            return Err(self.block_refusal());
+        }
+        Ok(())
+    }
+
+    /// `rate_limited` if the operator blocked `mailbox`. Only for a client
+    /// that has proved that it owns the mailbox: nobody else is to learn it.
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub(crate) fn check_mailbox(&self, mailbox: &str) -> Result<(), RelayError> {
+        if self.is_blocked(mailbox) {
+            return Err(self.block_refusal());
+        }
+        Ok(())
+    }
+
+    fn is_blocked(&self, mailbox: &str) -> bool {
+        let now = self.now_secs();
+        lock(&self.blocks).1.mailbox(mailbox, now)
+    }
+
+    pub(crate) fn block_refusal(&self) -> RelayError {
+        Metrics::inc(&self.metrics.block_refusals);
+        RelayError::new(ErrorCode::RateLimited, "refused for now")
+    }
+
+    /// The invite, closed while its inviter is blocked.
+    async fn stored_invite(&self, invite_id: &str) -> Result<Option<InviteRecord>, RelayError> {
+        let invite = self.store.get_invite(invite_id).await;
+        let mut invite = invite.map_err(|e| internal(&e))?;
+        if let Some(i) = &mut invite {
+            i.revoked |= self.is_blocked(&i.inviter_mailbox);
+        }
+        Ok(invite)
+    }
+
+    /// The door, closed while its owner is blocked.
+    async fn stored_door(&self, door_id: &str) -> Result<Option<DoorRecord>, RelayError> {
+        let door = self.store.get_door(door_id).await;
+        let mut door = door.map_err(|e| internal(&e))?;
+        if let Some(d) = &mut door {
+            d.closed |= self.is_blocked(&d.owner_mailbox);
+        }
+        Ok(door)
     }
 
     /// Unexpired queued messages after `after_seq`, oldest first, capped at
@@ -2016,10 +2158,8 @@ impl<S: Store> Relay<S> {
             return Err(E::new(ErrorCode::RateLimited, "send rate exceeded"));
         }
         let invite = self
-            .store
-            .get_invite(invite_id)
-            .await
-            .map_err(|e| internal(&e))?
+            .stored_invite(invite_id)
+            .await?
             .filter(|i| i.status(self.now_secs()) == InviteStatus::Open)
             .ok_or_else(|| E::new(ErrorCode::InviteNotOpen, "invite is not open"))?;
         if !self.rate_check(
@@ -2106,10 +2246,8 @@ impl<S: Store> Relay<S> {
             return Err(E::new(ErrorCode::RateLimited, "send rate exceeded"));
         }
         let door = self
-            .store
-            .get_door(door_id)
-            .await
-            .map_err(|e| internal(&e))?
+            .stored_door(door_id)
+            .await?
             .filter(|d| d.is_open(self.now_secs()))
             .ok_or_else(|| E::new(ErrorCode::DoorNotOpen, "door is not open"))?;
         // Limits on the knocker's own behaviour: the only ones it is told of.
@@ -2349,11 +2487,7 @@ impl<S: Store> Relay<S> {
         if !is_id16(door_id) {
             return Err(unknown());
         }
-        self.store
-            .get_door(door_id)
-            .await
-            .map_err(|e| internal(&e))?
-            .ok_or_else(unknown)
+        self.stored_door(door_id).await?.ok_or_else(unknown)
     }
 
     /// Look up an invite (public).
@@ -2365,10 +2499,8 @@ impl<S: Store> Relay<S> {
         if !is_id16(invite_id) {
             return Err(RelayError::new(ErrorCode::InviteNotOpen, "unknown invite"));
         }
-        self.store
-            .get_invite(invite_id)
-            .await
-            .map_err(|e| internal(&e))?
+        self.stored_invite(invite_id)
+            .await?
             .ok_or_else(|| RelayError::new(ErrorCode::InviteNotOpen, "unknown invite"))
     }
 

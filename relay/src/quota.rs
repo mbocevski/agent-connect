@@ -377,6 +377,41 @@ impl Cidr {
         }
     }
 
+    /// Whether the block is of IPv4 addresses written as IPv6 ones, which
+    /// matches nothing ([`Self::contains`]).
+    #[must_use]
+    pub fn is_mapped_v4(&self) -> bool {
+        self.prefix >= 96 && matches!(self.net, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+    }
+
+    /// The block's first address.
+    fn first(&self) -> IpAddr {
+        let p = u32::from(self.prefix);
+        match self.net {
+            IpAddr::V4(n) => {
+                let m = u32::MAX.checked_shl(32 - p).unwrap_or(0);
+                IpAddr::V4((u32::from(n) & m).into())
+            }
+            IpAddr::V6(n) => {
+                let m = u128::MAX.checked_shl(128 - p).unwrap_or(0);
+                IpAddr::V6((u128::from(n) & m).into())
+            }
+        }
+    }
+
+    /// Whether the block is shorter than /`v4` for IPv4 or /`v6` for IPv6.
+    #[must_use]
+    pub fn wider_than(&self, v4: u8, v6: u8) -> bool {
+        self.prefix < if self.net.is_ipv4() { v4 } else { v6 }
+    }
+
+    /// Whether the two blocks have an address in common: one of them is then
+    /// inside the other.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.net) || other.contains(self.net)
+    }
+
     /// Whether `ip` is in the block. A peer's IPv4-mapped IPv6 address is
     /// compared as IPv4, so write IPv4 proxies as IPv4 blocks.
     #[must_use]
@@ -393,6 +428,13 @@ impl Cidr {
             }
             _ => false,
         }
+    }
+}
+
+/// One way to write each block: its first address, always with the prefix.
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.first(), self.prefix)
     }
 }
 

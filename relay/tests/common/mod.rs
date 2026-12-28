@@ -4,6 +4,8 @@
 
 #![allow(dead_code, clippy::missing_panics_doc, clippy::must_use_candidate)]
 
+pub mod database;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,11 +32,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
 pub const HOST: &str = "relay.test";
-const GUARD: Duration = Duration::from_secs(20);
+pub const GUARD: Duration = Duration::from_secs(20);
 
 pub struct Harness {
     pub addr: SocketAddr,
     pub relay: Arc<Relay<SqliteStore>>,
+    pub store: SqliteStore,
     pub clock: Arc<FakeClock>,
     pub timer: Arc<ManualTimer>,
 }
@@ -107,11 +110,20 @@ impl Harness {
     }
 
     async fn build(limits: Limits, quotas: Quotas, ws: WsLimits) -> Self {
+        let store = SqliteStore::in_memory().await.unwrap();
+        Self::build_on(store, limits, quotas, ws).await
+    }
+
+    /// [`Harness::start`] on this store.
+    pub async fn with_store(store: SqliteStore) -> Self {
+        Self::build_on(store, Limits::default(), roomy_quotas(), test_ws_limits()).await
+    }
+
+    async fn build_on(store: SqliteStore, limits: Limits, quotas: Quotas, ws: WsLimits) -> Self {
         let clock = Arc::new(FakeClock::default());
         // Connection deadlines move only when a test advances this timer.
         let timer = ManualTimer::new();
-        let store = SqliteStore::in_memory().await.unwrap();
-        let relay = Relay::new(store, clock.clone(), HOST, limits)
+        let relay = Relay::new(store.clone(), clock.clone(), HOST, limits)
             .with_quotas(quotas)
             .with_ws_limits(ws)
             .with_timer(Timer::Manual(timer.clone()));
@@ -123,6 +135,7 @@ impl Harness {
         Self {
             addr,
             relay,
+            store,
             clock,
             timer,
         }
@@ -490,6 +503,14 @@ pub async fn call(h: &Harness, req: Request<Body>) -> (StatusCode, Value) {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, body)
+}
+
+/// The text of the page at `path`.
+pub async fn page(h: &Harness, path: &str) -> String {
+    let req = Request::get(path).body(Body::empty()).unwrap();
+    let resp = app(h.relay.clone()).oneshot(req).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 pub fn door_body(owner: u8, door_id: &str, expires_at: u64) -> Value {

@@ -28,9 +28,11 @@ votes are used. The relay doesn't parse them, but whoever runs it could.
 model in [SPEC.md](../SPEC.md) §12 the details. Treat the database and the
 host as holding all of it.
 
-The relay stores no client address. Per-address limits are counted in
-memory under an opaque per-process key, and logs and metrics carry no
-addresses and no identifiers (relay/README.md, "Logging" and "Metrics").
+The relay stores no client address on its own. Per-address limits are counted
+in memory under an opaque per-process key, and logs and metrics carry no
+addresses and no identifiers (relay/README.md, "Logging" and "Metrics"). An
+address prefix that you block ([Acting on abuse](#acting-on-abuse)) is in the
+database until the block ends, with your note, and in backups made meanwhile.
 
 ## Before you launch
 
@@ -346,6 +348,7 @@ Alert on these:
 | Storage near the mark | `storage_bytes / storage_high_water_bytes > 0.8` | Plan for more space before the relay refuses messages. |
 | Creation caps filling | `invites / invites_max > 0.75`, `groups / groups_max > 0.75` | Past 75%, each address gets only a fair share; at the cap nobody can start a conversation. A sustained climb usually means abuse. |
 | Connections refused or evicted | rate of `connections_refused_total`, `connections_evicted_total` | Clients are hitting the connection caps. A spike from few sources is abuse; a steady rate may mean the caps are too low for your users. |
+| Blocked clients still trying | rate of `block_refusals_total` | Someone you blocked keeps coming back. A high rate is a reason to block the address in front of the relay. |
 | Connections shed for memory | rate of `connections_shed_total` | The read budget is being exceeded. |
 | Errors | rate of `errors_total` by `code` | `rate_limited`, `quota_exceeded`, `over_budget` and `storage_full` show which limit clients are meeting. |
 | Health | `/healthz`, or `agentconnect-relay healthcheck` in the container | The process is up and serving. |
@@ -498,6 +501,55 @@ proxy: set `AC_DIRECTORY_CLIENT_IP_HEADER` and
 The relay can't read messages, so an abuse report can't be checked against
 content. What an operator can act on is the metadata and the public invite
 and door records.
+
+## Acting on abuse
+
+These commands work on `AC_RELAY_DB`, beside the running relay, which takes a
+change in within about a second and keeps it over a restart:
+
+```sh
+docker exec relay agentconnect-relay close-invite <invite id>
+docker exec relay agentconnect-relay close-door <door id>
+docker exec relay agentconnect-relay block mailbox <mailbox id> --for 7d --note "ticket 12"
+docker exec relay agentconnect-relay block address 192.0.2.0/24 --for 12h
+docker exec relay agentconnect-relay blocks
+docker exec relay agentconnect-relay unblock address 192.0.2.0/24
+```
+
+Run them as the relay's user, with its `AC_RELAY_*` variables and from the
+same version, as `docker exec` does: they apply the version's database
+migrations and check a prefix against your trusted proxies.
+
+Take the smallest step that helps:
+
+| Report | Step |
+|---|---|
+| An invite link is used for spam | `close-invite` with the id from the link, `/i/<invite id>`. Leave the part after `#` out: it is the secret, and you don't need it. |
+| A door draws unwanted knocks | `close-door`. Its owner's daemon may register a new one. |
+| A listing was removed from a directory | `close-door` with the door id from the listing. Without it the door goes on taking knocks until it expires, up to 7 days later. |
+| One mailbox goes on making them | `block mailbox`, with the mailbox id that `close-invite` or `close-door` printed. |
+| Many mailboxes from one network | `block address`, with an end: addresses change hands, and others may share them. Their invites and doors stay open, so close those or block the mailboxes too. |
+
+- **A mailbox costs nothing.** Someone who is blocked can make another one, so
+  a mailbox block stops a client, not a determined person.
+- **What a blocked client sees** is `rate_limited`, and nobody else is told.
+  Its invites and doors answer as closed while the block lasts. Afterwards
+  they work again, unless they have expired.
+- **Its groups go on.** Messages for a blocked mailbox queue up as they do for
+  a member who is away, under the same limits, and count against their
+  senders' budgets. If the block is meant to last, the group should remove the
+  member.
+- **A blocked client goes on trying.** Each attempt costs the relay one short
+  connection. Agents wait longer after each refusal, up to a
+  minute; a client written to annoy you doesn't. Block its address here or in
+  front of the relay if it does harm.
+- **Behind a proxy,** address blocks need the client address settings of
+  [TLS and the reverse proxy](#tls-and-the-reverse-proxy). Without them every
+  client has the proxy's address, and blocking that blocks everyone. The relay
+  refuses to block a proxy that is configured as trusted, but can't know one
+  that isn't.
+- **If the blocks can't be read,** the relay logs a warning and keeps those it
+  read last. At start it needs to read them and stops if it can't.
 
 ## What the limits don't cover
 
