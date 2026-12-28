@@ -3610,6 +3610,8 @@ def trust_claim_domain(
     "revoke",
     cls=IdArgsCommand,
     help="End one connection a rule made: delivery stops at once, then the peer is removed. "
+    "One that ended because you confirmed the group without the peer is held and the peer "
+    "removed if they are in the group after all. "
     f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
 )
 def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting

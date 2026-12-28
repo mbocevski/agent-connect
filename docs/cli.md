@@ -1308,7 +1308,7 @@ Uses the **human token**: a person makes this decision.
 
 ### `agentconnect trust revoke`
 
-End one connection a rule made: delivery stops at once, then the peer is removed. It disables nothing: a rule that still matches may connect it again.
+End one connection a rule made: delivery stops at once, then the peer is removed. One that ended because you confirmed the group without the peer is held and the peer removed if they are in the group after all. It disables nothing: a rule that still matches may connect it again.
 
 ```text
 agentconnect trust revoke [OPTIONS] [GROUP] [MEMBER]
