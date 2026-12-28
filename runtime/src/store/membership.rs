@@ -8,7 +8,9 @@
 //! member's `instances`, a card) is written as `json.dumps` writes it,
 //! keys in the order given, so both runtimes leave the same text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::json;
 
 use super::{SqlValue, StorageError, Tx, groups, t};
 use crate::pyjson::{self, Json};
@@ -53,6 +55,18 @@ const UNCONFIRMED: &str = "unconfirmed";
 /// for the relay from then on.
 const CONFIRMED_AT: &str = "confirmed-at";
 
+/// What is kept while the group isn't confirmed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unconfirmed {
+    /// When this instance came back, in unix seconds.
+    pub since: i64,
+    /// The identities that were heard since and whose word counts.
+    pub heard: BTreeSet<String>,
+    /// The messages that were opened before this return and still wait here, by
+    /// sender and `msg_id`: they say nothing for the group it is in now.
+    pub older: BTreeSet<(String, String)>,
+}
+
 /// Whether the group isn't confirmed yet ([`set_unconfirmed`]).
 ///
 /// # Errors
@@ -62,13 +76,31 @@ pub fn is_unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError>
     Ok(super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?.is_some())
 }
 
-/// This instance came back to the group at `at` by re-sync.
+/// What is kept of the group, if it isn't confirmed.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and [`StorageError::Corrupt`] if it can't be read.
+pub fn unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<Option<Unconfirmed>, StorageError> {
+    super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(UNCONFIRMED.into()))
+        })
+        .transpose()
+}
+
+/// This instance came back to the group by re-sync, or heard somebody since.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn set_unconfirmed(tx: &mut dyn Tx, group_id: &str, at: i64) -> Result<(), StorageError> {
-    super::kv::set(tx, &format!("{UNCONFIRMED}/{group_id}"), &at.to_string())
+pub fn set_unconfirmed(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    kept: &Unconfirmed,
+) -> Result<(), StorageError> {
+    let text = json!(kept).to_string();
+    super::kv::set(tx, &format!("{UNCONFIRMED}/{group_id}"), &text)
 }
 
 /// When this instance came back to a group that isn't confirmed yet.
@@ -77,7 +109,7 @@ pub fn set_unconfirmed(tx: &mut dyn Tx, group_id: &str, at: i64) -> Result<(), S
 ///
 /// [`StorageError::Backend`].
 pub fn unconfirmed_since(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
-    seconds(tx, UNCONFIRMED, group_id)
+    Ok(unconfirmed(tx, group_id)?.map(|kept| kept.since))
 }
 
 /// The group is confirmed, `now`.
@@ -96,13 +128,11 @@ pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str, now: i64) -> Result<()
 ///
 /// [`StorageError::Backend`].
 pub fn confirmed_at(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
-    seconds(tx, CONFIRMED_AT, group_id)
-}
-
-/// The time under `key` of the group's, if there is one.
-fn seconds(tx: &dyn Tx, key: &str, group_id: &str) -> Result<Option<i64>, StorageError> {
-    let kept = super::kv::get(tx, &format!("{key}/{group_id}"))?;
-    let read = |at: String| at.parse().map_err(|_| StorageError::Corrupt(key.into()));
+    let kept = super::kv::get(tx, &format!("{CONFIRMED_AT}/{group_id}"))?;
+    let read = |at: String| {
+        at.parse()
+            .map_err(|_| StorageError::Corrupt(CONFIRMED_AT.into()))
+    };
     kept.map(read).transpose()
 }
 

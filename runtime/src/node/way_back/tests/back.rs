@@ -10,6 +10,7 @@ use super::*;
 use crate::journal::step;
 use crate::platform::Action;
 
+mod confirming;
 mod decided;
 mod leaving;
 mod unconfirmed;
@@ -229,7 +230,7 @@ impl Trip {
         };
         let confirm = |t: &InTx<'_, _, _>| {
             let host = crate::node::groups::GroupsHost::new(t);
-            host.confirm(&self.group, &request).unwrap();
+            host.confirm(&self.group, Some(&request)).unwrap();
             Ok(())
         };
         self.node.transact(None, confirm).unwrap();

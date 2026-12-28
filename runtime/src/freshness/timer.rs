@@ -36,6 +36,15 @@ pub enum SendError {
 pub trait TimerHost: FreshHost {
     /// Wake the timer (`FreshnessService.wake`).
     fn wake(&self);
+    /// The anchored group was looked at: if this instance came back to it by
+    /// re-sync, its anchor may confirm it now.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or the core's.
+    fn anchor_seen(&self, _group_id: &str) -> std::result::Result<(), Failure> {
+        Ok(())
+    }
     /// The state of an outbox row by its `msg_id` (`outbox_state_of`).
     ///
     /// # Errors
@@ -374,6 +383,7 @@ impl Timer {
         if active && anchor_of(&group.policy).map_err(stored)?.is_some() {
             self.plan(gid, None); // it sends none of its own
             settle_anchored(host, group).await?;
+            host.anchor_seen(gid)?;
             return Ok(Vec::new());
         }
         let cfg = if active {

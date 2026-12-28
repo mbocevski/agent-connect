@@ -5,6 +5,8 @@
 //! stay: the agent's queued messages, which go out sealed anew, and who let
 //! whom in, which says later whose word confirms the group.
 
+use std::collections::BTreeSet;
+
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::policy::Role;
@@ -23,6 +25,7 @@ use crate::node::joiner::{NodeJoinTx, NodeJoiner};
 use crate::node::tx::InTx;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::receive::gap;
+use crate::store::membership::Unconfirmed;
 use crate::store::{admissions, groups, inbox, membership, resyncs};
 use crate::welcome::{
     GroupMeta, JoinTx as _, JoinerHost as _, LOST_BEFORE, other_rejoins, outdate,
@@ -175,13 +178,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let now = self.now_secs();
             // Recorded after this, a change of the old membership would end
             // the new one.
-            let replaced = joiner.replaced_by_join(gid, &envelope::journal_key(sender, msg_id))?;
+            let key = envelope::journal_key(sender, msg_id);
+            let replaced = joiner.replaced_by_join(gid, &key)?;
+            let unconfirmed = Unconfirmed {
+                since: now,
+                older: BTreeSet::from_iter(joiner.opened_before_join(gid, &key, true)?),
+                ..Unconfirmed::default()
+            };
             t.stored(|tx| {
                 for (sender, id) in &replaced {
                     inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
                 }
                 admissions::keep_confirmed(tx, group_id)?;
-                membership::set_unconfirmed(tx, group_id, now)
+                membership::set_unconfirmed(tx, group_id, &unconfirmed)
             })?;
             join.returned(group_id, &meta)?;
             t.stored(|tx| {
@@ -213,6 +222,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if !join.leave_again(group_id)? {
                 renew_key(t, group_id)?;
             }
+            // A pair needs nobody else.
+            super::confirm::settle(t, group_id)?;
             t.failpoints("welcome")
         })
     }

@@ -58,8 +58,8 @@ pub trait Effects {
     /// Its handler's failure.
     fn daemon_only(&self, event: &Value) -> Result<bool, Failure>;
 
-    /// A beacon that passed the safety policy's rates, from `identity`,
-    /// sealed in `epoch` (`freshness.on_beacon`, SPEC 9.5).
+    /// A beacon that passed the safety policy's rates, from `identity`'s
+    /// instance with the mailbox id `mailbox`, sealed in `epoch` (`freshness.on_beacon`, SPEC 9.5).
     ///
     /// # Errors
     ///
@@ -67,6 +67,7 @@ pub trait Effects {
     fn on_beacon<'a>(
         &'a self,
         identity: &'a str,
+        mailbox: &'a str,
         epoch: u64,
         body: &'a Json,
     ) -> BoxFuture<'a, Result<(), Failure>>;
@@ -353,7 +354,8 @@ async fn beacon<E: Effects + ?Sized>(
     {
         // SPEC 9.5: counted against the rates above, then the daemon's
         // own: no delivery, no audit row, nobody triggered.
-        e.on_beacon(identity, epoch, body).await?;
+        let mailbox = text(event, &["sender", "mailbox_id"]);
+        e.on_beacon(identity, mailbox, epoch, body).await?;
         e.record("done", None, None)?;
         return Ok(Some("done".into()));
     }

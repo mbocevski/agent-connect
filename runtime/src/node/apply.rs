@@ -305,10 +305,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
 
     /// A beacon goes to freshness (`freshness.on_beacon`), over the
     /// message's transaction ([`super::fresh::FreshTx`]), with the group as
-    /// the transaction holds it.
+    /// the transaction holds it. It may confirm the group, too, whether or not
+    /// the group's policy asks for beacons.
     fn on_beacon<'a>(
         &'a self,
         identity: &'a str,
+        mailbox: &'a str,
         epoch: u64,
         body: &'a Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {
@@ -316,6 +318,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             let Some(group) = self.t.stored(|tx| groups_store::get(tx, self.group_id))? else {
                 return Ok(());
             };
+            let message = (self.sender, self.msg_id);
+            super::way_back::heard(self.t, self.group_id, mailbox, message, epoch)?;
             let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
             let host = super::fresh::FreshTx::new(self.t);
             run_to_end(freshness::on_beacon(&host, &group, identity, epoch, body))
@@ -1391,7 +1395,7 @@ mod tests {
         for msg_id in ["m-b1", "m-b2"] {
             node.apply("receive", &env(&group, msg_id), false, |a| {
                 Some(
-                    run_to_end(a.on_beacon("ac:v0:peer", epoch, &body))
+                    run_to_end(a.on_beacon("ac:v0:peer", "mb-peer", epoch, &body))
                         .unwrap()
                         .map(|()| "done".to_owned()),
                 )
@@ -1405,7 +1409,7 @@ mod tests {
         // nothing.
         node.apply("receive", &env("no-such-group", "m-b3"), false, |a| {
             Some(
-                run_to_end(a.on_beacon("ac:v0:peer", epoch, &body))
+                run_to_end(a.on_beacon("ac:v0:peer", "mb-peer", epoch, &body))
                     .unwrap()
                     .map(|()| "done".to_owned()),
             )

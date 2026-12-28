@@ -222,6 +222,10 @@ impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T
         after_commit::after_commit(Box::new(move || wake.notify_one()));
     }
 
+    fn anchor_seen(&self, group_id: &str) -> Result<(), Failure> {
+        super::way_back::settle_unconfirmed(self.t, group_id)
+    }
+
     fn outbox_state_of(&self, msg_id: &str) -> Result<Option<String>, StorageError> {
         outbox::state_of(&**self.t.lend(), msg_id)
     }

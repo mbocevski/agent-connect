@@ -1,0 +1,149 @@
+//! The group that this instance came back to, once those who may say so have
+//! confirmed it ([`crate::resync::confirm`] has the rules). What is heard
+//! counts for the return it was heard under: it is kept, looked at and acted on
+//! in the message's transaction.
+
+use agentconnect_core::group::{LastConfirmed, MemberInfo};
+use agentconnect_core::policy::GroupPolicy;
+
+use crate::freshness;
+use crate::inbound::Failure;
+use crate::node::fresh::FreshTx;
+use crate::node::groups::GroupsHost;
+use crate::node::tx::InTx;
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::resync::confirm::{Return, Verdict};
+use crate::store::{admissions, groups, membership};
+
+/// The group as the core has it.
+struct Seen {
+    last: LastConfirmed,
+    members: Vec<MemberInfo>,
+    policy: GroupPolicy,
+}
+
+/// A beacon in `group_id`, the message `(sender, msg_id)`, of the member with
+/// the mailbox id `mailbox`, sealed in `epoch`.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn heard<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    mailbox: &str,
+    (sender, msg_id): (&str, &str),
+    epoch: u64,
+) -> Result<(), Failure> {
+    let Some(mut kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
+        return Ok(());
+    };
+    let Some(seen) = look(t, group_id)? else {
+        return settle(t, group_id);
+    };
+    let older = kept.older.contains(&(sender.to_owned(), msg_id.to_owned()));
+    if older || epoch < seen.last.returned_at {
+        return Ok(());
+    }
+    let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
+    let me = t.node.me();
+    let back = seen.back(&me, &admitted);
+    let from = seen.members.iter().find(|m| m.mailbox_id == mailbox);
+    let Some(from) = from.filter(|m| back.counts(m)) else {
+        return Ok(());
+    };
+    if kept.heard.insert(from.identity.clone()) {
+        t.stored(|tx| membership::set_unconfirmed(tx, group_id, &kept))?;
+    }
+    settle(t, group_id)
+}
+
+/// Confirms the group if enough speaks for it now.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let Some(kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
+        return Ok(());
+    };
+    let host = GroupsHost::new(t);
+    let seen = look(t, group_id)?;
+    let request = match &seen {
+        // The core confirmed it in a transaction that the store rolled back.
+        None => None,
+        Some(seen) => {
+            let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
+            let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
+            let me = t.node.me();
+            let verdict = seen.back(&me, &admitted).verdict(&kept.heard, anchored);
+            if verdict != Verdict::Confirmed {
+                return Ok(());
+            }
+            Some(seen.last.request)
+        }
+    };
+    host.confirm(group_id, request.as_ref())
+        .map_err(|e| host.failure(group_id, e))?;
+    tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed");
+    Ok(())
+}
+
+/// The group, if the core says that it isn't confirmed.
+fn look<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<Seen>, Failure> {
+    let host = GroupsHost::new(t);
+    host.with_group(group_id, |group, client| {
+        let Some(last) = group.unconfirmed(client)? else {
+            return Ok(None);
+        };
+        Ok(Some(Seen {
+            last,
+            members: group.members()?,
+            policy: group.policy()?,
+        }))
+    })
+    .map_err(|e| host.failure(group_id, e))
+}
+
+/// Whether the group has an anchor that has nothing against it, and that is
+/// confirmed itself.
+fn is_anchored<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<bool, StorageError> {
+    let read = |tx: &mut dyn Tx| {
+        let Some(group) = groups::get(tx, group_id)? else {
+            return Ok(None);
+        };
+        let anchor = freshness::anchor_of(&group.policy)?;
+        Ok(match anchor {
+            Some((anchor, _)) if !membership::is_unconfirmed(tx, &anchor)? => Some(group),
+            _ => None,
+        })
+    };
+    let group = {
+        let mut tx = t.lend();
+        read(&mut **tx)?
+    };
+    group.map_or(Ok(false), |group| {
+        Ok(freshness::anchor_problem(&FreshTx::new(t), &group)?.is_none())
+    })
+}
+
+impl Seen {
+    fn back<'a>(&'a self, me: &'a str, admitted: &'a crate::admissions::Admissions) -> Return<'a> {
+        Return {
+            me,
+            last: &self.last,
+            admitted,
+            members: &self.members,
+            policy: &self.policy,
+        }
+    }
+}

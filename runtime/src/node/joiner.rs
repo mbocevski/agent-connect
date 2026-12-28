@@ -58,6 +58,30 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeJoiner<'n, T, M> {
         })
     }
 
+    /// The sender and the `msg_id` of what the core opened of the group before
+    /// it joined by `welcome`, and that still waits: the agent's `messages` and
+    /// the daemons', or else the changes.
+    pub(super) fn opened_before_join(
+        &self,
+        gid: &[u8],
+        welcome: &str,
+        messages: bool,
+    ) -> Result<Vec<(String, String)>, Failure> {
+        let pending = self.node.journal_pending().map_err(storage)?;
+        // The oldest is first: what comes after the join is of the new membership.
+        let join = pending.iter().position(|e| e.welcome && e.key == welcome);
+        let before = pending.iter().take(join.unwrap_or_default());
+        let of_group = before.filter(|e| !e.welcome && e.group_id == gid);
+        let these = of_group.filter(|e| matches!(e.event, Some(Event::Application(_))) == messages);
+        let envs = these.filter_map(|e| match step(&e.key, &e.context, false) {
+            Step::Message { env, .. } => Some(Value::Object(env)),
+            _ => None,
+        });
+        Ok(envs
+            .map(|env| (envelope::inbox_sender(&env), envelope::msg_id(&env)))
+            .collect())
+    }
+
     fn client(&self) -> super::ClientGuard<'_> {
         self.databases
             .client()
@@ -146,19 +170,7 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
         gid: &[u8],
         welcome: &str,
     ) -> Result<Vec<(String, String)>, Failure> {
-        let pending = self.node.journal_pending().map_err(storage)?;
-        // The oldest is first: what comes after the join is of the new membership.
-        let join = pending.iter().position(|e| e.welcome && e.key == welcome);
-        let before = pending.iter().take(join.unwrap_or_default());
-        let of_group = before.filter(|e| !e.welcome && e.group_id == gid);
-        let changes = of_group.filter(|e| !matches!(e.event, Some(Event::Application(_))));
-        let envs = changes.filter_map(|e| match step(&e.key, &e.context, false) {
-            Step::Message { env, .. } => Some(Value::Object(env)),
-            _ => None,
-        });
-        Ok(envs
-            .map(|env| (envelope::inbox_sender(&env), envelope::msg_id(&env)))
-            .collect())
+        self.opened_before_join(gid, welcome, false)
     }
     fn lost_by_join(&self, group_id: &str, env: &Value) -> Result<Option<Value>, Failure> {
         self.node.lost_by_join(group_id, env)

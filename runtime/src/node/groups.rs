@@ -181,13 +181,18 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         }
     }
 
-    /// The group that this instance came back to by the answer to `request` is
-    /// confirmed: what waited for that is done now, in this transaction.
-    // Nothing confirms a group yet.
-    #[cfg(test)]
-    pub(super) fn confirm(&self, group_id: &str, request: &[u8; 32]) -> Result<(), GroupError> {
-        self.in_core_mut(group_id, |g, client| g.confirm_resync(client, request))
-            .map_err(|e| Self::core(&e))?;
+    /// The group that this instance came back to by the answer to `request`
+    /// (`None` if the core confirmed it already) is confirmed: what waited for
+    /// that is done now, in this transaction.
+    pub(super) fn confirm(
+        &self,
+        group_id: &str,
+        request: Option<&[u8; 32]>,
+    ) -> Result<(), GroupError> {
+        if let Some(request) = request {
+            self.in_core_mut(group_id, |g, client| g.confirm_resync(client, request))
+                .map_err(|e| Self::core(&e))?;
+        }
         let now = self.t.now_secs();
         self.stored(|tx| {
             crate::store::admissions::drop_confirmed(tx, group_id)?;
