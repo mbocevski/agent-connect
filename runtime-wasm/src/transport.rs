@@ -203,6 +203,7 @@ impl Connection for BrowserConnection {
     }
 
     fn ping(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.traffic.add_ping();
         self.send(PING_FRAME.to_owned())
     }
 }

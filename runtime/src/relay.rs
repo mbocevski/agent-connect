@@ -26,7 +26,7 @@
 //! `ts`, and signs again once when a restarting relay says how long to wait.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_core::Instance;
@@ -53,8 +53,20 @@ pub const DELIVER_WRAPPER: usize = r#"{"t":"deliver","env":}"#.len();
 /// length), and the relay redelivers what it holds after a reconnect.
 pub const MAX_FRAME: usize = SPEC_FRAME_TEXT + DELIVER_WRAPPER;
 /// How long to wait for the relay to answer a request, or a step of the
-/// handshake.
+/// handshake. A request that may still be on its way gets longer
+/// ([`RelayLink::request`]).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request may wait after its frame has arrived at the slowest: a
+/// second less than usual, so that a small frame on an idle line, which takes
+/// milliseconds, gets no longer than [`REQUEST_TIMEOUT`].
+const ON_ITS_WAY: Duration = Duration::from_secs(REQUEST_TIMEOUT.as_secs() - 1);
+/// How often a request that waits longer than usual looks whether it still
+/// has a reason to.
+const LOOK_FOR_ARRIVAL: Duration = Duration::from_secs(1);
+/// The slowest upload a relay accepts by default, in bytes a second. What was
+/// handed to a connection has arrived in the time it takes at this rate, or
+/// won't.
+pub const SLOWEST_UPLOAD: u64 = 4 << 10;
 /// How long a connection may take to open.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the link looks whether its connection still carries anything.
@@ -587,8 +599,11 @@ async fn until_stopped(stopped: &mut watch::Receiver<bool>) {
 
 /// A frame to write, and who to tell once it is written.
 struct Outbound {
-    frame: String,
-    written: oneshot::Sender<Result<(), RelayError>>,
+    /// The frame, or none for a ping.
+    frame: Option<String>,
+    /// Told how many pings had been sent before it: the answer to a later one
+    /// shows that it has arrived.
+    written: oneshot::Sender<Result<u64, RelayError>>,
 }
 
 /// A request waiting for its answer, and which call of `request` it is: the
@@ -674,10 +689,34 @@ struct Link {
     /// Looks the next connection gives an answer, where that isn't
     /// [`GONE_AFTER`] ([`GONE_AFTER_WHOLE_FRAMES`]).
     patience: Option<u32>,
-    /// A [`PING_FRAME`] waits for its own answer.
-    asked: bool,
     /// What the relay takes on this connection ([`RelayLink::supports`]).
     features: Vec<Feature>,
+    /// What moves on the current connection, where the host can ping.
+    traffic: Option<Traffic>,
+    /// The relay answers a ping, and knows it if it is a frame.
+    answers_pings: bool,
+    /// A ping waits behind the frames to be written.
+    ping_queued: bool,
+    /// When all that was handed to the connection has arrived, at the slowest
+    /// ([`SLOWEST_UPLOAD`]), on [`Timer::running`]'s time.
+    arrived_by: Duration,
+    /// Since when nothing is read, as the engine is full, on the same time.
+    full_since: Option<Duration>,
+}
+
+impl Link {
+    /// The relay answered the oldest [`PING_FRAME`] still waiting: whether
+    /// there was one.
+    fn ping_answered(&self) -> bool {
+        let Some(traffic) = self.traffic.as_ref().filter(|t| t.whole_frames()) else {
+            return false;
+        };
+        let waits = traffic.answered() < traffic.pings();
+        if waits {
+            traffic.answered_up_to(traffic.answered() + 1);
+        }
+        waits
+    }
 }
 
 /// Where a frame from the relay goes.
@@ -986,7 +1025,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         move || {
             let mut acked = Vec::new();
             while let Ok(sent) = rx.try_recv() {
-                let frame: Value = serde_json::from_str(&sent.frame).expect("a frame");
+                let frame = sent.frame.expect("no pings here");
+                let frame: Value = serde_json::from_str(&frame).expect("a frame");
                 let ack = frame["msg_id"].as_str().filter(|_| frame["t"] == "ack");
                 acked.extend(ack.map(str::to_owned));
             }
@@ -1081,7 +1121,15 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             let mut link = self.link();
             link.outbound = Some(tx);
             link.draining = true;
-            link.asked = false;
+            link.traffic = conn.traffic();
+            link.answers_pings = names_ping
+                || link
+                    .traffic
+                    .as_ref()
+                    .is_some_and(|traffic| !traffic.whole_frames());
+            link.ping_queued = false;
+            link.arrived_by = Duration::ZERO;
+            link.full_since = Some(self.timer.running());
             link.connections += 1;
             link.features = features;
             link.heard = conn.traffic().map(|_| self.timer.now());
@@ -1137,24 +1185,16 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 () = until_stopped(stopped) => return Down::Stopped,
                 _ = kicked.changed() => return Down::Kicked,
                 out = rx.recv() => {
-                    let Some(Outbound { frame, written }) = out else { return Down::Lost };
-                    // Cut off, the frame may be out in part: nothing more
-                    // can be written on this connection, so it ends.
-                    let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.send(frame));
-                    let sent = match wrote.await {
-                        Ok(sent) => sent,
-                        Err(down) => return down,
-                    };
-                    let sent = sent.map_err(|e| RelayError::NotConnected(e.to_string()));
-                    let failed = sent.is_err();
-                    let _ = written.send(sent);
-                    if failed {
-                        return Down::Lost;
+                    let Some(out) = out else { return Down::Lost };
+                    let put = self.put(conn, out, traffic.as_ref(), kicked, stopped);
+                    if let Err(down) = put.await {
+                        return down;
                     }
                 }
                 reserved = self.frames.reserve(), if !can_read => match reserved {
                     Some(room) => {
                         slot = Some(room);
+                        self.link().full_since = None;
                         if let Some(silence) = &mut silence {
                             silence.restart(self.timer.now());
                         }
@@ -1175,6 +1215,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                         Route::Engine(frame) => {
                             if let Some(room) = slot.take() {
                                 room.send(frame, raw.len());
+                                self.link().full_since = Some(self.timer.running());
                             }
                         }
                         Route::Answer(waiter, frame) => {
@@ -1210,12 +1251,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                             return Down::Silent;
                         }
                         Look::Ping => {
-                            self.link().asked = silence.traffic.whole_frames();
-                            let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.ping());
-                            match wrote.await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => return Down::Lost,
-                                Err(down) => return down,
+                            if let Err(down) =
+                                self.ping(conn, traffic.as_ref(), kicked, stopped).await
+                            {
+                                return down;
                             }
                         }
                         Look::Wait => {}
@@ -1223,6 +1262,45 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 }
             }
         }
+    }
+
+    /// Write what was queued, and tell who waits for it, or why the
+    /// connection ends instead.
+    async fn put(
+        &self,
+        conn: &mut T::Conn,
+        out: Outbound,
+        traffic: Option<&Traffic>,
+        kicked: &mut watch::Receiver<u64>,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> Result<(), Down> {
+        let Some(frame) = out.frame else {
+            self.link().ping_queued = false;
+            return self.ping(conn, traffic, kicked, stopped).await;
+        };
+        let pings = traffic.map_or(0, Traffic::pings);
+        // Cut off, the frame may be out in part: nothing more can be written
+        // on this connection, so it ends.
+        let sent = self
+            .wrote(traffic, kicked, stopped, conn.send(frame))
+            .await?;
+        let failed = sent.is_err();
+        let sent = sent.map_err(|e| RelayError::NotConnected(e.to_string()));
+        let _ = out.written.send(sent.map(|()| pings));
+        if failed { Err(Down::Lost) } else { Ok(()) }
+    }
+
+    /// Ping the relay, or why the connection ends instead.
+    async fn ping(
+        &self,
+        conn: &mut T::Conn,
+        traffic: Option<&Traffic>,
+        kicked: &mut watch::Receiver<u64>,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> Result<(), Down> {
+        self.wrote(traffic, kicked, stopped, conn.ping())
+            .await?
+            .map_err(|_| Down::Lost)
     }
 
     /// `write` to its end, or why the connection ends instead: a stop, a
@@ -1335,15 +1413,14 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             }
             // The answer to a ping: that it came is all it says.
             Some("pong") => {
-                link.asked = false;
+                link.ping_answered();
                 return Route::Dropped;
             }
             Some("accepted" | "error") => {
                 // So is the refusal of a relay that doesn't know the frame,
                 // which names no message.
                 let refused = frame.get("code").and_then(Value::as_str) == Some("bad_request");
-                if link.asked && refused && !frame.contains_key("msg_id") {
-                    link.asked = false;
+                if refused && !frame.contains_key("msg_id") && link.ping_answered() {
                     return Route::Dropped;
                 }
                 let msg_id = frame
@@ -1405,36 +1482,80 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     ///
     /// [`RelayError::NotConnected`] if the link is down.
     pub fn post(&self, frame: &Value) -> Result<(), RelayError> {
-        let outbound = self
-            .link()
-            .outbound
-            .clone()
-            .ok_or_else(|| RelayError::NotConnected("relay link is down".into()))?;
         // Nobody waits to hear it was written.
-        let (written, _) = oneshot::channel();
-        outbound
-            .send(Outbound {
-                frame: frame.to_string(),
-                written,
-            })
-            .map_err(|_| RelayError::NotConnected("relay link is down".into()))
+        self.queue(Some(frame.to_string()), oneshot::channel().0)
+            .map(drop)
+    }
+
+    /// Queue a frame, or a ping, for the connection to write: when all that
+    /// was handed over has arrived, at the slowest.
+    fn queue(
+        &self,
+        frame: Option<String>,
+        written: oneshot::Sender<Result<u64, RelayError>>,
+    ) -> Result<Duration, RelayError> {
+        let down = || RelayError::NotConnected("relay link is down".into());
+        let bytes = frame.as_ref().map_or(0, String::len) as u64;
+        let mut link = self.link();
+        link.outbound
+            .as_ref()
+            .ok_or_else(down)?
+            .send(Outbound { frame, written })
+            .map_err(|_| down())?;
+        let takes = Duration::from_millis(bytes * 1000 / SLOWEST_UPLOAD);
+        link.arrived_by = link.arrived_by.max(self.timer.running()) + takes;
+        Ok(link.arrived_by)
     }
 
     async fn write(&self, frame: &Value) -> Result<(), RelayError> {
-        let outbound = self
-            .link()
-            .outbound
-            .clone()
-            .ok_or_else(|| RelayError::NotConnected("relay link is down".into()))?;
         let (written, done) = oneshot::channel();
+        self.queue(Some(frame.to_string()), written)?;
         // If the connection went down meanwhile, the frame (and `written`
         // with it) is dropped, and `done` says so.
-        let _ = outbound.send(Outbound {
-            frame: frame.to_string(),
-            written,
-        });
         done.await
             .unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into())))
+            .map(drop)
+    }
+
+    /// Whether a request without an answer in the usual time may still be on
+    /// its way. It asks the relay with a ping, written after the request's
+    /// frame: the relay takes what a connection sends in order, so the answer
+    /// shows that it has the frame. `pings`: how many had been sent before
+    /// the frame, once it is written; `until`: when to stop waiting in any
+    /// case; `arrived`: that answer was there at the last look. A relay that
+    /// doesn't name the frame `ping` isn't asked by a page, which then waits
+    /// no longer than usual.
+    fn on_its_way(&self, pings: Option<u64>, until: Duration, arrived: &mut bool) -> bool {
+        let now = self.timer.running();
+        let mut link = self.link();
+        let Some(traffic) = link.traffic.as_ref().filter(|_| link.answers_pings) else {
+            return false; // no way to ask
+        };
+        if now >= until {
+            return false;
+        }
+        let Some(pings) = pings else {
+            return true; // not written yet: the network is still taking it
+        };
+        // While the engine is full no answer is read, and the engine may be
+        // waiting for this very request.
+        let full = |since| now.saturating_sub(since) >= LOOK_EVERY;
+        if link.full_since.is_some_and(full) {
+            return false;
+        }
+        if traffic.answered() > pings {
+            // The relay has the frame. Its own answer has come by now, and one
+            // more turn takes it, unless the relay keeps it back (behind what
+            // it is delivering, or for good): then it ends here, as it would
+            // have without the question.
+            return !std::mem::replace(arrived, true);
+        }
+        if !link.ping_queued && traffic.pings() == pings {
+            link.ping_queued = true;
+            drop(link);
+            let _ = self.queue(None, oneshot::channel().0);
+        }
+        true
     }
 
     /// Send `frame` and wait for the `accepted` or `error` with `msg_id`.
@@ -1444,10 +1565,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// # Errors
     ///
     /// [`RelayError::NotConnected`] if the link is down, drops, or the frame
-    /// isn't written and answered within [`REQUEST_TIMEOUT`] of the call
-    /// (send the same frame again); [`RelayError::Pending`] if a request with
-    /// this `msg_id` is already waiting (nothing is written; wait for that
-    /// one); [`RelayError::Refused`] for an `error` answer.
+    /// isn't written and answered within [`REQUEST_TIMEOUT`] of the call, or
+    /// longer while it may still be on its way (send the same frame again);
+    /// [`RelayError::Pending`] if a request with this `msg_id` is already
+    /// waiting (nothing is written; wait for that one);
+    /// [`RelayError::Refused`] for an `error` answer.
     pub async fn request(
         &self,
         frame: &Value,
@@ -1482,18 +1604,29 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             msg_id,
             request,
         };
-        let exchange = async {
-            self.write(frame).await?;
+        let down = || RelayError::NotConnected("relay link is down".into());
+        let (written, done) = oneshot::channel();
+        let until = self.queue(Some(frame.to_string()), written)? + ON_ITS_WAY;
+        let pings = OnceLock::new();
+        let mut exchange = std::pin::pin!(async {
+            let _ = pings.set(done.await.unwrap_or_else(|_| Err(down()))?);
             on_sent();
-            answer
-                .await
-                .unwrap_or_else(|_| Err(RelayError::NotConnected("relay link is down".into())))
-        };
-        // One deadline for the write and the answer together.
-        let result = tokio::select! {
-            got = exchange => got,
-            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
-                Err(RelayError::NotConnected("no reply from relay".into()))
+            answer.await.unwrap_or_else(|_| Err(down()))
+        });
+        // One deadline for the write and the answer together, and then a look
+        // now and then for as long as the frame may be on its way.
+        let mut wait = REQUEST_TIMEOUT;
+        let mut arrived = false;
+        let result = loop {
+            tokio::select! {
+                biased; // an answer that is there counts
+                got = &mut exchange => break got,
+                () = after(self.timer.as_ref(), self.clock.as_ref(), wait) => {
+                    if !self.on_its_way(pings.get().copied(), until, &mut arrived) {
+                        break Err(RelayError::NotConnected("no reply from relay".into()));
+                    }
+                    wait = if arrived { Duration::ZERO } else { LOOK_FOR_ARRIVAL };
+                }
             }
         };
         drop(registered);

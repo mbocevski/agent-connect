@@ -62,13 +62,35 @@ async fn a_pong_and_part_of_a_message_show_in_the_traffic() {
     let written = traffic.written();
     conn.ping().await.unwrap();
     assert!(traffic.written() > written);
-    let mut ping = [0u8; 2];
+    let mut ping = [0u8; 14];
     server.read_exact(&mut ping).await.unwrap();
-    // FIN and opcode 9, masked, with no payload; then its four-byte mask.
-    assert_eq!(ping, [0x89, 0x80]);
-    server.read_u32().await.unwrap();
-    server.write_all(&[0x8a, 0]).await.unwrap();
-    arrive!(2);
+    // FIN and opcode 9, masked, with eight bytes; its four-byte mask; and
+    // under that the ping's number, which the answer brings back.
+    assert_eq!(ping[..2], [0x89, 0x88]);
+    let number: Vec<u8> = (6..14).map(|i| ping[i] ^ ping[2 + (i - 6) % 4]).collect();
+    assert_eq!(number, 1u64.to_be_bytes());
+    assert_eq!((traffic.pings(), traffic.answered()), (1, 0));
+    // One for a ping that wasn't sent, or that holds something else, is a
+    // sign of life and answers nothing.
+    let mut unasked = vec![0x8a, 8];
+    unasked.extend(2u64.to_be_bytes());
+    unasked.extend([0x8a, 1, 1]);
+    server.write_all(&unasked).await.unwrap();
+    arrive!(13);
+    assert_eq!(traffic.answered(), 0);
+    let mut pong = vec![0x8a, 8];
+    pong.extend(&number);
+    server.write_all(&pong).await.unwrap();
+    arrive!(10);
+    tokio::select! {
+        got = conn.recv() => panic!("a whole frame: {got:?}"),
+        () = async {
+            while traffic.answered() == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert_eq!(traffic.answered(), 1);
 
     // A text frame of five bytes, in two parts.
     server.write_all(&[0x81, 5, b'h', b'e']).await.unwrap();

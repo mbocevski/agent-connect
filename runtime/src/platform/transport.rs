@@ -251,6 +251,8 @@ pub struct Traffic(Arc<Moved>);
 struct Moved {
     received: AtomicU64,
     written: AtomicU64,
+    pings: AtomicU64,
+    answered: AtomicU64,
     whole_frames: bool,
 }
 
@@ -293,6 +295,32 @@ impl Traffic {
     pub fn add_written(&self, bytes: usize) {
         self.0.written.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+
+    /// Pings sent so far ([`Connection::ping`]).
+    #[must_use]
+    pub fn pings(&self) -> u64 {
+        self.0.pings.load(Ordering::Relaxed)
+    }
+
+    /// One more ping is sent; its number is [`Self::pings`] from now on.
+    pub fn add_ping(&self) {
+        self.0.pings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The last ping known to be answered, 0 for none. A connection keeps the
+    /// order, so whatever was sent before that ping has arrived.
+    #[must_use]
+    pub fn answered(&self) -> u64 {
+        self.0.answered.load(Ordering::Relaxed)
+    }
+
+    /// Ping `number` was answered, and with it every earlier one. One that
+    /// wasn't sent counts for nothing.
+    pub fn answered_up_to(&self, number: u64) {
+        if number <= self.pings() {
+            self.0.answered.fetch_max(number, Ordering::Relaxed);
+        }
+    }
 }
 
 /// An open WebSocket: text frames each way.
@@ -322,7 +350,9 @@ pub trait Connection: Send {
     /// Ask the relay for a sign of life: a WebSocket ping, which the other
     /// side must answer (RFC 6455 §5.5.2), or where the host can't send one
     /// the frame `ping` (SPEC §8.2, [`crate::relay::PING_FRAME`]). The link
-    /// reads the answer from [`Connection::traffic`] only.
+    /// reads the answer from [`Connection::traffic`] only, which counts the
+    /// pings ([`Traffic::add_ping`]) and, where the host reads the answers,
+    /// those too ([`Traffic::answered_up_to`]).
     ///
     /// # Errors
     ///
@@ -464,6 +494,7 @@ impl Connection for MemoryConnection {
     }
 
     fn ping(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.traffic.add_ping();
         let sent = self
             .pings
             .send(())

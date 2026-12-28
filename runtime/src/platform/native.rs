@@ -336,7 +336,10 @@ where
 }
 
 /// Cancel-safe: `next` takes nothing from the stream until it yields.
-async fn recv<S>(ws: &mut WebSocketStream<S>) -> Result<Option<String>, TransportError>
+async fn recv<S>(
+    ws: &mut WebSocketStream<S>,
+    traffic: &Traffic,
+) -> Result<Option<String>, TransportError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -344,6 +347,12 @@ where
         match ws.next().await {
             None | Some(Ok(Message::Close(_))) => return Ok(None),
             Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+            // It holds what the ping held: the ping's number.
+            Some(Ok(Message::Pong(number))) => {
+                if let Ok(number) = <[u8; 8]>::try_from(number.as_ref()) {
+                    traffic.answered_up_to(u64::from_be_bytes(number));
+                }
+            }
             // Pings are answered by the library; the relay sends no
             // binary frames (SPEC §8.2).
             Some(Ok(_)) => {}
@@ -360,8 +369,8 @@ impl Connection for NativeConnection {
     /// Cancel-safe: `next` takes nothing from the stream until it yields.
     async fn recv(&mut self) -> Result<Option<String>, TransportError> {
         match &mut self.ws {
-            Ws::Direct(ws) => recv(ws).await,
-            Ws::Proxied(ws) => recv(ws).await,
+            Ws::Direct(ws) => recv(ws, &self.traffic).await,
+            Ws::Proxied(ws) => recv(ws, &self.traffic).await,
         }
     }
 
@@ -370,7 +379,10 @@ impl Connection for NativeConnection {
     }
 
     async fn ping(&mut self) -> Result<(), TransportError> {
-        self.write(Message::Ping(Bytes::new())).await
+        self.traffic.add_ping();
+        let number = self.traffic.pings().to_be_bytes();
+        self.write(Message::Ping(Bytes::copy_from_slice(&number)))
+            .await
     }
 }
 

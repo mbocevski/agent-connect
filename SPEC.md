@@ -1725,6 +1725,15 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    `rate_limited` with the detail `frame rate exceeded` or `send rate
    exceeded` means the frame was refused before it was processed, so a
    client MAY send it again later, a `knock` included (§8.3).
+   **A frame still on its way.** A client that has no answer to a frame SHOULD
+   NOT send it again on the same connection while the first one may still be on
+   its way: on a slow line the copies would hold up everything behind them. The
+   relay MUST process the frames of a connection in order. So the answer to a
+   ping that the client sent after the frame shows that the frame has arrived.
+   In this implementation the client asks after 30 s. It gives the frame up
+   when that answer is there and the frame's own isn't, and in any case 30 s
+   after the frame should have arrived at 4 KiB/s. A page can't ask a relay
+   that doesn't name `ping`, and gives the frame up after 30 s.
 
 5. **Blocks.** The operator MAY block a mailbox or a range of source
    addresses, for a time or for good. The upgrade of a blocked address is
