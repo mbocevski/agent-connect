@@ -31,12 +31,29 @@ const FILES = [
   "NOTICE",
   "README.md",
   "THIRD-PARTY-LICENCES.txt",
+  "dist/clicks.d.ts",
+  "dist/clicks.js",
+  "dist/emoji.d.ts",
+  "dist/emoji.js",
+  "dist/errors.d.ts",
+  "dist/errors.js",
+  "dist/groups.d.ts",
+  "dist/groups.js",
   "dist/index.d.ts",
   "dist/index.js",
+  "dist/messages.d.ts",
+  "dist/messages.js",
+  "dist/person.d.ts",
+  "dist/person.js",
   "dist/routes.gen.d.ts",
   "dist/routes.gen.js",
+  "dist/runtime/calls.js",
   "dist/runtime/supervisor.js",
   "dist/runtime/worker.js",
+  "dist/texts.d.ts",
+  "dist/texts.js",
+  "dist/types.d.ts",
+  "dist/types.js",
   "dist/wasm/agentconnect_runtime_wasm.js",
   "dist/wasm/agentconnect_runtime_wasm_bg.wasm",
   "dist/wasm/snippets/agentconnect-runtime-wasm/js/keystore.js",
@@ -69,19 +86,26 @@ test("an application can import the package and its worker, nothing else", () =>
   assert.ok(!JSON.stringify(manifest.exports).includes("wasm"));
 });
 
-// The names that an application gets from each of the two.
-const NAMES = { "dist/index.js": [], "dist/worker.js": [] };
+test("the package exports the listed names and no others", async () => {
+  assert.deepEqual(Object.keys(await import(`${root}/dist/index.js`)).sort(), ["AgentConnectError", "openMember"]);
+});
 
-for (const [file, names] of Object.entries(NAMES)) {
-  test(`${file} exports the listed names and no others`, async () => {
-    assert.deepEqual(Object.keys(await import(`${root}/${file}`)).sort(), names);
-  });
-}
+// It can't be loaded here: it starts at once, and only in a worker.
+test("its worker exports nothing", () => {
+  assert.match(text("dist/worker.d.ts"), /^export \{\};\s*$/);
+});
 
-test("the types that an application sees show nothing of the bindings", () => {
-  for (const file of ["dist/index.d.ts", "dist/worker.d.ts"]) {
-    assert.doesNotMatch(text(file), /["'][^"']*\/wasm\//, file);
+// The types of the runtime's scripts aren't in the package, and an application
+// isn't to depend on those of its routes.
+test("the types that an application sees need only those written for it", () => {
+  const needed = new Set(["index", "worker"]);
+  for (const name of needed) {
+    for (const [, from] of text(`dist/${name}.d.ts`).matchAll(/(?:\bfrom|\bimport\s*\(?)\s*["']([^"']+)["']/g)) {
+      assert.match(from, /^\.\/\w+\.js$/, name);
+      needed.add(from.slice(2, -3));
+    }
   }
+  assert.deepEqual([...needed].sort(), ["errors", "index", "types", "worker"]);
 });
 
 test("it is private and depends on nothing at run time", () => {

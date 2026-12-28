@@ -1,11 +1,11 @@
-// The type definitions written by hand for the runtime's two scripts name
+// The type definitions written by hand for the runtime's scripts name
 // what those scripts have.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-for (const name of ["supervisor", "worker"]) {
+for (const name of ["calls", "supervisor", "worker"]) {
   test(`${name}.d.ts names what ${name}.js exports`, async () => {
     const real = Object.keys(await import(`../../../runtime-wasm/js/${name}.js`)).sort();
     const types = readFileSync(new URL(`../src/runtime/${name}.d.ts`, import.meta.url), "utf8");

@@ -1,0 +1,81 @@
+// What the person reads about comparisons and in their notices. The runtime's
+// own texts hold names that others chose, so none of them comes here.
+
+/** While a comparison goes on, and about a code. */
+export const HELP = {
+  waiting: "Waiting for the other person. They have to start the comparison on their side too.",
+  unpaired:
+    "The other side hasn't answered for a minute. Ask the other person, on a call or in person, whether they have started it. If they have, somebody may be in the middle: treat that as different codes.",
+  told: "The other person has started it too, but the two sides don't find each other. If that stays so, treat it as different codes.",
+  exchanging: "Both have started. The code comes in a moment.",
+  code: "Ask the other person two things, on a call or in person: do they see the same code, and do they see the same two labels the other way round?",
+  late: "The time to answer for this code is over. That is no sign of an attack: compare again.",
+  gone: "This comparison is gone, since the member started anew. That is no sign of an attack: compare again.",
+  warning:
+    "This comparison ended in the way it ends when somebody in the middle can't win. A lost message or an ordinary change to the group can cause it too. Ask the other person: if they saw a code, treat it as different codes. Otherwise compare again.",
+  never:
+    "The two sides never found each other. If the other person had started it too, somebody may be in the middle: treat that as different codes. Otherwise compare again.",
+} as const;
+
+const ENDED: Readonly<Record<string, string>> = {
+  cancelled: "You gave this comparison up. Nobody is confirmed.",
+  mismatch: "You said that the codes differ.",
+  group_gone: "This member isn't in the group any more.",
+  peer_cancelled: "The other person gave the comparison up. Nobody is confirmed: compare again.",
+  peer_restarted: "The other side started anew. Nobody is confirmed: compare again.",
+  epoch_changed: "The group changed meanwhile. Nobody is confirmed: compare again.",
+};
+
+/** Why a comparison ended without a warning. */
+export const ended = (reason: string | null): string =>
+  (reason !== null && Object.hasOwn(ENDED, reason) && ENDED[reason]) || "This comparison came to no end. Nobody is confirmed: compare again.";
+
+const KINDS: Readonly<Record<string, string>> = {
+  adapter_available: "The app takes this group's messages again.",
+  adapter_unavailable: "Nothing takes this group's messages now. They wait here. Reload the page.",
+  beacon_clock_ahead: "A member's clock is ahead, so what they say about how new the group is doesn't count. They should set their clock.",
+  change_waiting: "A change to the group has waited for more than ten minutes, and messages may wait behind it. Check the connection. It goes on by itself.",
+  clock_differs: "This device's clock and the relay's differ by more than five minutes. Set this device's clock, or messages may be refused.",
+  close_requested: "The group's owner asks everyone to leave. Decide whether you leave or stay.",
+  delivery_resumed: "The messages that waited in this group are through.",
+  delivery_stalled: "Too many messages of this group wait for the app. Newer ones wait at the relay until it has handled some.",
+  devices_unverified: "Somebody was removed from the group, so devices that they let in don't count as confirmed any more. Compare codes with them again.",
+  group_rejoined: "This member joined the group anew. Nobody in it is confirmed any more: compare codes again.",
+  held_dropped: "Messages that waited for approval were dropped: there were too many, or their sender's device is gone from the group.",
+  held_expired: "A message waited for approval for too long and was dropped.",
+  held_set_aside: "A message that waited for approval can't be read any more. It is never delivered.",
+  member_silent: "A device that was let into the group has sent nothing for a day. Ask its person whether it works.",
+  message_failed: "A message couldn't be handled and is lost. Ask its sender to send it again.",
+  message_held: "A message is held back until a person approves it. This app can't do that.",
+  mismatch_leave: "Leaving the group after different codes has ended.",
+  owner_succeeded: "The group's admins chose a new owner.",
+  queue_unserved: "Messages wait, and nothing has taken them for a while. Reload the page.",
+  removal_failed: "Somebody was to be removed from the group, and that didn't work. They may still read what is sent.",
+  repeated_violations: "A member broke the group's rules again and again. What they sent was dropped. Tell the group's owner.",
+  sas_aborted: "A comparison of codes ended without a result. Nobody is confirmed.",
+  sas_code: "The code of a comparison is there.",
+  sas_paired: "Both sides of a comparison have started.",
+  sas_requested: "A member wants to compare codes with you. Talk to them on a call or in person, then start it here too.",
+  sas_stopped: "Comparisons with a member ended twice without a code. If they saw a code, or no comparison comes to an end, treat it as different codes and leave the group. Otherwise you can compare again.",
+  sas_unpaired: "A comparison has waited for a minute. Ask the other person whether they have started it. If they have, treat it as different codes.",
+  succession_vote: "An admin voted for a new owner of the group.",
+  succession_vote_void: "A vote for a new owner doesn't count any more, since the owner is active again.",
+  verifications_reset: "Nobody counts as confirmed any more, since codes are compared in another way now. Compare again.",
+};
+
+const LEFT: Readonly<Record<string, string>> = {
+  through: "The group has removed this member, as you asked when the codes differed.",
+  timed_out: "The codes differed, and nobody in the group completed your leaving within a day. Others may still list you: tell the owner, on a call or in person.",
+  cannot_follow: "The codes differed, and this member can't follow the group any more to leave it. Others may still list you: tell the owner, on a call or in person.",
+  no_owner: "The codes differed, and the group has no owner any more. Its members have to make it anew.",
+};
+
+/** The kinds that have a text of their own. */
+export const NOTICES: readonly string[] = Object.keys(KINDS);
+
+export function notice(kind: string, data: Readonly<Record<string, unknown>>): string {
+  const outcome = data["outcome"];
+  if (kind === "mismatch_leave" && typeof outcome === "string" && Object.hasOwn(LEFT, outcome)) return LEFT[outcome] as string;
+  if (Object.hasOwn(KINDS, kind)) return KINDS[kind] as string;
+  return "Something happened that this version of the app has no text for.";
+}

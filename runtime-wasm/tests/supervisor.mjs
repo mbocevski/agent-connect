@@ -194,15 +194,18 @@ for (const answers of [true, false]) {
   const { supervisor, workers, next, timers } = made({ hangs: true });
   await workers[0].say("ready");
   supervisor.restart();
-  supervisor.stop();
+  let gone = false;
+  supervisor.stop().then(() => (gone = true));
+  await settled();
+  assert.ok(!gone);
   await next();
-  assert.deepEqual([workers[0].ended, workers.length, timers.length], [true, 1, 0]);
+  assert.deepEqual([workers[0].ended, workers.length, timers.length, gone], [true, 1, 0, true]);
   const broken = made({ hangs: true });
   await broken.workers[0].say("ready");
   await broken.workers[0].say("ended", "panicked");
   assert.deepEqual([broken.workers[0].asked, broken.workers[0].ended], [true, false]);
   const early = made({ hangs: true });
-  early.supervisor.stop();
+  await early.supervisor.stop();
   assert.deepEqual([early.workers[0].asked, early.workers[0].ended], [false, true]);
 }
 // The wait before another try can be over before the old worker is.

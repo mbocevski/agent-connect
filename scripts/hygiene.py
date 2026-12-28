@@ -40,6 +40,8 @@ ALLOWED_PHRASES: tuple[str, ...] = (
     # implements a trait, and a container manager restarting a service.
     "an implementer reports",
     "an orchestrator would then restart",
+    # Its row in the table of the 64 emoji of a short code (sdk/web/src/emoji.ts).
+    '["\U0001f916", "Robot"]',
 )
 
 # The GitHub login of Dependabot as the API reports it (`dependabot[bot]`) and as
