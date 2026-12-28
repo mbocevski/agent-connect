@@ -8,6 +8,7 @@ use agentconnect_core::{
 
 use super::*;
 use crate::journal::step;
+use crate::node::api::Caller;
 use crate::platform::Action;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time
@@ -569,4 +570,121 @@ async fn what_the_group_sent_is_held_while_it_can_answer() {
     w.node.hold(&w.group, &message, false);
     w.node.clear_parked();
     assert_eq!(held(&w), Vec::<String>::new());
+}
+
+impl Trip {
+    /// The person leaves the group.
+    fn leaves(&self) {
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = Caller::Human(proof.admit("human token").unwrap());
+        self.node.leave(&human, &self.group).unwrap();
+    }
+
+    fn agent_is_out(&self) -> bool {
+        let out =
+            |tx: &mut dyn crate::platform::Tx| crate::store::leaves::agent_is_out(tx, &self.group);
+        self.node.tx(out).unwrap()
+    }
+}
+
+const PROPOSALS: &str =
+    "SELECT payload FROM outbox WHERE kind = 'proposal' AND state = 'queued' ORDER BY seq";
+
+/// The person left the group, before or after the node fell out. The return,
+/// which comes by itself, doesn't bring their agent back in: the leave is
+/// proposed again.
+#[tokio::test]
+async fn a_leave_goes_on_after_the_return() {
+    for (first, proposed) in [(true, false), (true, true), (false, false)] {
+        let mut w = trip();
+        write(&w.node, "DELETE FROM outbox");
+        if first {
+            w.leaves();
+        }
+        if proposed {
+            // Sent in an epoch that is over by now.
+            write(&w.node, "UPDATE outbox SET state = 'done'");
+        }
+        w.missed();
+        let asked = w.asks();
+        if !first {
+            w.leaves();
+        }
+        let welcome = w.answer(&asked);
+        w.clock.advance(Duration::from_hours(1));
+        w.node.on_welcome_env(&welcome).unwrap();
+        let what = format!("before: {first}, proposed: {proposed}");
+        assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
+        assert!(w.agent_is_out(), "{what}");
+        assert_eq!(w.texts(PROPOSALS), ["{}"], "{what}");
+        assert_eq!(w.texts(RENEWS), Vec::<String>::new(), "{what}");
+        let since = "SELECT value FROM kv WHERE key LIKE 'leaving_since/%'";
+        assert_eq!(w.texts(since), [w.node.now_secs().to_string()], "{what}");
+    }
+}
+
+/// What else the person decided, or is still asked, isn't undone either.
+#[tokio::test]
+async fn a_return_undoes_nothing_that_the_person_decided() {
+    let mut w = trip();
+    let group = w.group.clone();
+    let kept = [
+        format!("close_pending/{group}"),
+        format!("loop_paused/{group}"),
+        format!("trigger_hop/{group}"),
+    ];
+    for key in &kept {
+        write(
+            &w.node,
+            &format!("INSERT INTO kv (key, value) VALUES ('{key}', '1')"),
+        );
+    }
+    let settings = r#"{"require_approval": "all"}"#;
+    write(
+        &w.node,
+        &format!("INSERT INTO group_safety VALUES ('{group}', '{settings}')"),
+    );
+    write(&w.node, "UPDATE groups SET hidden = 1");
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    w.is_back();
+    assert_eq!(w.texts("SELECT settings FROM group_safety"), [settings]);
+    assert_eq!(w.texts("SELECT hidden FROM groups"), ["1"]);
+    for key in kept {
+        let value = w.texts(&format!("SELECT value FROM kv WHERE key = '{key}'"));
+        assert_eq!(value, ["1"], "{key}");
+    }
+}
+
+/// A group that this instance left isn't joined again, whether it ended before
+/// the Welcome came or after the core joined by it.
+#[tokio::test]
+async fn a_group_that_ended_isnt_brought_back() {
+    for cut_off in [false, true] {
+        let mut w = trip();
+        w.missed();
+        let asked = w.asks();
+        let welcome = w.answer(&asked);
+        if cut_off {
+            let points = w.node.failpoints_for_tests();
+            points.arm("welcome.in_tx", Action::Error, 1).unwrap();
+            w.node.on_welcome_env(&welcome).unwrap_err();
+        }
+        write(&w.node, "UPDATE groups SET status = 'left'");
+        if cut_off {
+            for entry in w.node.journal_pending().unwrap() {
+                let step = step(&entry.key, &entry.context, entry.welcome);
+                w.node.finish_entry(&entry, step).await.unwrap();
+            }
+        } else {
+            let ct = b64_decode(welcome["ct"].as_str().unwrap(), "ct").unwrap();
+            assert_eq!(w.node.welcome_back(&welcome, &ct).unwrap(), None);
+        }
+        assert_eq!(w.texts("SELECT status FROM groups"), ["left"], "{cut_off}");
+        assert_eq!(w.node.journal_pending().unwrap().len(), 0, "{cut_off}");
+        let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
+        assert_eq!(w.texts(gaps), ["0"], "{cut_off}");
+    }
 }

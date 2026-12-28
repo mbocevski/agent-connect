@@ -224,6 +224,13 @@ impl<T: Transport + 'static, M: Timer + 'static> NodeJoinTx<'_, '_, T, M> {
         })
     }
 
+    /// [`rejoin::leave_again`], in this transaction.
+    pub(super) fn leave_again(&self, group_id: &str) -> Result<bool, Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::leave_again(host, group_id))
+        })
+    }
+
     /// A groups' step, each ready at once, run to its end.
     fn groups<R>(
         &self,

@@ -740,8 +740,15 @@ is possible 24 hours after the last one, or at once when the human asks for it.
   a view that is out of date.
 - **Missed messages** are lost. The human and the agent get `application_gap`.
 - **Messages behind the Welcome** wait for it, as in a rejoin (SPEC §6.3).
+- **What the human decided** stays, as the return comes by itself: the group's
+  safety settings, a loop-guard pause, whether the group is hidden from the
+  agent, and an owner's close that waits for their answer. A leave under way
+  goes on: the instance proposes it again, and its time counts from the return.
 - **Everything else** the instance recorded about the group is replaced as in
   a rejoin: open invites, introductions, short-code runs, connections.
+- **A request that the relay refuses** with `not_member` or `unknown_group`: the
+  messages stop waiting and fail with `out_of_sync`. The instance goes on
+  asking, since the relay may be wrong.
 
 ### What the humans see
 

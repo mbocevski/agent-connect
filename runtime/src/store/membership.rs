@@ -41,6 +41,24 @@ pub const GROUP_KEYS: [&str; 22] = [
     "changes-unseen",
 ];
 
+/// Those of [`GROUP_KEYS`] that a return by re-sync keeps, as it does the
+/// table [`SAFETY`]: what the human decided, or is still asked. A return comes
+/// by itself, at a time that a member or the relay can choose, so it undoes
+/// none of that.
+const KEPT_ON_RETURN: [&str; 8] = [
+    "close_pending",
+    "trigger_msg",
+    "trigger_hop",
+    "trigger_from",
+    "loop_paused",
+    "leaving",
+    "leaving_since",
+    "leave_blocked",
+];
+
+/// The table of a group's safety settings.
+const SAFETY: &str = "group_safety";
+
 /// The `kv` key, with the group and the identity, of the last message (its
 /// `inbox.seq`) that a member had sent before it returned to the group, if one
 /// still waited here then.
@@ -75,7 +93,7 @@ const GROUP_TABLES: [&str; 20] = [
     "members",
     "admissions",
     "agent_cards",
-    "group_safety",
+    SAFETY,
     "task_decisions",
     "listed_peers",
     "floor_state",
@@ -302,11 +320,13 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
 pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         super::admissions::drop_confirmed(tx, group_id)?;
-        delete_for_return(tx, group_id)
+        delete_but(tx, group_id, &[], &[])
     })
 }
 
-/// [`delete_data`] for a return by re-sync: who let whom in before it stays
+/// [`delete_data`] for a return by re-sync. What the human decided stays: the
+/// safety settings, a loop-guard pause, a leave under way, and an owner's close
+/// that waits for their answer. So does who let whom in before it
 /// ([`super::admissions::keep_confirmed`]), as it says whose word confirms the
 /// group.
 ///
@@ -314,12 +334,22 @@ pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> 
 ///
 /// [`StorageError::Backend`].
 pub fn delete_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    delete_but(tx, group_id, &[SAFETY], &KEPT_ON_RETURN)
+}
+
+/// [`delete_data`] without the rows of `tables` and the keys `keys`.
+fn delete_but(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    tables: &[&str],
+    keys: &[&str],
+) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         tx.execute(
             "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",
             &[t(group_id)],
         )?;
-        for table in GROUP_TABLES {
+        for table in GROUP_TABLES.iter().filter(|t| !tables.contains(t)) {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE group_id = ?"),
                 &[t(group_id)],
@@ -360,7 +390,8 @@ pub fn delete_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageE
             &[t(group_id)],
         )?;
         tx.execute("DELETE FROM joins WHERE group_id = ?", &[t(group_id)])?;
-        delete_keys(tx, group_id, &GROUP_KEYS)
+        let gone = GROUP_KEYS.iter().filter(|k| !keys.contains(k)).copied();
+        delete_keys(tx, group_id, &gone.collect::<Vec<_>>())
     })
 }
 

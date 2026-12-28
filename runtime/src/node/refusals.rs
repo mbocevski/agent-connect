@@ -60,7 +60,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         t.stored(|tx| crate::store::outbox::end_refused(tx, group_id, None))?;
         // Messages that waited for a commit fail now.
         t.wake_outbox();
-        t.node.wake_asking();
+        t.node.wake_asking(group_id);
         let mut fields = vec![("reason".to_owned(), Json::String(reason.to_owned()))];
         fields.extend(data);
         t.emit(Some(group_id), "out_of_sync", cause, &Json::Object(fields))

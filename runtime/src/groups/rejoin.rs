@@ -140,6 +140,11 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
 /// but the messages that wait to be sent stay queued, to be sealed for the
 /// group as it is now. One of a short-code run fails: the run is over.
 ///
+/// A rejoin is the human's: they accept an invite. This comes by itself, so
+/// what they decided stays as well: the safety settings and the counts for them,
+/// a loop-guard pause, whether the group is hidden from the agent, an owner's
+/// close that waits for them, and a leave under way ([`leave_again`]).
+///
 /// # Errors
 ///
 /// As [`rejoined`].
@@ -194,8 +199,12 @@ async fn replaced<H: RejoinHost + ?Sized>(
     }
     host.forget_introductions(group_id)?;
     host.kv_delete(&roster_key)?;
-    for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
-        host.kv_delete(&format!("{key}/{group_id}"))?;
+    if !returned {
+        for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
+            host.kv_delete(&format!("{key}/{group_id}"))?;
+        }
+        host.update_group(group_id, &[("hidden", Json::Bool(false))])?;
+        host.forget_safety_later(group_id);
     }
     close_invites(host, group_id, false)?;
     let epoch = host.epoch(group_id)?;
@@ -211,7 +220,6 @@ async fn replaced<H: RejoinHost + ?Sized>(
             ("epoch", Json::Number(epoch.into())),
             ("last_own_commit_at", Json::Number(host.now().into())),
             ("msgs_since_commit", Json::Number(0.into())),
-            ("hidden", Json::Bool(false)),
         ],
     )?;
     for row in host.outbox()? {
@@ -224,12 +232,32 @@ async fn replaced<H: RejoinHost + ?Sized>(
         }
     }
     host.sas_state_ended(group_id)?;
-    host.forget_safety_later(group_id);
     Ok(Before {
         owner,
         members,
         known,
     })
+}
+
+/// After [`returned`], once the group is read again from the core: a leave of
+/// the human's that was under way goes on in the group as it is now. The time
+/// it is given counts from here, as nobody could commit it before. Whether
+/// there is one.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub async fn leave_again<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<bool, GroupError> {
+    if !super::leaving(host, group_id)? {
+        return Ok(false);
+    }
+    let since = host.now().to_string();
+    host.kv_set(&format!("leaving_since/{group_id}"), &since)?;
+    super::propose_again(host, group_id).await?;
+    Ok(true)
 }
 
 /// [`rejoined`] for a rejoin whose bookkeeping failed for good: only what

@@ -29,7 +29,7 @@ use crate::relay::Feature;
 use crate::resync::{self, LIFETIME_SECS, Step};
 use crate::send::Stop;
 use crate::store::resyncs::{self, Live};
-use crate::store::{groups, outbox};
+use crate::store::{GroupRow, groups, outbox};
 
 /// How long until a commit that may be under way is looked at again.
 const COMMIT_SECS: i64 = 60;
@@ -44,30 +44,68 @@ enum Found {
     Wait(i64),
 }
 
+/// What became of a request that was sent.
+enum Sent {
+    /// The relay passes it on.
+    Taken,
+    /// Refused for good. That counts as sent: the same bytes would be refused
+    /// again at once, and by the next time the group may have moved on.
+    Refused,
+    /// Refused, as this instance isn't in the group, or there is none: an
+    /// invite is needed.
+    NoMember,
+    /// It is tried again soon.
+    NotNow,
+}
+
+/// The codes of [`Sent::NoMember`].
+const NO_MEMBER: [&str; 2] = ["not_member", "unknown_group"];
+
+/// Whether this instance is in the group and out of sync with it. Only then
+/// is there a way back to ask for, and to take.
+pub(super) fn fell_out(group: &GroupRow) -> bool {
+    group.status == "active" && group.out_of_sync
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Wake the worker once the transaction open on this thread commits, or
-    /// now if none is: a look before that wouldn't find the group.
-    pub(super) fn wake_asking(&self) {
-        super::lock(&self.unanswerable).clear();
+    /// Something about `group_id` changed. Wake the worker once the transaction
+    /// open on this thread commits, or now if none is: a look before that
+    /// wouldn't find the group.
+    pub(super) fn wake_asking(&self, group_id: &str) {
+        super::lock(&self.unanswerable).remove(group_id);
         let wake = Arc::clone(&self.ask_wake);
         after_commit::after_commit(Box::new(move || wake.notify_one()));
     }
 
     /// Whether this instance may still come back into `group_id`, which it is
     /// out of sync with: a request can be answered, or one will be made. Its
-    /// messages wait for that. While the store can't say, they do too.
+    /// messages wait for that. While the store can't say, they do too. Not once
+    /// the last try showed that nobody will answer.
     pub(super) fn may_return(&self, group_id: &str) -> bool {
+        if super::lock(&self.unanswerable).contains(group_id) {
+            return false;
+        }
         let now = self.now_secs();
         let live = self.tx(|tx| resyncs::live_groups(tx, now));
         live.map_or(true, |live| live.iter().any(|g| g == group_id))
-            || self.link.supports(Feature::ResyncRequest)
-                && self.keeps_a_way_back()
-                && !super::lock(&self.unanswerable).contains(group_id)
+            || self.link.supports(Feature::ResyncRequest) && self.keeps_a_way_back()
+    }
+
+    /// Nobody will answer for `group_id`, as far as this node can tell: the
+    /// messages that waited for it fail now.
+    fn give_up_waiting(&self, group_id: &str) {
+        super::lock(&self.unanswerable).insert(group_id.to_owned());
+        self.wake_outbox();
     }
 
     /// **Tests only**: this node asks its groups for a way back, as no release
     /// does yet: its leaves list `ac_resync`, and it keeps the keys that a
     /// return needs. For a node that isn't started, at every start.
+    ///
+    /// No release may do this before a node that came back holds back its
+    /// agent's messages and its person's changes until other members confirmed
+    /// the group (ADR-014, "Until the group is confirmed"): a member that works
+    /// with the relay could lead it into a group of its own.
     ///
     /// # Errors
     ///
@@ -119,7 +157,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             resyncs::put(tx, group_id, &kept)
         });
         match noted {
-            Ok(()) => self.wake_asking(),
+            Ok(()) => self.wake_asking(group_id),
             // It is held unacked, so the relay delivers it again.
             Err(failure) => tracing::warn!(reason = ?failure.kind, "resync_replaced_not_noted"),
         }
@@ -184,7 +222,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let mut due: Option<f64> = None;
         let mut held_up = false;
         for group in self.tx(|tx| groups::all(tx))? {
-            if group.status != "active" || !group.out_of_sync {
+            if !fell_out(&group) {
                 continue;
             }
             let id = group.group_id.as_str();
@@ -225,8 +263,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Found::Wait(at) => return Ok(Some(at)),
             Found::Send(live) => live,
         };
-        if !self.send_ask(group_id, &live).await {
-            return Ok(None);
+        match self.send_ask(group_id, &live).await {
+            Sent::NotNow => return Ok(None),
+            Sent::Refused => {}
+            Sent::Taken => {
+                super::lock(&self.unanswerable).remove(group_id);
+            }
+            // The relay may be wrong, so it is asked again as often as ever.
+            Sent::NoMember => self.give_up_waiting(group_id),
         }
         let now = self.now_secs();
         self.tx(|tx| {
@@ -251,6 +295,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let now = self.now_secs();
         let databases = self.databases().ok_or_else(stopped)?;
         self.tx(|tx| {
+            if !groups::get(tx, group_id)?.is_some_and(|g| fell_out(&g)) {
+                // It ended since it was listed, or is in step again.
+                return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
+            }
             let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
             // One that can't be answered any more isn't sent again.
             let live = kept.live.clone().filter(|l| l.expires_at > now);
@@ -284,9 +332,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         error = why.kind().as_str(),
                         "resync_not_possible"
                     );
-                    super::lock(&self.unanswerable).insert(group_id.to_owned());
-                    // The messages that waited for it fail now.
-                    self.wake_outbox();
+                    self.give_up_waiting(group_id);
                     return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
                 }
             };
@@ -297,12 +343,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
-    /// Send the request under a new `msg_id`; whether the relay answered for
-    /// good. A final refusal counts as sent: the same bytes would be refused
-    /// again at once, and by the next time the group may have moved on.
-    async fn send_ask(&self, group_id: &str, live: &Live) -> bool {
+    /// Send the request under a new `msg_id`, and what the relay says of it.
+    async fn send_ask(&self, group_id: &str, live: &Live) -> Sent {
         let Some(msg_id) = self.try_new_msg_id() else {
-            return false; // no randomness now
+            return Sent::NotNow; // no randomness now
         };
         let env = json_object! {
             "v": 0_i64,
@@ -315,8 +359,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let frame = json_object! {"t": "send", "env": env};
         match self.outbox_request(&frame, &msg_id).await {
-            Ok(Err(refusal)) => !crate::outbox::retryable(&refusal.code),
-            sent => matches!(sent, Ok(Ok(())) | Err(Stop::Error(_))),
+            Ok(Err(refusal)) if crate::outbox::retryable(&refusal.code) => Sent::NotNow,
+            Ok(Err(refusal)) if NO_MEMBER.contains(&&*refusal.code) => Sent::NoMember,
+            Ok(Err(_)) | Err(Stop::Error(_)) => Sent::Refused,
+            Ok(Ok(())) => Sent::Taken,
+            Err(_) => Sent::NotNow,
         }
     }
 }
@@ -339,7 +386,7 @@ pub(super) fn replaced_in<T: Transport + 'static, M: Timer + 'static>(
     if group.is_some_and(|g| !g.out_of_sync) {
         return Node::mark_out_of_sync(t, group_id, "replaced", None, Vec::new());
     }
-    t.node.wake_asking();
+    t.node.wake_asking(group_id);
     Ok(())
 }
 

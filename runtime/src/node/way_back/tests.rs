@@ -541,3 +541,67 @@ async fn a_request_that_expired_is_made_anew() {
     assert!(sent.is_some());
     assert_ne!(w.live().unwrap().digest, first.digest);
 }
+
+/// Whether the message that waits for the return still does, after the outbox
+/// had its turn.
+async fn still_waits(w: &World) -> bool {
+    let mut worker = std::pin::pin!(w.node.outbox_worker());
+    for _ in 0..50 {
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        tokio::task::yield_now().await;
+    }
+    let state = query(
+        &w.node,
+        "SELECT state FROM outbox ORDER BY seq DESC LIMIT 1",
+    );
+    state == [[SqlValue::Text("queued".into())]]
+}
+
+fn queue_message(w: &World) {
+    let payload = json!({"inner": {"kind": "a2a.message", "body": {}}, "msg_id": "m-1"});
+    let row = format!(
+        "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+         VALUES ('app', '{}', '{payload}', 'queued', 0)",
+        w.group
+    );
+    write(&w.node, &row);
+    w.node.wake_outbox();
+}
+
+/// The relay says that this instance isn't in the group: messages don't wait
+/// for a return that needs an invite. The relay may be wrong, so it is asked
+/// again, and once it takes a request they wait again.
+#[tokio::test]
+async fn messages_fail_once_the_relay_says_that_the_node_is_no_member() {
+    for code in ["not_member", "unknown_group"] {
+        let mut w = world();
+        let mut peer = w.connect(taken()).await;
+        held_since_now(&w.node);
+        w.clock.advance(Duration::from_secs(61));
+        write(&w.node, "DELETE FROM outbox");
+        queue_message(&w);
+        assert!(still_waits(&w).await, "{code}: not asked yet");
+        let (due, _) = w.pass(&mut peer, true, refused(code)).await;
+        assert_eq!(due, Some(6 * HOUR), "{code}");
+        assert!(!still_waits(&w).await, "{code}");
+        w.clock.advance(Duration::from_hours(6));
+        let (_, sent) = w.pass(&mut peer, false, accepted).await;
+        assert!(sent.is_some(), "{code}");
+        queue_message(&w);
+        assert!(still_waits(&w).await, "{code}: it may be answered now");
+    }
+}
+
+/// A group that ended, or is in step again, while the relay was asked for
+/// another one: no request is made for it.
+#[tokio::test]
+async fn a_group_that_ended_meanwhile_isnt_asked() {
+    for change in ["status = 'left'", "out_of_sync = 0"] {
+        let w = world();
+        write(&w.node, &format!("UPDATE groups SET {change}"));
+        let now = w.node.now_secs();
+        let found = w.node.look(&w.group, true).unwrap();
+        assert!(matches!(found, Found::Wait(at) if at > now), "{change}");
+        assert_eq!(w.rows(), 0, "{change}");
+    }
+}

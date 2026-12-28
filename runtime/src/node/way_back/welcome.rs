@@ -23,7 +23,7 @@ use crate::node::joiner::{NodeJoinTx, NodeJoiner};
 use crate::node::tx::InTx;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::receive::gap;
-use crate::store::{admissions, inbox, membership, resyncs};
+use crate::store::{admissions, groups, inbox, membership, resyncs};
 use crate::welcome::{
     GroupMeta, JoinTx as _, JoinerHost as _, LOST_BEFORE, other_rejoins, outdate,
 };
@@ -71,16 +71,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             fields.extend(lost.map(|lost| (LOST_BEFORE.to_owned(), lost)));
         }
         let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
-        let back = {
-            let databases = self.databases().ok_or_else(stopped)?;
+        let databases = self.databases().ok_or_else(stopped)?;
+        // In one transaction, so that the group can't end in between: the core
+        // would hold one again that this instance has left.
+        let back = self.tx(|tx| {
+            if !groups::get(tx, group_id)?.is_some_and(|g| super::fell_out(&g)) {
+                return Ok(Err(CoreError::NotMember));
+            }
             let client = databases
                 .client()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            client
-                .join_resynced(&gid, wrapped, &key, &journal::return_context(&env))
-                .map(drop)
-        };
+            let context = journal::return_context(&env);
+            Ok(client
+                .join_resynced(&gid, wrapped, &key, &context)
+                .map(drop))
+        })?;
         match back {
             Ok(()) => {}
             Err(CoreError::WelcomeAuth | CoreError::NotMember) => return Ok(None),
@@ -145,6 +151,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if t.stored(|tx| inbox::state(tx, sender, msg_id))?.is_some() {
                 return Ok(());
             }
+            let ended = |g: crate::store::GroupRow| g.status != "active";
+            if t.stored(|tx| groups::get(tx, group_id))?.is_none_or(ended) {
+                // It ended after the core joined: nothing brings it back.
+                let id = Some(group_id);
+                return t.stored(|tx| {
+                    inbox::record(
+                        tx,
+                        sender,
+                        msg_id,
+                        id,
+                        "dropped",
+                        self.now_secs(),
+                        None,
+                        None,
+                    )
+                });
+            }
             let join = NodeJoinTx { t };
             let meta: GroupMeta = joiner.group_meta(gid).map_err(core)?;
             let epoch = joiner.group_epoch(gid).map_err(core)?;
@@ -185,7 +208,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             join.wake_freshness_later();
             join.send_capabilities(group_id)?;
             join.send_card(group_id, &["*"])?;
-            renew_key(t, group_id)?;
+            // The commit that takes it out of the group needs no new key.
+            if !join.leave_again(group_id)? {
+                renew_key(t, group_id)?;
+            }
             t.failpoints("welcome")
         })
     }
