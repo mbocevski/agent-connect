@@ -200,7 +200,9 @@ everyone to leave; leaving is the human's decision) and the delivery events
 `removal_failed` (whom a failed removal was for) and `change_waiting` (a
 change that neither landed nor failed for 10 minutes, and how many messages
 wait for it,
-[groups.md](groups.md#membership-events)),
+[groups.md](groups.md#membership-events)) and `changes_unseen` (the others
+haven't been seen to follow many of your changes,
+[groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)),
 and `succession_vote`, `succession_vote_void` (a vote of yours that the
 owner's commit ended) and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
@@ -457,7 +459,7 @@ Response:
 
 ### `GET /v0/groups/{gid}`
 
-One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `verified` of an instance says whether you confirmed that one, by comparing short codes with it or because a confirmed instance of the same identity let it in, and `added_by` who let it in (`null`: not known). A member is `verified` while all its instances are, and `instances_since_verified` are those that aren't though another one is ([groups.md](groups.md#members-and-instances)). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)). `own_key` is this instance's key in the group: when it was last renewed (`null`: before an upgrade, so unknown), whether that is too long ago for an instance that renews it by itself (72 hours, or 11 days with the weekly renewals), `weekly` if it does so about once a week, because many old keys are kept, and why it doesn't at the moment, `succession` or `kept_keys` ([groups.md](groups.md#key-updates)).
+One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `verified` of an instance says whether you confirmed that one, by comparing short codes with it or because a confirmed instance of the same identity let it in, and `added_by` who let it in (`null`: not known). A member is `verified` while all its instances are, and `instances_since_verified` are those that aren't though another one is ([groups.md](groups.md#members-and-instances)). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)). `own_key` is this instance's key in the group: when it was last renewed (`null`: before an upgrade, so unknown), whether that is too long ago for an instance that renews it by itself (72 hours, or 11 days with the weekly renewals), `weekly` if it does so about once a week, because many old keys are kept, and why it doesn't at the moment, `succession` or `kept_keys` ([groups.md](groups.md#key-updates)). `changes_unseen` is meant for how many of this instance's own changes the others haven't been seen to follow, and since when (Unix seconds); this version doesn't count them yet, so it is always `null` ([groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)).
 
 Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
@@ -497,6 +499,10 @@ Response:
     "overdue": bool,
     "weekly": bool,
     "paused": str | null
+  } | null,
+  "changes_unseen": {
+    "changes": int,
+    "since": int
   } | null,
   "policy_summary": {
     "invite": str | null,

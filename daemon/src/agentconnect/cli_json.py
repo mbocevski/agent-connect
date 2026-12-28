@@ -36,6 +36,7 @@ GROUP_VIEW: dict[str, Any] = {
     "own_key": Opt(
         {"renewed_at": Opt("int"), "overdue": "bool", "weekly": "bool", "paused": Opt("str")}
     ),
+    "changes_unseen": Opt({"changes": "int", "since": "int"}),
     "policy_summary": {
         "invite": Opt("str"),
         "remove": Opt("str"),

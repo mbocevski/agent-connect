@@ -152,6 +152,23 @@ fn an_owner_an_admin_and_a_member_come_back() {
     }
 }
 
+/// Who joins before the group is confirmed says nothing about the others
+/// once it is.
+#[test]
+fn whoever_joins_an_unconfirmed_group_says_nothing_about_the_others() {
+    let mut w = group_of("joins-first", 3);
+    fall_behind(&mut w, 2);
+    let_in(&mut w, 2, 0, "k");
+    w.add("joins-first-new");
+    w.hear(2, 3);
+    let kept = w.kept(2);
+    assert!(kept > 0);
+    confirm(&mut w, 2);
+    assert_eq!(w.kept(2), kept, "one of the two wasn't heard");
+    w.hear(2, 1);
+    assert_eq!(w.kept(2), 0);
+}
+
 fn first(w: &World, i: usize) -> Option<u64> {
     keys::first(w.cs[i].store(), w.gs[i].group_id()).unwrap()
 }
@@ -870,7 +887,7 @@ fn a_full_list_of_leaves_makes_no_room_for_itself() {
     for _ in 0..MAX_LEAVES - 2 {
         let private = rng.array::<32>().unwrap().to_vec().into();
         let hash = rng.array().unwrap();
-        kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, true);
+        kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, Some(7));
     }
     assert_eq!(kept.hashes().count(), MAX_LEAVES - 2);
     records::save_kept_leaf_keys(w.cs[1].store(), &gid, &kept).unwrap();
