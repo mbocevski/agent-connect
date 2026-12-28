@@ -563,3 +563,24 @@ async fn the_browsers_human_hears_of_a_database_that_fails() {
     let all = all.unwrap();
     assert!(all.iter().any(|e| e.kind == "database_unusable"));
 }
+
+/// A message that fails alone, as the browser module's tests make one, is told
+/// to the person, and in the agent's list nothing says so.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_hears_of_a_message_that_failed() {
+    let (_dir, node, group) = node();
+    let state = node.fail_a_message_for_testing(&group).unwrap();
+    assert_eq!(state, "failed");
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let told = node.persons_events(&human, None, &PersonsReading::default());
+    let told = Value::from(&told.unwrap());
+    let [event] = told["events"].as_array().unwrap().as_slice() else {
+        panic!("one event: {told}");
+    };
+    assert_eq!(event["type"], "message_failed");
+    assert_eq!(event["group_id"], group.as_str());
+    let agents = node.events(&Caller::Agent, None, None).unwrap();
+    assert_eq!(Value::from(&agents)["events"], json!([]));
+}
