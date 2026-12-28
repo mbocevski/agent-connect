@@ -10,6 +10,7 @@
     "delivery_stalled",
     "devices_unverified",
     "group_rejoined",
+    "group_unconfirmed",
     "held_dropped",
     "held_expired",
     "held_set_aside",

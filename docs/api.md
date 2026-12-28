@@ -204,6 +204,8 @@ list leaves out what only the human is told:
   minutes, and how many messages wait for it, [groups.md](groups.md#membership-events)),
   `messages_waiting` (messages held back after this instance came back to a group,
   [groups.md](groups.md#membership-events)),
+  `group_unconfirmed` (nobody has confirmed the group that this instance came back to,
+  [groups.md](groups.md#membership-events)),
   `changes_unseen` (the others haven't been seen to follow many of your changes,
   [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)),
   `resync_waits` (a device that loses track of the group can't come back until you, the owner,

@@ -153,6 +153,9 @@ pub(in crate::node) struct View {
     pub(in crate::node) last: LastConfirmed,
     pub(in crate::node) members: Vec<MemberInfo>,
     pub(in crate::node) needed: usize,
+    /// The policy asks for signs of life, which this instance doesn't send
+    /// meanwhile: the others may be waiting for them (SPEC §9.5).
+    pub(in crate::node) others_wait: bool,
     /// What the person can do.
     pub(in crate::node) ways: Ways,
     /// Whom the person has to account for first.
@@ -204,6 +207,7 @@ pub(in crate::node) fn view<T: Transport + 'static, M: Timer + 'static>(
     Ok(Some(View {
         epoch: seen.epoch,
         needed: back.needed(),
+        others_wait: seen.policy.freshness.is_some(),
         ways: back.ways(&open, anchored),
         changes: back.changes(),
         open,

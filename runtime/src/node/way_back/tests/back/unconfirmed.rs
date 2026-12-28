@@ -714,6 +714,61 @@ async fn a_waiting_change_stops_no_new_key() {
     assert_eq!(w.texts(renewals), ["1"]);
 }
 
+/// The person hears that the group isn't confirmed after an hour, and once a week
+/// from then on, however often the node looks; at once if nobody else can
+/// confirm it. Time alone never confirms it.
+#[tokio::test]
+async fn the_person_is_reminded_of_an_unconfirmed_group() {
+    let told = |w: &Trip| {
+        w.node.tell_waiting_changes().unwrap();
+        w.node.tell_waiting_changes().unwrap();
+        w.texts(
+            "SELECT json_extract(data, '$.ways') FROM events \
+             WHERE type = 'group_unconfirmed' ORDER BY seq",
+        )
+    };
+    let others = r#"["wait","confirm","leave"]"#;
+    let mut w = trip();
+    w.missed();
+    w.returns();
+    let since = w.node.now_secs();
+    write(&w.node, "DELETE FROM outbox");
+    assert_eq!(w.node.tell_waiting_changes().unwrap(), Some(since + 3600));
+    assert_eq!(told(&w), Vec::<String>::new());
+    w.clock.advance(Duration::from_secs(3599));
+    assert_eq!(told(&w), Vec::<String>::new());
+    w.clock.advance(Duration::from_secs(1));
+    assert_eq!(told(&w), [others]);
+    let week = 7 * 24 * 3600;
+    let next = w.node.tell_waiting_changes().unwrap();
+    assert_eq!(next, Some(since + 3600 + week));
+    w.clock
+        .advance(Duration::from_secs(week.unsigned_abs() - 1));
+    assert_eq!(told(&w).len(), 1);
+    w.clock.advance(Duration::from_secs(1));
+    assert_eq!(told(&w), [others; 2]);
+    // Off for three weeks: once, not once for each.
+    w.clock
+        .advance(Duration::from_secs(3 * week.unsigned_abs()));
+    assert_eq!(told(&w), [others; 3]);
+    w.confirmed();
+    w.clock
+        .advance(Duration::from_secs(2 * week.unsigned_abs()));
+    assert_eq!(told(&w).len(), 3);
+    assert_eq!(w.node.tell_waiting_changes().unwrap(), None);
+
+    let mut w = trip();
+    w.missed();
+    w.cat_goes();
+    w.returns();
+    let only_they = r#"["confirm","leave"]"#;
+    assert_eq!(told(&w), [only_they]);
+    w.clock.advance(Duration::from_hours(1));
+    assert_eq!(told(&w), [only_they], "they know");
+    w.clock.advance(Duration::from_secs(week.unsigned_abs()));
+    assert_eq!(told(&w), [only_they; 2]);
+}
+
 /// The person hears that messages wait for the group to be confirmed as soon as
 /// the first one does, and once for each return, not once for each message. Of
 /// what the runtime does by itself they hear nothing, and no change that waits

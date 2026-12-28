@@ -1,16 +1,22 @@
 //! The watch over changes that wait: a change the human made has neither
 //! landed nor failed after [`WAITING_SECS`], because the relay can't be
 //! reached, doesn't answer or only says "not now". The human hears of it once
-//! (`change_waiting`); the change goes on. What waits because the group isn't
-//! confirmed after a return is told at once (`messages_waiting`). Of a change the runtime made by
+//! (`change_waiting`); the change goes on. Of a change the runtime made by
 //! itself they hear only if messages of the group wait for it.
+//!
+//! What waits because the group isn't confirmed after a return is told at once
+//! (`messages_waiting`), and that it isn't confirmed (`group_unconfirmed`) at
+//! once if only the human can do that, else after an hour, and then once a week.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::Node;
+use super::way_back::confirm;
 use crate::commit::OWN_INTENTS;
 use crate::emit::caused_id;
 use crate::inbound::Failure;
+use crate::json_object;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::store::{events, groups, membership, outbox};
@@ -18,6 +24,13 @@ use crate::worker::UNDOES_JOIN;
 
 /// How long a change waits before the human hears of it.
 const WAITING_SECS: i64 = 600;
+
+/// How long the other members have to confirm a group before the human hears
+/// that it isn't.
+const UNCONFIRMED_SECS: i64 = 3600;
+
+/// How long until they hear it again.
+const REMIND_SECS: i64 = 7 * 24 * 3600;
 
 /// How long a pass that failed waits for the next.
 const AGAIN_SECS: i64 = 60;
@@ -52,7 +65,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) fn tell_waiting_changes(&self) -> Result<Option<i64>, Failure> {
         self.tell_unconfirmed()?;
         let now = self.now_secs();
-        let mut next: Option<i64> = None;
+        let mut next = self.remind_unconfirmed(now)?;
         for change in self.waiting_changes()? {
             let due = change.since.saturating_add(WAITING_SECS);
             if due > now {
@@ -115,6 +128,57 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })?;
         }
         Ok(())
+    }
+
+    /// Tell of each group that isn't confirmed: at once if waiting for the
+    /// others is no use, else after [`UNCONFIRMED_SECS`], and every
+    /// [`REMIND_SECS`] from then on. When the next is due (unix seconds).
+    fn remind_unconfirmed(&self, now: i64) -> Result<Option<i64>, Failure> {
+        let open = self.tx(|tx| {
+            let mut open = Vec::new();
+            for group in groups::all(tx)? {
+                if group.status == "active"
+                    && !group.out_of_sync
+                    && membership::is_unconfirmed(tx, &group.group_id)?
+                {
+                    open.push(group.group_id);
+                }
+            }
+            Ok(open)
+        })?;
+        let mut next: Option<i64> = None;
+        for group_id in open {
+            let due = self.transact(None, |t| {
+                let Some(view) = confirm::view(t, &group_id, &BTreeSet::new())? else {
+                    return Ok(None);
+                };
+                let since = view.kept.since;
+                let first = since.saturating_add(UNCONFIRMED_SECS);
+                // The clock may be behind the return.
+                let weeks = (now - first).max(0) / REMIND_SECS;
+                let cause = if weeks > 0 {
+                    format!("return/{since}/{weeks}")
+                } else {
+                    format!("return/{since}")
+                };
+                if now >= first || !view.ways.others_can {
+                    let data = json_object! {
+                        "since": since,
+                        "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
+                        "hint": view.ways.by_hand(),
+                        "others_wait": view.others_wait,
+                    };
+                    t.emit(Some(&group_id), "group_unconfirmed", Some(&cause), &data)?;
+                }
+                Ok(Some(if now < first && view.ways.others_can {
+                    first
+                } else {
+                    first + (weeks + 1) * REMIND_SECS
+                }))
+            })?;
+            next = next.into_iter().chain(due).min();
+        }
+        Ok(next)
     }
 
     /// The queued changes of the groups this instance is in and in sync with.

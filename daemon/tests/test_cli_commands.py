@@ -1930,7 +1930,22 @@ def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
     data = {"reason": "group_unconfirmed", "since": 0}
     lines, _ = shown_event(fake, "messages_waiting", data)
     assert "have not been sent" in lines[1]
-    assert "Until other members confirm that it is the real group" in lines[2]
+    assert "Until it is confirmed that this is the real group" in lines[2]
+
+
+def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:
+    hint = "confirm the group yourself: compare short codes with bob"
+    data = {"since": 0, "ways": ["wait", "confirm", "leave"], "hint": hint, "others_wait": False}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "Nobody has confirmed yet" in lines[1]
+    assert [line.strip() for line in lines[2:]] == [f"You can {hint}.", "Or leave the group."]
+    data = {**data, "ways": ["confirm", "new_group"], "others_wait": True}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "it takes you" in lines[2]
+    assert "start a new group" in lines[4]
+    assert "may be waiting for you" in lines[5]
+    # From a runtime that says less.
+    assert len(shown_event(fake, "group_unconfirmed", {"ways": None})[0]) > 1
 
 
 def test_events_say_what_wasnt_done_and_that_it_may_have_landed(fake: Fake) -> None:
