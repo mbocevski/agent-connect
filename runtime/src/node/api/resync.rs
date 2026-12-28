@@ -16,7 +16,8 @@ use crate::errors::ApiError;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::{MemberRow, groups, members};
+use crate::resync::lost::WayBack;
+use crate::store::{MemberRow, groups, members, membership};
 use crate::tokens::Human;
 
 fn failed(failure: crate::inbound::Failure) -> Stop {
@@ -124,6 +125,76 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })();
             (answer, None)
         })
+    }
+
+    /// `POST /v0/groups/{gid}/resync`: the human has this instance ask the group
+    /// for a way back now, also after it had stopped, or in a group that it came
+    /// back to and that isn't confirmed.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`; `409 in_sync`; `409 resync_unsupported` if this version asks
+    /// for none, the relay takes no request, or none can be made: the message says
+    /// what helps; or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.ask_resync("gA");
+    /// }
+    /// ```
+    pub fn ask_resync(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        let (owner, answered) = self.route(|t| {
+            let answer = (|| {
+                active(t, group_id)?;
+                let group = t.stored(|tx| groups::get(tx, group_id)).map_err(failed)?;
+                let owner = group
+                    .as_ref()
+                    .is_some_and(|g| g.policy["owner"] == self.me());
+                if group.is_some_and(|g| g.out_of_sync) {
+                    return Ok((owner, None));
+                }
+                if !t
+                    .stored(|tx| membership::is_unconfirmed(tx, group_id))
+                    .map_err(failed)?
+                {
+                    let message = "this device is in step with the group";
+                    return Err(refused(409, "in_sync", message));
+                }
+                let way = t.stored(|tx| self.way_back(tx, group_id)).map_err(failed)?;
+                if matches!(way, WayBack::Off | WayBack::OldRelay) {
+                    return Err(refused(
+                        409,
+                        "resync_unsupported",
+                        way.says(group_id, owner),
+                    ));
+                }
+                let view = confirm::unsettled(t, group_id, &BTreeSet::new()).map_err(failed)?;
+                // The answer leads into the group that it is asked in then.
+                Self::mark_out_of_sync(t, group_id, "asked_again", None, Vec::new())
+                    .map_err(failed)?;
+                Ok((owner, view.map(|v| v.last.answered_by.identity)))
+            })();
+            (answer, None)
+        })?;
+        let way = self
+            .ask_again(group_id, answered)
+            .map_err(|f| ApiError::new(500, "internal", f.reason))?;
+        match way {
+            WayBack::Soon | WayBack::Asking(_) => Ok(json_object! {
+                "status": "asking",
+                "connected": self.link.connected(),
+            }),
+            way => Err(ApiError::new(
+                409,
+                "resync_unsupported",
+                way.says(group_id, owner),
+            )),
+        }
     }
 
     /// `POST /v0/groups/{gid}/resync/confirm`: the human says that this is the

@@ -483,6 +483,24 @@ SCHEMAS: dict[str, Any] = {
     "confirm-device": {"group_id": "str", "instance": "str", "verified": "bool"},
     "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "end-leave": {"group_id": "str", "status": "str"},
+    "resync": {"group_id": "str", "status": "str", "connected?": "bool"},
+    "removals": {
+        "group_id": "str",
+        "removals": [
+            {
+                "identity": "str",
+                "display_name": Opt("str"),
+                "mailbox_id": Opt("str"),
+                "instance_id": Opt("str"),
+            }
+        ],
+    },
+    "withdraw-removal": {
+        "group_id": "str",
+        "identity": "str",
+        "status": "str",
+        "succession_waits": "bool",
+    },
     "stay": {"group_id": "str", "status": "str"},
     "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
     "close": {"msg_id": "str", "group_id": "str"},
@@ -663,6 +681,12 @@ NOTES: dict[str, str] = {
     ),
     "leave": "`status` is `left` or `leaving`.",
     "end-leave": "`status` is `left`.",
+    "resync": (
+        "`status` is `asking`, or `confirmed` with --confirm. If `connected` is false, the "
+        "members are asked once the relay is connected."
+    ),
+    "removals": "`mailbox_id` is null if every device of the member is to go.",
+    "withdraw-removal": "`status` is `withdrawn`.",
     "stay": "`status` is `staying`.",
     "listing publish": (
         "`state` is `published`. `owner_state` is what the directory reported, for "

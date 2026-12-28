@@ -156,6 +156,11 @@
   },
   {
     "status": 409,
+    "code": "in_sync",
+    "meaning": "Ask for a way back into a group: this instance is in step with the group, and the group is confirmed."
+  },
+  {
+    "status": 409,
     "code": "invite_not_open",
     "meaning": "The invite was used up, revoked or never open."
   },
@@ -347,7 +352,7 @@
   {
     "status": 409,
     "code": "out_of_sync",
-    "meaning": "Create invite: the group is out of sync, so no one could join through it; start a new group."
+    "meaning": "Create an invite, or change the policy, a role or the owner: this instance lost track of the group, so nothing that it does there takes effect. The message says what brings it back."
   },
   {
     "status": 409,
@@ -388,6 +393,11 @@
     "status": 409,
     "code": "resync_changed",
     "meaning": "Confirm a group that this instance came back to: the group changed since you looked at it, or this instance came back to it once more. Look again (`GET /v0/groups/{gid}/resync`)."
+  },
+  {
+    "status": 409,
+    "code": "resync_unsupported",
+    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, or nobody in the group would answer it. The message says what helps."
   },
   {
     "status": 409,

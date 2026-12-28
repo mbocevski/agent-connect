@@ -926,8 +926,11 @@ cleaned, as in every notice.
 `instance_replaced` is raised when an instance merges a commit that replaces
 its own leaf with a KeyPackage it didn't make.
 
-`agentconnect resync <group>` asks at once, and `agentconnect resync <group>
---confirm` confirms the group. Both need the human token.
+`agentconnect resync <group>` asks at once, also after it had stopped, and
+`agentconnect resync <group> --confirm` confirms the group. Both need the human
+token. In a group that isn't confirmed, the first shows what changed and then asks
+for another way back, if the human thinks that it is a false copy. If the same
+member answers again, they are told.
 
 ## Someone with a copy of the instance's key
 

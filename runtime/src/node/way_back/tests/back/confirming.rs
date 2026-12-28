@@ -179,7 +179,10 @@ async fn the_person_confirms_the_group_by_codes() {
     assert_eq!(shown["status"], "unconfirmed");
     assert_eq!(shown["answered_by"]["identity"], *ann);
     assert_eq!(shown["needed"], 2);
-    assert_eq!(shown["ways"], json!(["wait", "confirm", "leave"]));
+    assert_eq!(
+        shown["ways"],
+        json!(["wait", "confirm", "ask_again", "leave"])
+    );
     assert_eq!(named(&shown["any_of"]), [&cat]);
     let mut open = named(&shown["to_account_for"]);
     open.sort_unstable();
@@ -230,7 +233,7 @@ async fn who_is_missing_has_to_say_so() {
     assert!(!w.is_confirmed());
     w.compares(w.ann.client.instance());
     let shown = w.looks();
-    assert_eq!(shown["ways"], json!(["confirm", "leave"]));
+    assert_eq!(shown["ways"], json!(["confirm", "ask_again", "leave"]));
     assert_eq!(named(&shown["changes"]["gone"]), [&cat]);
     let open = json!([{"identity": cat, "display_name": null, "in_group": false,
         "answered": false, "codes_count": false}]);

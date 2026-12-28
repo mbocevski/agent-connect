@@ -277,11 +277,17 @@ def _failed_change(data: Mapping[str, Any]) -> list[str]:
     look = "Look at the group as another member sees it before you rely on either."
     if data.get("code") in LOST_SYNC:
         # The commit is dropped: nothing will tell whether it landed.
-        return [
+        lines = [
             f"Whether this took effect is unknown: {what}. This node lost sync with the "
             "group before it knew.",
             look,
         ]
+        if intent == "add":
+            lines.append(
+                "The member may be listed there and still not have the group. They can't get in "
+                "with what this node had for them: once they are removed, send a new invite."
+            )
+        return lines
     lines = [
         f"Not done, as far as this node knows: {what}. The relay didn't confirm it, and it "
         "may have taken effect all the same.",
@@ -315,7 +321,8 @@ def _unanswered(event: Mapping[str, Any], kind: object, data: Mapping[str, Any])
     return _AFTER_ALL.get(str(kind), [])
 
 
-def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
+def _unconfirmed(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    group = clean(event.get("group_id"))
     ways = data.get("ways")
     ways = ways if isinstance(ways, list) else []
     lines = [
@@ -333,8 +340,14 @@ def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
         if "wait" not in ways:
             lines.append("The members who are there can't confirm it by themselves: it takes you.")
         lines.append(f"You can {clean(data.get('hint'))}.")
+        lines.append(f"`agentconnect resync {group} --confirm` shows what to look at first.")
+    if "ask_again" in ways:
+        lines.append(
+            "If you think that it isn't the real group, ask for another way back: "
+            f"`agentconnect resync {group}`."
+        )
     if "leave" in ways:
-        lines.append("Or leave the group.")
+        lines.append(f"Or leave the group: `agentconnect leave {group}`.")
     if "new_group" in ways:
         lines.append("Or start a new group: you own this one, so you can't just leave it.")
     if data.get("others_wait") is True:
@@ -351,7 +364,7 @@ def _waiting(event: Mapping[str, Any], kind: object, data: Mapping[str, Any]) ->
     if kind in RETURN:
         return way_back(event, data)
     if kind == "group_unconfirmed":
-        return _unconfirmed(data)
+        return _unconfirmed(event, data)
     if kind == "messages_waiting" and data.get("reason") == "removal_first":
         return [
             "What you and your agent send to this group is waiting and has not been sent.",

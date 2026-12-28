@@ -25,8 +25,8 @@ _NO_WAY_BACK = {
 }
 
 
-def _asking(kind: object, data: Mapping[str, Any]) -> list[str]:
-    if kind == "resync_requested":
+def _asking(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    if event.get("type") == "resync_requested":
         return [
             "This device lost track of the group and asked the members for a way back. Messages "
             "to the group wait until one of them lets it in again. You don't have to do anything."
@@ -36,6 +36,9 @@ def _asking(kind: object, data: Mapping[str, Any]) -> list[str]:
     members = data.get("members")
     if reason == "old_member" and isinstance(members, list) and members:
         lines.append(f"Ask them to update first: {', '.join(clean(m) for m in members)}.")
+    if reason in {"no_answer", "given_up"}:
+        group = clean(event.get("group_id"))
+        lines.append(f"To ask the members again now: `agentconnect resync {group}`.")
     if reason == "not_member":
         lines.append("A new invite from a member you trust brings it back.")
     elif data.get("owner") is True:
@@ -92,12 +95,28 @@ def _changed(data: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _elsewhere(data: Mapping[str, Any]) -> str:
+    """What is left if no answer leads into the real group. An owner can't be let
+    in again by anybody else, and whoever was being removed isn't one to ask."""
+    if "new_group" in (data.get("ways") or []):
+        return "start a new group"
+    but = _people(data.get("removing"))
+    return "leave the group and ask a member you trust, outside the group, for a new invite" + (
+        f" (not {but}, whom you were removing)" if but else ""
+    )
+
+
 def _returned(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     group = clean(event.get("group_id"))
     by = data.get("answered_by")
     who = f" {_person(by)} let it in." if isinstance(by, Mapping) else ""
     lines = [f"This device lost track of the group and is back in it.{who}"]
     lines += _changed(data)
+    if data.get("answered_again") is True:
+        lines.append(
+            "It is the same member as before you had this device ask again. If you don't trust "
+            f"that, {_elsewhere(data)}."
+        )
     if data.get("confirmed") is not True:
         lines.append(
             "Nobody has confirmed yet that it is the real group, so what you and your agent "
@@ -107,6 +126,7 @@ def _returned(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
             lines.append("The other members' devices can confirm it by themselves.")
         elif hint := data.get("hint"):
             lines.append(f"You can {clean(hint)}.")
+        lines.append(f"`agentconnect resync {group} --confirm` shows what to look at first.")
     lines.append("Nobody in it shows as verified any more: compare short codes again.")
     closed = _entries(data.get("invites_closed"))
     if closed:
@@ -119,6 +139,51 @@ def _returned(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def unconfirmed(view: Mapping[str, Any], gid: str, owner: object) -> list[str]:
+    """The group that this device came back to, as `resync` shows it: who let it
+    in, what is different, and the ways out that there are."""
+    ways = view.get("ways") or []
+    by = view.get("answered_by")
+    lines = [
+        "This device lost track of the group and came back to it. Nobody has confirmed yet that "
+        "it is the real group, so what you and your agent send there waits."
+    ]
+    if isinstance(by, Mapping):
+        lines.append(f"Let in by: {_person(by)}.")
+    lines += _changed({**view, "owner_after": owner})
+    if removing := _people(view.get("removing")):
+        lines.append(f"You were removing: {removing}. That goes on once the group is confirmed.")
+    if "wait" in ways:
+        lines.append("You can wait: the other members' devices can confirm it by themselves.")
+    if "confirm" in ways:
+        lines.append(f"You can {clean(view.get('hint'))}.")
+        lines.append(f"  `agentconnect resync {gid} --confirm`")
+    if "ask_again" in ways:
+        lines.append("If you think that it isn't the real group, ask for another way back:")
+        lines.append(f"  `agentconnect resync {gid}`")
+    if ways:
+        lines.append(f"If that doesn't help, {_elsewhere(view)}.")
+    if "leave" in ways:
+        lines.append(f"  `agentconnect leave {gid}`, and if nobody completes that,")
+        lines.append(f"  `agentconnect end-leave {gid}`")
+    return lines
+
+
+def to_account_for(view: Mapping[str, Any], gid: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """What has to be done before the person can confirm the group: the lines for
+    those to compare codes with, and those who are gone, of whom the person has to
+    say that they left (their identity, and what to call them)."""
+    codes: list[str] = []
+    gone: list[tuple[str, str]] = []
+    for who in _entries(view.get("to_account_for")):
+        if who.get("in_group") is not True:
+            gone.append((str(who.get("identity")), _person(who)))
+        elif who.get("codes_count") is True:
+            command = f"agentconnect verify {gid} {clean(who.get('identity'))}"
+            codes.append(f"Compare short codes with {_person(who)}: `{command}`")
+    return codes, gone
+
+
 #: The events that these lines are for.
 RETURN = ("resync_requested", "resync_unanswered", "group_resynced")
 
@@ -127,4 +192,4 @@ def way_back(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     """The lines below ``event``, one of `RETURN`."""
     if event.get("type") == "group_resynced":
         return _returned(event, data)
-    return _asking(event.get("type"), data)
+    return _asking(event, data)

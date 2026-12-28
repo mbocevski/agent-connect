@@ -501,7 +501,7 @@ fn the_ways_fit_the_group() {
     let c = back(&["me", "ann", "bob"]);
     let open = c.view().unaccounted(&none, &none);
     let ways = c.view().ways(&open, false);
-    assert_eq!(ways.names(), ["wait", "confirm", "leave"]);
+    assert_eq!(ways.names(), ["wait", "confirm", "ask_again", "leave"]);
     let answered = c.last.answered_by.identity.clone();
     let mut others = ids(&["ann", "bob"]);
     others.remove(&answered);
@@ -517,7 +517,7 @@ fn the_ways_fit_the_group() {
     c.members.retain(|m| m.identity == me);
     let open = c.view().unaccounted(&none, &none);
     let ways = c.view().ways(&open, false);
-    assert_eq!(ways.names(), ["confirm", "new_group"]);
+    assert_eq!(ways.names(), ["confirm", "ask_again", "new_group"]);
     assert_eq!(
         (ways.any_of, ways.each_of, ways.missing),
         (none.clone(), none.clone(), ids(&["ann"]))

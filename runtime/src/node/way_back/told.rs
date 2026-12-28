@@ -2,7 +2,7 @@
 //! will answer or did, and that it stops ([`crate::store::asking`]). And of the
 //! return: who let it in, and what is different.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentconnect_core::encoding::b64;
 
@@ -20,6 +20,9 @@ use crate::store::{asking, groups, invites, members, membership};
 /// How long until what is counted while the runtime runs is looked at again at
 /// the soonest: it is counted about once a minute.
 const LOOK_SECS: i64 = 60;
+
+/// Kept in [`asking::Asking::told`] once a request was out.
+pub(super) const REQUESTED: &str = "requested";
 
 /// Tell `kind` once while this instance asks `group_id`; `reason` is why.
 fn once<T: Transport + 'static, M: Timer + 'static>(
@@ -39,7 +42,20 @@ fn once<T: Transport + 'static, M: Timer + 'static>(
     t.emit(Some(group_id), kind, Some(&cause), &data(&asked))
 }
 
-/// A request is out.
+fn set_unable<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    unable: Option<(String, Vec<String>)>,
+) -> Result<(), Failure> {
+    t.stored(|tx| match asking::get(tx, group_id)? {
+        Some(asked) if asked.unable != unable => {
+            asking::put(tx, group_id, &asking::Asking { unable, ..asked })
+        }
+        _ => Ok(()),
+    })
+}
+
+/// A request is out: somebody may answer it.
 ///
 /// # Errors
 ///
@@ -48,7 +64,8 @@ pub(super) fn requested<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
 ) -> Result<(), Failure> {
-    once(t, group_id, ("resync_requested", "requested"), |asked| {
+    set_unable(t, group_id, None)?;
+    once(t, group_id, ("resync_requested", REQUESTED), |asked| {
         json_object! {"since": asked.since}
     })
 }
@@ -65,6 +82,9 @@ pub(super) fn unanswered<T: Transport + 'static, M: Timer + 'static>(
     who: &[String],
 ) -> Result<(), Failure> {
     let policy = t.stored(|tx| groups::get(tx, group_id))?.map(|g| g.policy);
+    if !["no_answer", "given_up"].contains(&reason) {
+        set_unable(t, group_id, Some((reason.to_owned(), who.to_vec())))?;
+    }
     let own = policy.is_some_and(|p| p["owner"] == t.node.me().as_str());
     once(t, group_id, ("resync_unanswered", reason), |asked| {
         json_object! {
@@ -109,7 +129,7 @@ pub(super) fn open_invites(
 /// This instance is back in the group, as `view` has it: the human hears who let
 /// it in, what is different, and what it takes to confirm the group. The agent
 /// hears that what it knew may not hold any more. `closed` are the invites of
-/// before.
+/// before, and `doubted` let it into a copy that the human didn't trust.
 ///
 /// # Errors
 ///
@@ -119,6 +139,7 @@ pub(super) fn returned<T: Transport + 'static, M: Timer + 'static>(
     group_id: &str,
     view: Option<&View>,
     closed: &BTreeMap<String, u64>,
+    doubted: Option<&str>,
 ) -> Result<(), Failure> {
     let (names, group, unconfirmed) = t.stored(|tx| {
         Ok((
@@ -140,11 +161,14 @@ pub(super) fn returned<T: Transport + 'static, M: Timer + 'static>(
     let names_of = |w: &crate::resync::ways::Ways| {
         Json::Array(w.names().into_iter().map(Json::from).collect())
     };
+    let barred = view.map_or_else(BTreeSet::new, View::barred);
     let data = json_object! {
         "answered_by": view.map_or(Json::Null, |v| names.person(&v.last.answered_by.identity)),
+        "answered_again": view.is_some_and(|v| doubted == Some(&*v.last.answered_by.identity)),
         "confirmed": !unconfirmed,
         "ways": ways.map_or_else(|| Json::Array(Vec::new()), names_of),
         "hint": ways.and_then(crate::resync::ways::Ways::hint).map_or(Json::Null, Json::from),
+        "removing": Json::Array(barred.iter().map(|i| names.person(i)).collect()),
         "owner_after": Json::from(&policy["owner"]),
         "changes": view.map_or(Json::Null, |v| changes(v, &names)),
         "policy_before": before.as_ref().map_or(Json::Null, differ),

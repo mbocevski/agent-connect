@@ -28,6 +28,14 @@ pub struct Asking {
     pub over: bool,
     /// What the human was told, once each.
     pub told: BTreeSet<String>,
+    /// Why nobody will answer, as far as the last try showed, and which members
+    /// have to update first.
+    #[serde(default)]
+    pub unable: Option<(String, Vec<String>)>,
+    /// Who had let this instance into the group that the human wanted another
+    /// answer for.
+    #[serde(default)]
+    pub answered: Option<String>,
 }
 
 /// What is kept of `group_id`, if it is asked. One that can't be read begins
@@ -73,6 +81,15 @@ pub fn begin(tx: &mut dyn Tx, group_id: &str, now: i64) -> Result<Asking, Storag
     };
     put(tx, group_id, &asking)?;
     Ok(asking)
+}
+
+/// It begins anew: the human wants the group to be asked again.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    kv::delete(tx, &format!("{ASKING}/{group_id}"))
 }
 
 /// Count the `ran` seconds that the runtime has been running since the last

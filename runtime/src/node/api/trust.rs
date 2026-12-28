@@ -76,7 +76,7 @@ fn held<T: Transport + 'static, M: Timer + 'static>(
                 return Ok(None);
             };
             let rules = revoke::still_matching(host, tx, &connection)?;
-            Ok(Some(view.ways.held(&connection.identity, &rules)))
+            Ok(Some(view.ways.held(group_id, &connection.identity, &rules)))
         })
     })();
     match told {

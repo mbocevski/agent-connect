@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::errors::{ApiError, status_for};
 use crate::pyjson::Json;
+use crate::resync::lost::WayBack;
 use crate::tokens::Human;
 
 mod cadence;
@@ -469,6 +470,17 @@ pub trait PolicyHost {
     /// The store's.
     fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError>;
 
+    /// How it stands with this instance's way back into the group that it lost
+    /// track of (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError> {
+        let _ = group_id;
+        Ok(WayBack::Off)
+    }
+
     /// The policy in force in the core's group state.
     ///
     /// # Errors
@@ -542,6 +554,59 @@ fn changeable<H: PolicyHost + ?Sized>(
     Ok(group)
 }
 
+/// The same, for one that is over once it fails. A removal isn't: whoever is to
+/// be removed can't let this instance back in.
+fn in_step<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<crate::store::GroupRow, GroupError> {
+    let group = active_group(host, group_id)?;
+    if group.out_of_sync {
+        return Err(lost_track(host, &group)?.into());
+    }
+    changeable(host, group_id)
+}
+
+/// The refusal of what an instance can't do that lost track of `group`.
+fn lost_track<H: PolicyHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+) -> Result<ApiError, GroupError> {
+    let owner = group.policy["owner"] == host.me();
+    let way = host.way_back(&group.group_id)?;
+    let reason = group.out_of_sync_reason.as_deref();
+    let text = crate::resync::lost::refusal(&group.group_id, reason, owner, &way);
+    Ok(refused("out_of_sync", text))
+}
+
+/// Nobody but the owner's own instances may remove one of the owner's: the core
+/// would refuse the commit. Whoever tries may want to help one that lost track.
+fn owners_only<H: PolicyHost + ?Sized>(
+    host: &H,
+    group: &crate::store::GroupRow,
+    identity: &str,
+) -> Result<(), GroupError> {
+    if group.policy["owner"] != identity || identity == host.me() {
+        return Ok(());
+    }
+    let way = host.way_back(&group.group_id)?;
+    Err(refused("not_permitted", owners_device(&group.group_id, &way)).into())
+}
+
+/// What to say of an owner's device that somebody else wants out of the group.
+/// `way` is how it stands with this instance's own way back, by which it knows
+/// whether there is one.
+pub(crate) fn owners_device(group_id: &str, way: &WayBack) -> String {
+    let only = "only the owner's own devices may remove a device of the group's owner";
+    if *way == WayBack::Off {
+        return only.to_owned();
+    }
+    format!(
+        "{only}. If that device lost track of the group, it asks for a way back by itself, and \
+         `agentconnect resync {group_id}` on it asks again"
+    )
+}
+
 /// The refusal of a change to a group that isn't confirmed after a return: in a
 /// false copy it would look done, and be done nowhere else.
 pub(crate) fn resync_unconfirmed() -> ApiError {
@@ -588,7 +653,7 @@ pub fn change_policy<H: PolicyHost + ?Sized>(
     group_id: &str,
     intent: &Json,
 ) -> Result<&'static str, GroupError> {
-    let group = changeable(host, group_id)?;
+    let group = in_step(host, group_id)?;
     let current = host.policy(&group.group_id)?;
     let new = planned_policy(&current, intent, &host.identities(&group.group_id)?)?;
     if py_eq(&new, &current) {
@@ -846,6 +911,7 @@ pub fn remove_member<H: PolicyHost + ?Sized>(
     identity: &str,
 ) -> Result<(), GroupError> {
     let group = changeable(host, group_id)?;
+    owners_only(host, &group, identity)?;
     let intent = Json::Object(vec![
         ("type".into(), Json::from("remove")),
         ("identity".into(), Json::from(identity)),
@@ -875,6 +941,7 @@ pub fn remove_instances<H: PolicyHost + ?Sized>(
     mine: &str,
 ) -> Result<(), GroupError> {
     let group = changeable(host, group_id)?;
+    owners_only(host, &group, identity)?;
     if instance_ids.is_empty()
         || instance_ids.len() > MAX_INSTANCES
         || !instance_ids.iter().all(|i| instance_id(i))
@@ -940,7 +1007,7 @@ pub fn set_role<H: PolicyHost + ?Sized>(
     if !ROLES.contains(&role) {
         return Err(refused("bad_request", "role must be admin or member").into());
     }
-    let gid = changeable(host, group_id)?.group_id;
+    let gid = in_step(host, group_id)?.group_id;
     let present = host.identities(&gid)?.iter().any(|i| i == identity);
     if !present && role != "member" {
         return Err(refused("not_found", "no such member").into());
@@ -1013,7 +1080,7 @@ pub fn transfer_to<H: PolicyHost + ?Sized>(
     identity: &str,
     keep_admin: bool,
 ) -> Result<&'static str, GroupError> {
-    let gid = changeable(host, group_id)?.group_id;
+    let gid = in_step(host, group_id)?.group_id;
     if !host.identities(&gid)?.iter().any(|i| i == identity) {
         return Err(refused("not_found", "no such member").into());
     }

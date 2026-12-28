@@ -1010,6 +1010,12 @@ Then accept that invite on the first instance with `--rejoin <group>`.
 
 If none of them was set up, start a new group and invite the others again.
 
+Once instances come back by themselves ([Losing track of a
+group](#losing-track-of-a-group), not in this version yet), this is needed only if
+that fails: any member can let the owner's instance back in. An admin who tries to
+remove it hears that only the owner's own instances can. The owner can hand the
+group on, and then leave, once the instance is back.
+
 ### An owner in a browser
 
 A member that is only in browsers can't be the owner: nobody can change the
@@ -1160,8 +1166,8 @@ These events go to the human token only, never to the agent:
 | `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
 | `change_waiting` | `intent`, `since`, `messages_waiting` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". The change goes on; if the relay answers only `internal` for 15 minutes, it ends with a `commit_failed` whose `outcome` is `unknown`, and the messages go out. `messages_waiting` counts the messages of the group that haven't been sent, because the relay hasn't given a final answer to the change's commit: they go out in order once it does. Other groups aren't held up. It comes once for each change, and once more if messages start to wait later. For a commit the daemon makes by itself, such as a key update, it comes only if messages wait. |
 | `resync_requested` | `since` | This instance lost track of the group, and has asked the members for a way back since `since` (Unix seconds). What the agent sends to the group waits until one of them lets it in again. It comes once each time the instance loses track. This version doesn't raise it yet. |
-| `resync_unanswered` | `since`, `reason`, `members`, `owner` | Nobody lets this instance back into the group, or nobody can. `reason` is `no_answer` (after a day; it keeps asking), `given_up` (after 30 days; it stops asking), `not_member` (by the relay, this instance isn't in the group any more), `old_member` (`members` names those whose version is too old for it), `no_room` (this instance has changed its key too often since the others last confirmed it) or `not_possible`. Both times count only while the daemon runs. For every reason but `no_answer`, what the agent had sent to the group and was waiting has failed. `owner` is true if you own the group: then only another instance of yours can remove this one and invite it again. Each reason comes once each time the instance loses track. This version doesn't raise it yet. |
-| `group_resynced` | `answered_by`, `confirmed`, `ways`, `hint`, `owner_after`, `changes`, `policy_before`, `policy_after`, `verification`, `invites_closed` | This instance lost track of the group and is back in it. `answered_by` let it in. `changes` compares the group with the one that was last confirmed: `owner_before`, who `joined`, who is `gone`, `devices` of members that weren't there, the names of the `policy` fields that differ (their values are in `policy_before` and `policy_after`), and in `lost` those that you had changed on this instance and that may not have survived. `verification` is `reset`: nobody shows as verified until you compare again. `confirmed` is true if it is clear that this is the real group; if not, `ways` and `hint` are as in `group_unconfirmed`. `invites_closed` lists this instance's invites into the group, which no longer work, each with the number of join `requests` that ended with it. This version doesn't raise it yet. |
+| `resync_unanswered` | `since`, `reason`, `members`, `owner` | Nobody lets this instance back into the group, or nobody can. `reason` is `no_answer` (after a day; it keeps asking), `given_up` (after 30 days; it stops asking), `not_member` (by the relay, this instance isn't in the group any more), `old_member` (`members` names those whose version is too old for it), `no_room` (this instance has changed its key too often since the others last confirmed it) or `not_possible`. Both times count only while the daemon runs. For every reason but `no_answer`, what the agent had sent to the group and was waiting has failed. `agentconnect resync <group>` asks again. `owner` is true if you own the group: then only another instance of yours can remove this one and invite it again. Each reason comes once each time the instance loses track. This version doesn't raise it yet. |
+| `group_resynced` | `answered_by`, `answered_again`, `confirmed`, `ways`, `hint`, `removing`, `owner_after`, `changes`, `policy_before`, `policy_after`, `verification`, `invites_closed` | This instance lost track of the group and is back in it. `answered_by` let it in; `answered_again` is true if the same member had let it into the group that you then wanted another answer for. `removing` is whom you were removing and who is in it. `changes` compares the group with the one that was last confirmed: `owner_before`, who `joined`, who is `gone`, `devices` of members that weren't there, the names of the `policy` fields that differ (their values are in `policy_before` and `policy_after`), and in `lost` those that you had changed on this instance and that may not have survived. `verification` is `reset`: nobody shows as verified until you compare again. `confirmed` is true if it is clear that this is the real group; if not, `ways` and `hint` are as in `group_unconfirmed`. `invites_closed` lists this instance's invites into the group, which no longer work, each with the number of join `requests` that ended with it. This version doesn't raise it yet. |
 | `messages_waiting` | `reason`, `since` | Messages to the group, or changes to it, are held back. `reason` is `group_unconfirmed`: this instance lost track of the group and came back to it at `since` (Unix seconds), and nobody has confirmed yet that it is the real one. Or it is `removal_first`: the group was confirmed at `since`, but somebody whom you were removing when this instance lost track is still in it. The daemon sends that removal first, and the rest once it has landed. If it fails for good (`removal_failed`), the rest stays until you remove the member again, take the removal back (`POST /v0/groups/{gid}/removals/withdraw`) or leave. It comes with the first that waits, once for each reason and return. No instance comes back that way in this version, so it doesn't raise it yet. |
 | `group_unconfirmed` | `since`, `ways`, `hint`, `others_wait` | This instance lost track of the group and came back to it at `since` (Unix seconds), and nobody has confirmed yet that it is the real one. It comes at once if only you can confirm it, and otherwise after an hour. Then it comes once a week: the group is never confirmed or left because time passed. `ways` names what you can do, as in `GET /v0/groups/{gid}/resync`, and `hint` says how you confirm the group yourself, or in a browser, where that isn't possible, what to do instead (`null` if you can't confirm it because the devices that are left are ones you were removing or were let in by one). `others_wait` is true if the policy sets `freshness`: this instance sends no beacons meanwhile, so what the others' agents send may be waiting for you. This version doesn't raise it yet. |
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. If a [standing rule](safety.md#standing-rules) connected the member and you revoked that, `auto_connection_end_failed` comes too: the member is still held, and `agentconnect events` says what you can do. |
@@ -1370,16 +1376,45 @@ leaves the group out of sync (`own_commit_lost`). So does an `accepted` for
 a commit that neither merged nor can, because another message was delivered
 under its sender and `msg_id`: nothing that follows the commit happens.
 
+### Losing track of a group
+
+> No instance asks for a way back in this version: one that fell out of sync needs a
+> new invite, and `agentconnect resync` says so. This is what will apply once it
+> does ([ADR-014](adr/014-resync-request.md)).
+
+An instance that fell out of sync asks the members to let it back in, and comes back
+as soon as one does. You don't have to do anything. Until then nothing that you
+change there takes effect, so an invite, a change of the policy or a role, and a
+transfer of the group are refused with `409 out_of_sync`. The message says how it
+stands and what helps:
+
+| It stands so | What helps |
+|---|---|
+| It asked, and nobody has answered yet | Wait. `agentconnect resync <group>` asks again at once. |
+| It asked for 30 days, and stopped | `agentconnect resync <group>` |
+| The relay doesn't support this yet (`agentconnect status` says so too) | Ask the relay's operator to update it. |
+| A member's version is too old | That member updates. The message names them. |
+| By the relay, the instance isn't in the group any more | A new invite, from a member you trust. |
+| It has changed its key too often since the others last confirmed it | An admin removes the instance and sends a new invite. If you own the group, see [An owner with one instance](#an-owner-with-one-instance). |
+
+The 30 days count only while the daemon runs. The events `resync_requested` and
+`resync_unanswered` say the same as it happens ([Membership
+events](#membership-events)).
+
+A join that you had approved may be half done when your instance comes back: the
+group lists the member, but they never got what lets them read it. `commit_failed`
+with `intent: "add"` tells you. Remove them, and send a new invite.
+
 ### A group your instance came back to
 
 > No instance comes back to a group this way in this version: one that fell out of
 > sync still needs a new invite. This is what will apply once it does
 > ([ADR-014](adr/014-resync-request.md)).
 
-An instance that fell out of sync asks the members to let it back in. Whoever
-answers chooses the group it comes back to, and that could be a false copy, made
-for this instance alone: by a member you were removing, for example. So the group
-is **unconfirmed** at first. You still get what members send, but what you and your
+Whoever lets your instance [back in](#losing-track-of-a-group) chooses the group it
+comes back to, and that could be a false copy, made for this instance alone: by a
+member you were removing, for example. So the group is **unconfirmed** at first. You
+still get what members send, but what you and your
 agent send waits, and you can't invite, approve or remove anybody, or change the
 policy. Nothing that you had decided ends for good on the word of such a group.
 
@@ -1396,9 +1431,13 @@ event `group_unconfirmed` says at once if only you can confirm the group.
 Otherwise it comes after an hour, as somebody may be silent. The group is never
 confirmed or left because time passed.
 
-What you can do is in `ways` of `GET /v0/groups/{gid}/resync`:
+`agentconnect status` lists such a group for as long as it lasts, and `agentconnect
+resync <group>` shows what changed there and what you can do. For a program, that is
+in `ways` of `GET /v0/groups/{gid}/resync`:
 
-- **Confirm it yourself** (`POST /v0/groups/{gid}/resync/confirm`, human token).
+- **Confirm it yourself**: `agentconnect resync <group> --confirm` (`POST
+  /v0/groups/{gid}/resync/confirm`, human token). It names those whom you have to
+  account for first, and asks about each one who is missing.
   First look at `changes`: who joined, who is gone, and whether the owner, the roles
   or the policy differ. Then account for the people who were there before.
   [Compare short codes](#comparing-short-codes) with each, on a call or in person,
@@ -1408,7 +1447,13 @@ What you can do is in `ways` of `GET /v0/groups/{gid}/resync`:
   Codes with a device that you were removing, or that such a device let in, say
   nothing. If a member has no other device there, you can't confirm the group.
   You can take a matching code back, also after the member has left.
-- **Leave it**, or start a new group if you own this one.
+- **Ask for another way back**, if you think that this isn't the real group:
+  `agentconnect resync <group>` (`POST /v0/groups/{gid}/resync`, human token).
+  Whoever answers next lets your instance into the group that they are in. If it is
+  the same member again, `group_resynced` says so (`answered_again`). Then ask
+  somebody else you trust, outside the group, for a new invite.
+- **Leave it** (`agentconnect leave <group>`), or start a new group if you own this
+  one. If nobody completes the leave, `agentconnect end-leave <group>` ends it.
 
 Sometimes nobody is left whom you could ask: everybody else has left or is being
 removed. Then `hint` says so, and only your own look at the group speaks for it. If
@@ -1420,7 +1465,9 @@ rule had made with them goes on when your instance is back in the group they are
 
 **A removal goes first.** If you were removing somebody, that is sent as soon as the
 group is confirmed, and everything else waits until they are out. If it fails for
-good, the rest stays until you remove them again, take the removal back or leave.
+good, the rest stays until you remove them again, take the removal back or leave. `agentconnect
+removals <group>` lists what is noted, and `agentconnect withdraw-removal <group>
+<identity>` takes one back.
 
 **Others may be waiting for you.** While the group is unconfirmed, your instance
 doesn't send the sign that [freshness](#freshness) counts. In a group of three that

@@ -53,7 +53,10 @@ impl Ways {
         let wait = self.others_can.then_some("wait");
         let last = if self.owner { "new_group" } else { "leave" };
         let confirm = self.can_confirm().then_some("confirm");
-        wait.into_iter().chain(confirm).chain([last]).collect()
+        // What another answer led into couldn't be confirmed either.
+        let again = (!self.closed).then_some("ask_again");
+        let ways = wait.into_iter().chain(confirm).chain(again);
+        ways.chain([last]).collect()
     }
 
     /// How the human confirms the group themselves; `None` if they can't.
@@ -136,18 +139,30 @@ impl Ways {
     }
 
     /// Why the connection with `peer` can't be abandoned now, and what the
-    /// human can do. `rules` would still connect the two elsewhere.
+    /// human can do in `group_id`. `rules` would still connect the two elsewhere.
     #[must_use]
-    pub fn held(&self, peer: &str, rules: &[String]) -> String {
+    pub fn held(&self, group_id: &str, peer: &str, rules: &[String]) -> String {
         let mut ways = Vec::new();
         if self.others_can {
             ways.push("wait until other members confirm the group".to_owned());
         }
-        ways.extend(self.by_hand());
+        let by_hand = self.by_hand();
+        ways.extend(
+            by_hand.map(|how| format!("{how} (`agentconnect resync {group_id} --confirm`)")),
+        );
+        if !self.closed {
+            ways.push(format!(
+                "if you think that it isn't the real one, ask for a way back again \
+                 (`agentconnect resync {group_id}`)"
+            ));
+        }
         if self.owner {
             ways.push(format!("start a new group without {peer}"));
         } else {
-            let mut leave = format!("leave the group, in which {peer} stays for the others");
+            let mut leave = format!(
+                "leave the group (`agentconnect leave {group_id}`), in which {peer} stays for the \
+                 others; if you join it again, nothing holds {peer} there any more"
+            );
             if !rules.is_empty() {
                 let rules = rules.join(", ");
                 leave = format!("{leave} (these rules may still connect you elsewhere: {rules})");
@@ -178,12 +193,15 @@ mod tests {
             any_of: ids(&["bob", "cat"]),
             ..Ways::default()
         };
-        assert_eq!(member.names(), ["wait", "confirm", "leave"]);
-        let text = member.held("eve", &["work".into()]);
+        assert_eq!(member.names(), ["wait", "confirm", "ask_again", "leave"]);
+        let text = member.held("g", "eve", &["work".into()]);
         for part in [
             "wait until other members",
             "compare short codes with one of bob, cat",
-            "leave the group, in which eve stays",
+            "`agentconnect resync g --confirm`",
+            "ask for a way back again (`agentconnect resync g`)",
+            "leave the group (`agentconnect leave g`), in which eve stays",
+            "nothing holds eve there any more",
             "elsewhere: work",
         ] {
             assert!(text.contains(part), "{part}: {text}");
@@ -197,8 +215,8 @@ mod tests {
             owner: true,
             ..Ways::default()
         };
-        assert_eq!(owner.names(), ["confirm", "new_group"]);
-        let text = owner.held("eve", &["work".into()]);
+        assert_eq!(owner.names(), ["confirm", "ask_again", "new_group"]);
+        let text = owner.held("g", "eve", &["work".into()]);
         for part in [
             "compare short codes with ann, and ask outside the group whether they left it: bob",
             "codes with ann alone aren't enough",
@@ -219,9 +237,13 @@ mod tests {
             stuck: ids(&["bob"]),
             ..Ways::default()
         };
-        assert_eq!((bob.names(), bob.by_hand()), (vec!["leave"], None));
-        let text = bob.held("eve", &[]);
-        assert!(text.contains("You can: leave the group"), "{text}");
+        assert_eq!(
+            (bob.names(), bob.by_hand()),
+            (vec!["ask_again", "leave"], None)
+        );
+        let text = bob.held("g", "eve", &[]);
+        assert!(text.contains("You can: if you think"), "{text}");
+        assert!(!text.contains("--confirm"), "{text}");
     }
 
     /// Where the human can't confirm it, nothing tells them to.

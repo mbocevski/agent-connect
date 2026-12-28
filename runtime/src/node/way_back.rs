@@ -24,8 +24,9 @@ use super::tx::InTx;
 use crate::after_commit;
 use crate::inbound::Failure;
 use crate::json_object;
-use crate::platform::{StorageError, Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::relay::Feature;
+use crate::resync::lost::WayBack;
 use crate::resync::{self, LIFETIME_SECS, Step};
 use crate::send::Stop;
 use crate::store::resyncs::{self, Live};
@@ -249,6 +250,61 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         Ok((due, held_up))
+    }
+
+    /// How it stands with the way back into `group_id`, for whom wants to change
+    /// that group from here.
+    pub(super) fn way_back(&self, tx: &dyn Tx, group_id: &str) -> Result<WayBack, StorageError> {
+        if !self.keeps_a_way_back() {
+            return Ok(WayBack::Off);
+        }
+        let asked = asking::get(tx, group_id)?;
+        if let Some(asked) = &asked {
+            if asked.over {
+                return Ok(WayBack::Over);
+            }
+            if let Some((why, who)) = &asked.unable {
+                return Ok(WayBack::Unable(why.clone(), who.clone()));
+            }
+        }
+        Ok(match asked {
+            _ if !self.missing_features().is_empty() => WayBack::OldRelay,
+            Some(asked) if asked.told.contains(told::REQUESTED) => WayBack::Asking(asked.ran),
+            _ => WayBack::Soon,
+        })
+    }
+
+    /// The human wants this instance to ask for a way back into `group_id` now, as
+    /// if it hadn't yet: the days it goes on for begin again. `answered` had let it
+    /// into the group that they don't trust. How it stands then.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub(super) fn ask_again(
+        &self,
+        group_id: &str,
+        answered: Option<String>,
+    ) -> Result<WayBack, Failure> {
+        let now = self.now_secs();
+        self.tx(|tx| {
+            let before = asking::get(tx, group_id)?.and_then(|a| a.answered);
+            asking::forget(tx, group_id)?;
+            if let Some(mut kept) = resyncs::get(tx, group_id)? {
+                // The live one goes out again, if it can still be answered.
+                kept.asked.sent_at = None;
+                resyncs::put(tx, group_id, &kept)?;
+            }
+            let mut asked = asking::begin(tx, group_id, now)?;
+            asked.answered = answered.or(before);
+            asking::put(tx, group_id, &asked)
+        })?;
+        if self.missing_features().is_empty() {
+            // Made at once, so that the human hears now if it isn't possible.
+            self.look(group_id, false)?;
+        }
+        self.wake_asking(group_id);
+        self.tx(|tx| self.way_back(tx, group_id))
     }
 
     /// What the connected relay lacks of what this node uses, by the names of

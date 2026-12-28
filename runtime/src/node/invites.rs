@@ -19,6 +19,7 @@ use crate::invites::InviteApiHost;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
+use crate::resync::lost::WayBack;
 use crate::store::invites::{self, InviteRow, NewInvite};
 use crate::store::{groups, kv, members, membership};
 
@@ -189,6 +190,10 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
     fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
         self.node
             .stored(|tx| membership::is_unconfirmed(tx, group_id))
+    }
+
+    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError> {
+        self.node.stored(|tx| self.node.way_back(tx, group_id))
     }
 
     fn add_invite(
