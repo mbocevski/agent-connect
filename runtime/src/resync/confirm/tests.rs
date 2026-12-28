@@ -424,3 +424,69 @@ fn no_code_of_a_barred_device_counts() {
         [false; 5]
     );
 }
+
+/// The human sees what is different from before: who came and went, with which
+/// device, what of the policy, and which of this instance's own changes didn't
+/// survive.
+#[test]
+fn the_changes_are_named() {
+    let ids = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|d| member(d).identity).collect() };
+    let names = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|n| (*n).to_owned()).collect() };
+    let mut c = back(&["me", "ann", "bob", "cat"]);
+    let same = c.view().changes();
+    assert_eq!((same.joined, same.devices), (vec![], vec![]));
+    assert_eq!((same.gone, same.policy, same.lost), Default::default());
+
+    c.members.retain(|m| m.identity != member("cat").identity);
+    c.members.push(member("eve"));
+    c.members.push(member("bob-2"));
+    c.policy.owner = member("bob").identity;
+    c.policy.vote_seq.insert(member("ann").identity, 1);
+    c.last.own_policy.max_members -= 1;
+    let got = c.view().changes();
+    assert_eq!(
+        (got.joined, got.devices),
+        (vec![member("eve")], vec![member("bob-2")])
+    );
+    assert_eq!(got.gone, ids(&["cat"]));
+    assert_eq!(got.policy, names(&["owner"]));
+    assert_eq!(got.lost, names(&["max_members", "owner"]));
+}
+
+/// Whether the members may still confirm the group by themselves, so that it
+/// makes sense to wait for them.
+#[test]
+fn it_is_known_at_once_that_only_the_person_can() {
+    type Known = (&'static str, Change, bool);
+    let cases: [Known; 5] = [
+        ("everybody is there", |_| {}, true),
+        ("one of two is to be removed", |c| c.bars("bob"), false),
+        (
+            "one of two is gone",
+            |c| c.members.retain(|m| *m != member("bob")),
+            false,
+        ),
+        (
+            "one of two has another device",
+            |c| c.members[2] = member("bob-2"),
+            false,
+        ),
+        ("somebody is new", |c| c.members.push(member("eve")), false),
+    ];
+    for (what, change, can) in cases {
+        let mut c = back(&["me", "ann", "bob"]);
+        change(&mut c);
+        assert_eq!(c.view().others_can(false), can, "{what}");
+    }
+    let mut c = back(&["me", "ann"]);
+    assert!(!c.view().others_can(true), "the policy names no anchor");
+    c.policies(|p| {
+        p.freshness = Some(Freshness {
+            interval: None,
+            anchor: Some("a".into()),
+            identities: 2,
+        });
+    });
+    assert!(c.view().others_can(true));
+    assert!(!c.view().others_can(false));
+}

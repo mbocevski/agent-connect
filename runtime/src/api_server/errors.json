@@ -386,6 +386,16 @@
   },
   {
     "status": 409,
+    "code": "resync_changed",
+    "meaning": "Confirm a group that this instance came back to: the group changed since you looked at it, or this instance came back to it once more. Look again (`GET /v0/groups/{gid}/resync`)."
+  },
+  {
+    "status": 409,
+    "code": "resync_unaccounted",
+    "meaning": "Confirm a group that this instance came back to: somebody who was in it is left to account for. The message names them. Also if you say that somebody left who is in the group: compare short codes with them."
+  },
+  {
+    "status": 409,
     "code": "rule_exists",
     "meaning": "Rule: a rule with this name exists."
   },

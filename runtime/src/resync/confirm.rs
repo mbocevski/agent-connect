@@ -215,6 +215,78 @@ impl Return<'_> {
         }
         open
     }
+
+    /// Whether so many are here who may confirm the group that they can do it
+    /// without the human. Otherwise nobody has to be waited for.
+    #[must_use]
+    pub fn others_can(&self, anchored: bool) -> bool {
+        let here = self.members.iter().filter(|m| self.counts(m));
+        let here: BTreeSet<&String> = here.map(|m| &m.identity).collect();
+        !self.needs_the_human() && (here.len() >= self.needed() || self.anchored(anchored))
+    }
+
+    /// What is different from the group that was last confirmed.
+    #[must_use]
+    pub fn changes(&self) -> Changes {
+        let was = |i: &str| self.last.roster.iter().any(|k| k.member.identity == i);
+        let is = |i: &str| self.members.iter().any(|m| m.identity == i);
+        let had = |m: &MemberInfo| {
+            let mut roster = self.last.roster.iter();
+            roster.any(|k| k.member.signature_key == m.signature_key)
+        };
+        let gone = self.last.roster.iter().map(|k| &k.member.identity);
+        Changes {
+            joined: self
+                .members
+                .iter()
+                .filter(|m| !was(&m.identity))
+                .cloned()
+                .collect(),
+            gone: gone.filter(|i| !is(i)).cloned().collect(),
+            devices: (self.members.iter())
+                .filter(|m| was(&m.identity) && !had(m))
+                .cloned()
+                .collect(),
+            policy: differ(&self.last.policy, self.policy),
+            lost: if self.last.own_policy == self.last.policy {
+                BTreeSet::new()
+            } else {
+                differ(&self.last.own_policy, self.policy)
+            },
+        }
+    }
+}
+
+/// What the human looks at before they confirm the group ([`Return::changes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    /// Every instance of an identity that wasn't there.
+    pub joined: Vec<MemberInfo>,
+    /// The identities that aren't there any more.
+    pub gone: BTreeSet<String>,
+    /// Instances that weren't there, of identities that were.
+    pub devices: Vec<MemberInfo>,
+    /// The fields of the policy that differ from the last confirmed one.
+    pub policy: BTreeSet<String>,
+    /// Those that differ from this instance's own newest policy, if it had
+    /// changed that itself: its change may not have survived.
+    pub lost: BTreeSet<String>,
+}
+
+/// The names of the fields that differ. What succession counts for itself is
+/// left out: it is nobody's choice.
+fn differ(a: &GroupPolicy, b: &GroupPolicy) -> BTreeSet<String> {
+    let fields = |p: &GroupPolicy| match serde_json::to_value(p) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    let (a, b) = (fields(a), fields(b));
+    let names = a.keys().chain(b.keys());
+    names
+        .filter(|n| !matches!(n.as_str(), "succession_round" | "vote_seq"))
+        .filter(|n| a.get(*n) != b.get(*n))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

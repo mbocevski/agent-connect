@@ -2,9 +2,10 @@
 //! members send into it. The rules by themselves are tested in
 //! [`crate::resync::confirm`].
 
-use super::unconfirmed::answer_of;
+use super::unconfirmed::{answer_of, back_online, message, queues, sends};
 use super::*;
 use crate::node::sas::tests::shows_a_code;
+use crate::pyjson::{dumps, loads};
 use crate::tokens::HumanDigest;
 
 const WAITS: &str = "SELECT key FROM kv WHERE key LIKE 'unconfirmed/%'";
@@ -76,12 +77,6 @@ async fn a_code_from_before_the_return_is_refused() {
     let verified = "SELECT identity FROM members WHERE verified = 1 AND identity != ''";
     assert!(!w.texts(verified).contains(&cat));
     let run = shows_a_code(&w.node, &w.group, &human, w.cat.client.instance());
-    eprintln!(
-        "DBG {:?} {:?} {:?}",
-        w.texts("SELECT identity || instances FROM members"),
-        w.texts("SELECT identity||' '||instance_id||' '||in_group||' '||since FROM admissions"),
-        w.texts("SELECT CAST(epoch AS TEXT) FROM groups")
-    );
     same(&run).unwrap();
     assert!(w.texts(verified).contains(&cat));
 }
@@ -122,6 +117,161 @@ async fn matching_codes_are_kept_with_the_return() {
         verify(false, None);
         assert_eq!(w.texts(COMPARED), ["[]"]);
     }
+}
+
+impl Trip {
+    /// What the person sees of the group.
+    fn looks(&self) -> Value {
+        let proof = HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let seen = self.node.resync_view(&human, &self.group).unwrap();
+        serde_json::from_str(&dumps(&seen)).unwrap()
+    }
+
+    /// The person confirms what they were `shown`, with those `out`: nothing, or
+    /// the code of the refusal.
+    fn confirms(&self, shown: &Value, out: &[&str]) -> Result<(), String> {
+        let proof = HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let body = json!({"shown": shown["shown"], "out": out}).to_string();
+        let body = loads(body.as_bytes(), 1 << 16).unwrap();
+        let said = self.node.confirm_resync(&human, &self.group, &body);
+        said.map(|_| ()).map_err(|e| e.code)
+    }
+
+    /// The person compares codes with `peer`, and they match.
+    fn compares(&self, peer: &Instance) {
+        let proof = HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let run = shows_a_code(&self.node, &self.group, &human, peer);
+        self.node
+            .verify_member(
+                &human,
+                &self.group,
+                peer.identity(),
+                true,
+                (Some(&run), None),
+            )
+            .unwrap();
+    }
+}
+
+fn named(list: &Value) -> Vec<&str> {
+    let all = list.as_array().unwrap().iter();
+    all.map(|one| one["identity"].as_str().unwrap()).collect()
+}
+
+const SAID: &str = "SELECT sender || ' ' || reason FROM audit WHERE kind = 'resync' ORDER BY seq";
+
+/// The person confirms the group themselves once somebody else than who let the
+/// node in has the same code. What waited goes out then, once, and confirming
+/// again changes nothing.
+#[tokio::test]
+async fn the_person_confirms_the_group_by_codes() {
+    let mut w = trip();
+    let mut peer = back_online(&mut w).await;
+    let [ann, cat] = [&w.ann, &w.cat].map(|m| m.client.instance().identity().to_owned());
+    queues(&w, &[message(&w, "a2a.message", "agent")]);
+    assert_eq!(sends(&w, &mut peer).await, Vec::<String>::new());
+    let shown = w.looks();
+    assert_eq!(shown["status"], "unconfirmed");
+    assert_eq!(shown["answered_by"]["identity"], *ann);
+    assert_eq!(
+        (&shown["needed"], &shown["others_can"]),
+        (&json!(2), &json!(true))
+    );
+    let mut open = named(&shown["to_account_for"]);
+    open.sort_unstable();
+    let mut both = [ann.as_str(), cat.as_str()];
+    both.sort_unstable();
+    assert_eq!(open, both);
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
+
+    w.compares(w.ann.client.instance());
+    let shown = w.looks();
+    assert_eq!(named(&shown["to_account_for"]), [&cat]);
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
+    // She is in the group, so she can't have left it.
+    assert_eq!(
+        w.confirms(&shown, &[&cat]).unwrap_err(),
+        "resync_unaccounted"
+    );
+    assert!(!w.is_confirmed());
+
+    w.compares(w.cat.client.instance());
+    let shown = w.looks();
+    assert_eq!(named(&shown["to_account_for"]), Vec::<&str>::new());
+    // The runs' own messages go out before: without them nobody could compare.
+    assert_ne!(sends(&w, &mut peer).await, Vec::<String>::new());
+    let waiting = "SELECT json_extract(payload, '$.msg_id') FROM outbox WHERE state = 'queued'";
+    assert_eq!(w.texts(waiting), ["a2a.message/agent"]);
+    w.confirms(&shown, &[]).unwrap();
+    assert!(w.is_confirmed());
+    assert_eq!(w.looks(), json!({"status": "confirmed"}));
+    w.confirms(&shown, &[]).unwrap();
+    assert_eq!(w.texts(SAID), ["human confirmed"]);
+    // And the beacon.
+    let went = sends(&w, &mut peer).await;
+    assert_eq!((went.len(), went[0].as_str()), (2, "a2a.message/agent"));
+    assert_eq!(w.texts(waiting), Vec::<String>::new());
+}
+
+/// A group that leaves somebody out isn't confirmed without their word, also if
+/// the codes of who let the node in match: that one may have made a false copy.
+/// The person sees who is gone, and the record keeps that they said so.
+#[tokio::test]
+async fn who_is_missing_has_to_say_so() {
+    let mut w = trip();
+    let cat = w.cat.client.instance().identity().to_owned();
+    w.missed();
+    w.cat_goes();
+    w.returns();
+    assert!(!w.is_confirmed());
+    w.compares(w.ann.client.instance());
+    let shown = w.looks();
+    assert_eq!(shown["others_can"], false);
+    assert_eq!(named(&shown["changes"]["gone"]), [&cat]);
+    let open = json!([{"identity": cat, "display_name": null, "in_group": false,
+        "answered": false}]);
+    assert_eq!(shown["to_account_for"], open);
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
+    assert_eq!(w.texts(SAID), Vec::<String>::new());
+    w.confirms(&shown, &[&cat]).unwrap();
+    assert!(w.is_confirmed());
+    assert_eq!(
+        w.texts(SAID),
+        [format!("{cat} said_out"), "human confirmed".into()]
+    );
+}
+
+/// What the person was shown is confirmed, and nothing that came after it: not
+/// the group after another change, nor another copy.
+#[tokio::test]
+async fn only_what_was_shown_is_confirmed() {
+    let mut w = trip();
+    w.missed();
+    w.returns();
+    w.compares(w.cat.client.instance());
+    let shown = w.looks();
+    w.both_read(|policy| policy.max_members -= 1);
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_changed");
+    let shown = w.looks();
+    assert_eq!(shown["changes"]["policy"], json!(["max_members"]));
+
+    w.clock.advance(Duration::from_hours(25));
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    w.returns();
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_changed");
+    let shown = w.looks();
+    assert_eq!(
+        shown["compared"],
+        json!([]),
+        "a code from before that return"
+    );
+    assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
+    assert!(!w.is_confirmed());
 }
 
 /// Once two people who were there before were heard, the group is confirmed. One

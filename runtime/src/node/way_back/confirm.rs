@@ -3,6 +3,8 @@
 //! counts for the return it was heard under: it is kept, looked at and acted on
 //! in the message's transaction.
 
+use std::collections::BTreeSet;
+
 use agentconnect_core::group::{LastConfirmed, MemberInfo};
 use agentconnect_core::policy::GroupPolicy;
 
@@ -12,11 +14,13 @@ use crate::node::fresh::FreshTx;
 use crate::node::groups::GroupsHost;
 use crate::node::tx::InTx;
 use crate::platform::{StorageError, Timer, Transport, Tx};
-use crate::resync::confirm::{Return, Verdict};
+use crate::resync::confirm::{Changes, Return, Verdict};
+use crate::store::policy::{AuditRow, audit_add};
 use crate::store::{admissions, groups, membership};
 
 /// The group as the core has it.
 struct Seen {
+    epoch: u64,
     last: LastConfirmed,
     members: Vec<MemberInfo>,
     policy: GroupPolicy,
@@ -140,6 +144,109 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
     Ok(())
 }
 
+/// The unconfirmed group as the person has to look at it.
+pub(in crate::node) struct View {
+    /// The group's epoch now: what the person was shown is of this one.
+    pub(in crate::node) epoch: u64,
+    pub(in crate::node) kept: membership::Unconfirmed,
+    pub(in crate::node) last: LastConfirmed,
+    pub(in crate::node) members: Vec<MemberInfo>,
+    pub(in crate::node) needed: usize,
+    /// Whether the members can still confirm it without the person.
+    pub(in crate::node) others_can: bool,
+    /// Whom the person has to account for first.
+    pub(in crate::node) open: BTreeSet<String>,
+    pub(in crate::node) changes: Changes,
+}
+
+impl View {
+    /// Those in the group that this instance tried to remove, one of their
+    /// instances at least.
+    pub(in crate::node) fn barred(&self) -> BTreeSet<String> {
+        let barred = self.last.roster.iter().filter(|k| k.barred);
+        let here = |m: &MemberInfo| self.members.iter().any(|n| n.mailbox_id == m.mailbox_id);
+        barred
+            .filter(|k| here(&k.member))
+            .map(|k| k.member.identity.clone())
+            .collect()
+    }
+}
+
+/// What the person sees of a group that isn't confirmed, with those `out` of
+/// whom they say that they left it; `None` for one that is confirmed.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn view<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    out: &BTreeSet<String>,
+) -> Result<Option<View>, Failure> {
+    // Nothing is left to confirm if the members did it a moment ago.
+    settle(t, group_id)?;
+    let Some(kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
+        return Ok(None);
+    };
+    let Some(seen) = look(t, group_id)? else {
+        return Ok(None);
+    };
+    let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
+    let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
+    let me = t.node.me();
+    let back = seen.back(&me, &admitted);
+    // Enough others spoke for it: the person only has to look at it.
+    let open = match back.verdict(&kept.heard, anchored) {
+        Verdict::Open => back.unaccounted(&kept.compared, out),
+        Verdict::Human | Verdict::Confirmed => BTreeSet::new(),
+    };
+    Ok(Some(View {
+        epoch: seen.epoch,
+        needed: back.needed(),
+        others_can: back.others_can(anchored),
+        changes: back.changes(),
+        open,
+        kept,
+        last: seen.last,
+        members: seen.members,
+    }))
+}
+
+/// The person confirms the group that they saw as `shown`, with those `out` of
+/// whom they say that they left it. The audit keeps that both were their word.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn by_hand<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    shown: &View,
+    out: &BTreeSet<String>,
+) -> Result<(), Failure> {
+    let was = |i: &&String| shown.last.roster.iter().any(|k| k.member.identity == **i);
+    let said = out.iter().filter(was).map(|i| (i.as_str(), "said_out"));
+    for (sender, reason) in said.chain([("human", "confirmed")]) {
+        let row = AuditRow {
+            group_id,
+            at: t.now_secs(),
+            direction: "local",
+            sender,
+            msg_id: "",
+            kind: "resync",
+            size: 0,
+            decision: "approved",
+            reason,
+        };
+        t.stored(|tx| audit_add(tx, &row, t.node.kept.audit))?;
+    }
+    let host = GroupsHost::new(t);
+    host.confirm(group_id, Some(&shown.last.request))
+        .map_err(|e| host.failure(group_id, e))?;
+    tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed_by_hand");
+    Ok(())
+}
+
 /// The group, if the core says that it isn't confirmed.
 fn look<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
@@ -151,6 +258,7 @@ fn look<T: Transport + 'static, M: Timer + 'static>(
             return Ok(None);
         };
         Ok(Some(Seen {
+            epoch: group.epoch(),
             last,
             members: group.members()?,
             policy: group.policy()?,

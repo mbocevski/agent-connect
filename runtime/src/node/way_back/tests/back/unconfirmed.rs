@@ -418,7 +418,7 @@ impl Trip {
 }
 
 /// The node is back in the group, connected, with nothing queued.
-async fn back_online(w: &mut Trip) -> Peer {
+pub(super) async fn back_online(w: &mut Trip) -> Peer {
     w.missed();
     w.returns();
     let peer = incoming_peer(&w.node, &mut w.incoming).await;
@@ -432,7 +432,7 @@ async fn back_online(w: &mut Trip) -> Peer {
 }
 
 /// A message of the node's; its `msg_id` says what it is.
-fn message(w: &Trip, kind: &str, origin: &str) -> (&'static str, Value) {
+pub(super) fn message(w: &Trip, kind: &str, origin: &str) -> (&'static str, Value) {
     let mut inner: Value = serde_json::from_slice(&saying(w.node.instance())).unwrap();
     inner["kind"] = kind.into();
     inner["origin"] = origin.into();
@@ -445,7 +445,7 @@ fn message(w: &Trip, kind: &str, origin: &str) -> (&'static str, Value) {
     )
 }
 
-fn queues(w: &Trip, rows: &[(&str, Value)]) {
+pub(super) fn queues(w: &Trip, rows: &[(&str, Value)]) {
     for (kind, payload) in rows {
         write(
             &w.node,

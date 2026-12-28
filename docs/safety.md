@@ -946,13 +946,18 @@ approval decision:
 | `seq` | The row's sequence number. |
 | `group_id` | The group. |
 | `at` | Unix seconds. |
-| `direction` | `in` or `out`. |
+| `direction` | `in` or `out`, or `local` for what only the human did. |
 | `sender` | The sending identity. |
 | `msg_id` | The message, or empty for a send that was refused. |
 | `kind` | The message kind. |
 | `size` | The size of the inner message in bytes. |
 | `decision` | `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. |
 | `reason` | Why: `too_large`, `rate_limited`, `require_approval`, `not_addressed` and so on. |
+
+When you confirm a group that your instance came back to, that is a row
+with `kind` `resync`, `decision` `approved` and reason `confirmed`, and
+`sender` is `human`. Each member of whom you said that they left it gets a
+row of their own before it, with reason `said_out`.
 
 The log never holds a message body. It lives in the daemon's encrypted
 database ([ADR-003](adr/003-daemon-storage-encryption.md)). Rows older than

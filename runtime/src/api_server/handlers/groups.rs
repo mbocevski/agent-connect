@@ -21,6 +21,8 @@ pub(super) const NAMES: &[&str] = &[
     "_remove",
     "_removals",
     "_withdraw_removal",
+    "_resync",
+    "_confirm_resync",
     "_leave",
     "_end_leave",
     "_stay",
@@ -52,6 +54,8 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: b
         "_remove" if ALL => remove(node, req),
         "_removals" if ALL => removals(node, req),
         "_withdraw_removal" if ALL => withdraw_removal(node, req),
+        "_resync" if ALL => resync(node, req),
+        "_confirm_resync" if ALL => confirm_resync(node, req),
         "_leave" => leave(node, req),
         "_end_leave" if ALL => end_leave(node, req),
         "_stay" => stay(node, req),
@@ -146,6 +150,28 @@ pub(super) fn withdraw_removal<'a, T: Transport + 'static, M: Timer + 'static>(
         return ready(Err(human_only()));
     };
     ready(node.withdraw_removal(human, req.params.path("gid"), &req.body))
+}
+
+/// `GET /v0/groups/{gid}/resync`.
+pub(super) fn resync<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.resync_view(human, req.params.path("gid")))
+}
+
+/// `POST /v0/groups/{gid}/resync/confirm`.
+pub(super) fn confirm_resync<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.confirm_resync(human, req.params.path("gid"), &req.body))
 }
 
 /// `POST /v0/groups/{gid}/leave`.
