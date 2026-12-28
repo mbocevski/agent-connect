@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import pytest
 
@@ -86,15 +87,49 @@ async def ran(nodes: list[Node]) -> None:
         await asyncio.sleep(0.005)
 
 
+#: Per proxy: how many application messages its node had sent at the last step
+#: that saw a new one, how long ago that is on the shared clock, and on which
+#: connection: a node that restarted plans its beacons anew.
+_since_sent: WeakKeyDictionary[RelayProxy, tuple[int, float, int]] = WeakKeyDictionary()
+
+
+async def beaconed(nodes: list[Node], step: float, earlier: dict[str, int]) -> None:
+    """``step`` seconds passed: wait for each node that sent nothing for an
+    interval, since its beacon is due by then, and then until the others
+    processed what was sent after the first ``earlier`` messages of each: a
+    member never sees what was sent before it joined. However slow the machine
+    is, the clock doesn't outrun a beacon by more than a step.
+
+    With a filter or a fork at a proxy the relay isn't honest, and what it
+    keeps back never arrives: then only the sending is waited for."""
+    for n in nodes:
+        sent = n.proxy.sent_application
+        link = len(n.proxy.handshakes)
+        before, quiet, on = _since_sent.get(n.proxy, (earlier[n.name], 0.0, link))
+        quiet = step if on != link else quiet + step
+        if len(sent) == before and quiet >= T:
+            await n.wait(lambda sent=sent, before=before: len(sent) > before)
+        _since_sent[n.proxy] = (len(sent), quiet if len(sent) == before else 0.0, link)
+    if any(n.proxy.server_filters or n.proxy.client_filters for n in nodes):
+        return
+    for n in nodes:
+        others = [
+            m for o in nodes if o is not n for m in o.proxy.sent_application[earlier[o.name] :]
+        ]
+        await n.wait(lambda n=n, others=others: n.proxy.acked.issuperset(others))
+
+
 async def tick(cluster: Cluster, nodes: list[Node], gid: str, seconds: float) -> None:
     """Let ``seconds`` pass in steps: after each, every node's beacon timer
-    has run (:func:`ran`)."""
+    has run (:func:`ran`), and the beacons due arrived (:func:`beaconed`)."""
+    earlier = {n.name: len(n.proxy.sent_application) for n in nodes}
     left = seconds
     while left > 0:
         step = min(STEP, left)
         left -= step
         await cluster.advance(step)
         await ran(nodes)
+        await beaconed(nodes, step, earlier)
 
 
 async def test_an_honest_group_stays_fresh_across_a_commit(cluster: Cluster) -> None:
