@@ -28,7 +28,7 @@ fn refused(status: u16, code: &str, message: impl Into<String>) -> Stop {
 }
 
 /// The names that the members gave themselves.
-struct Names(Vec<MemberRow>);
+pub(in crate::node) struct Names(pub(in crate::node) Vec<MemberRow>);
 
 impl Names {
     fn of(&self, identity: &str) -> Json {
@@ -37,7 +37,7 @@ impl Names {
         name.map_or(Json::Null, Json::from)
     }
 
-    fn person(&self, identity: &str) -> Json {
+    pub(in crate::node) fn person(&self, identity: &str) -> Json {
         json_object! {"identity": identity, "display_name": self.of(identity)}
     }
 
@@ -60,6 +60,20 @@ fn seen_as(view: &View) -> String {
     format!("{}.{}", b64(&view.last.request), view.epoch)
 }
 
+/// What changed since the group was last confirmed.
+pub(in crate::node) fn changes(view: &View, names: &Names) -> Json {
+    let changes = &view.changes;
+    let devices = |all: &[MemberInfo]| Json::Array(all.iter().map(|m| names.device(m)).collect());
+    json_object! {
+        "owner_before": view.last.policy.owner.as_str(),
+        "joined": devices(&changes.joined),
+        "gone": Json::Array(changes.gone.iter().map(|i| names.person(i)).collect()),
+        "devices": devices(&changes.devices),
+        "policy": list(&changes.policy),
+        "lost": list(&changes.lost),
+    }
+}
+
 fn shown(view: &View, names: &Names) -> Json {
     let answered = &view.last.answered_by.identity;
     let here = |identity: &str| view.members.iter().any(|m| m.identity == identity);
@@ -72,8 +86,6 @@ fn shown(view: &View, names: &Names) -> Json {
             "codes_count": here(identity) && !view.ways.stuck.contains(identity),
         }
     });
-    let changes = &view.changes;
-    let devices = |all: &[MemberInfo]| Json::Array(all.iter().map(|m| names.device(m)).collect());
     json_object! {
         "status": "unconfirmed",
         "shown": seen_as(view),
@@ -87,14 +99,7 @@ fn shown(view: &View, names: &Names) -> Json {
         "compared": list(&view.kept.compared),
         "removing": Json::Array(view.barred().iter().map(|i| names.person(i)).collect()),
         "to_account_for": Json::Array(open.collect()),
-        "changes": json_object! {
-            "owner_before": view.last.policy.owner.as_str(),
-            "joined": devices(&changes.joined),
-            "gone": Json::Array(changes.gone.iter().map(|i| names.person(i)).collect()),
-            "devices": devices(&changes.devices),
-            "policy": list(&changes.policy),
-            "lost": list(&changes.lost),
-        },
+        "changes": changes(view, names),
     }
 }
 

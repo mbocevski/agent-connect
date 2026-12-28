@@ -1962,6 +1962,61 @@ def test_events_say_what_became_of_the_way_back(fake: Fake) -> None:
     assert "\x1b" not in lines[2]
 
 
+def test_events_say_what_a_return_changed(fake: Fake) -> None:
+    ann, dan = (
+        {"identity": f"ac:v0:{name}", "display_name": name.title()} for name in ("ann", "dan")
+    )
+    changes: dict[str, Any] = {"owner_before": "ac:v0:ann", "joined": [], "gone": []}
+    data = {
+        "answered_by": ann,
+        "confirmed": True,
+        "owner_after": "ac:v0:ann",
+        "changes": changes,
+        "invites_closed": [],
+    }
+    lines = [line.strip() for line in shown_event(fake, "group_resynced", data)[0][1:]]
+    assert lines == [
+        "This device lost track of the group and is back in it. Ann (ac:v0:ann) let it in.",
+        "Nobody in it shows as verified any more: compare short codes again.",
+    ]
+    data = {
+        **data,
+        "confirmed": False,
+        "ways": ["wait", "confirm"],
+        "hint": "compare with ann",
+        "owner_after": "ac:v0:dan",
+        "changes": {
+            **changes,
+            "joined": [dan, dan],
+            "gone": [{"identity": "ac:v0:eve", "display_name": None}],
+            "devices": [ann],
+            "policy": ["admins", "\x1b[31m"],
+            "lost": ["invite"],
+        },
+        "invites_closed": [{"invite_id": "i1", "requests": 2}, {"invite_id": "i2", "requests": 0}],
+    }
+    said = " ".join(shown_event(fake, "group_resynced", data)[0][1:])
+    for part in (
+        "The owner is now ac:v0:dan. It was ac:v0:ann.",
+        "New in the group: Dan (ac:v0:dan).",
+        "Not in the group any more: ac:v0:eve.",
+        "a device that is new to this one: Ann (ac:v0:ann).",
+        "Changed in the group's policy: admins, ",
+        "may be lost, so look at it again: invite.",
+        "Nobody has confirmed yet",
+        "can confirm it by themselves",
+        "don't work any more: i1, i2.",
+        "ended 2 request(s)",
+        "`agentconnect invite create --group",
+    ):
+        assert part in said
+    assert "\x1b" not in said
+    said = " ".join(shown_event(fake, "group_resynced", {**data, "ways": ["confirm"]})[0])
+    assert "You can compare with ann." in said
+    # From a runtime that says less.
+    assert len(shown_event(fake, "group_resynced", {"changes": None})[0]) > 1
+
+
 def test_events_say_that_a_connection_goes_on(fake: Fake) -> None:
     lines, _ = shown_event(fake, "auto_connection_resumed", {"held": False})
     assert "had not ended after all" in lines[1]

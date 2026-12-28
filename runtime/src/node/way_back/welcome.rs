@@ -186,6 +186,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 older: BTreeSet::from_iter(joiner.opened_before_join(gid, &key, true)?),
                 ..Unconfirmed::default()
             };
+            let closing = t.stored(|tx| super::told::open_invites(tx, group_id))?;
             t.stored(|tx| {
                 for (sender, id) in &replaced {
                     inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
@@ -224,8 +225,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if !join.leave_again(group_id)? {
                 renew_key(t, group_id)?;
             }
+            let view = super::confirm::unsettled(t, group_id, &BTreeSet::new())?;
             // A pair needs nobody else.
             super::confirm::settle(t, group_id)?;
+            super::told::returned(t, group_id, view.as_ref(), &closing)?;
             t.failpoints("welcome")
         })
     }

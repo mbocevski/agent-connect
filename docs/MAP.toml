@@ -186,6 +186,7 @@ code = [
     "runtime/src/sas.rs",
     "runtime/src/silent.rs",
     "runtime/src/succession.rs",
+    "daemon/src/agentconnect/return_notices.py",
     "daemon/src/agentconnect/role_notices.py",
     "daemon/src/agentconnect/succession_notices.py",
 ]
@@ -348,6 +349,7 @@ paths = [
     "runtime/src/sas.rs",
     "runtime/src/silent.rs",
     "runtime/src/succession.rs",
+    "daemon/src/agentconnect/return_notices.py",
     "daemon/src/agentconnect/role_notices.py",
     "daemon/src/agentconnect/succession_notices.py",
     "core/src/policy.rs",

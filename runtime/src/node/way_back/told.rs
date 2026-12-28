@@ -1,14 +1,21 @@
 //! What the human hears of the asking: that this instance asked, that nobody
-//! will answer or did, and that it stops ([`crate::store::asking`]).
+//! will answer or did, and that it stops ([`crate::store::asking`]). And of the
+//! return: who let it in, and what is different.
 
+use std::collections::BTreeMap;
+
+use agentconnect_core::encoding::b64;
+
+use super::confirm::View;
 use crate::inbound::Failure;
 use crate::json_object;
 use crate::node::Node;
+use crate::node::api::resync::{Names, changes};
 use crate::node::tx::InTx;
-use crate::platform::{Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::resync::{GIVE_UP_SECS, UNANSWERED_SECS};
-use crate::store::{asking, groups};
+use crate::store::{asking, groups, invites, members, membership};
 
 /// How long until what is counted while the runtime runs is looked at again at
 /// the soonest: it is counted about once a minute.
@@ -67,6 +74,93 @@ pub(super) fn unanswered<T: Transport + 'static, M: Timer + 'static>(
             "members": Json::Array(who.iter().map(|i| Json::from(i.as_str())).collect()),
         }
     })
+}
+
+/// This instance's invites into the group, which a return closes, each with the
+/// number of join requests that end with it: those that wait for the human, and
+/// those that they approved and that aren't in yet.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn open_invites(
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<BTreeMap<String, u64>, StorageError> {
+    let mut open = BTreeMap::new();
+    for status in ["open", "registering"] {
+        let of_group = invites::invites(tx, status)?.into_iter();
+        let of_group = of_group.filter(|i| i.group_id == group_id);
+        open.extend(of_group.map(|i| (i.invite_id, 0)));
+    }
+    if open.is_empty() {
+        return Ok(open);
+    }
+    for status in ["pending", "approving"] {
+        for request in invites::approvals(tx, status)? {
+            if let Some(waiting) = open.get_mut(&request.invite_id) {
+                *waiting += 1;
+            }
+        }
+    }
+    Ok(open)
+}
+
+/// This instance is back in the group, as `view` has it: the human hears who let
+/// it in, what is different, and what it takes to confirm the group. The agent
+/// hears that what it knew may not hold any more. `closed` are the invites of
+/// before.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn returned<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    view: Option<&View>,
+    closed: &BTreeMap<String, u64>,
+) -> Result<(), Failure> {
+    let (names, group, unconfirmed) = t.stored(|tx| {
+        Ok((
+            Names(members::of(tx, group_id)?),
+            groups::get(tx, group_id)?,
+            membership::is_unconfirmed(tx, group_id)?,
+        ))
+    })?;
+    let policy = group.map_or(serde_json::Value::Null, |g| g.policy);
+    let before = view.and_then(|v| serde_json::to_value(&v.last.policy).ok());
+    let differ = |of: &serde_json::Value| {
+        let fields = view.into_iter().flat_map(|v| &v.changes.policy);
+        Json::Object(fields.map(|f| (f.clone(), Json::from(&of[f]))).collect())
+    };
+    let closed = closed.iter().map(|(id, requests)| {
+        json_object! {"invite_id": id.as_str(), "requests": *requests}
+    });
+    let ways = view.filter(|_| unconfirmed).map(|v| &v.ways);
+    let names_of = |w: &crate::resync::ways::Ways| {
+        Json::Array(w.names().into_iter().map(Json::from).collect())
+    };
+    let data = json_object! {
+        "answered_by": view.map_or(Json::Null, |v| names.person(&v.last.answered_by.identity)),
+        "confirmed": !unconfirmed,
+        "ways": ways.map_or_else(|| Json::Array(Vec::new()), names_of),
+        "hint": ways.and_then(crate::resync::ways::Ways::hint).map_or(Json::Null, Json::from),
+        "owner_after": Json::from(&policy["owner"]),
+        "changes": view.map_or(Json::Null, |v| changes(v, &names)),
+        "policy_before": before.as_ref().map_or(Json::Null, differ),
+        "policy_after": differ(&policy),
+        "verification": "reset",
+        "invites_closed": Json::Array(closed.collect()),
+    };
+    // One that the store lost after the core confirmed the group has no number.
+    let cause = view.map(|v| format!("return/{}", b64(&v.last.request)));
+    t.emit(Some(group_id), "group_resynced", cause.as_deref(), &data)?;
+    t.emit(
+        Some(group_id),
+        "resynced",
+        cause.as_deref(),
+        &Json::Object(Vec::new()),
+    )
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {

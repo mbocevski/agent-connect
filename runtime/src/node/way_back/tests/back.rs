@@ -15,6 +15,7 @@ mod decided;
 mod heard;
 mod leaving;
 mod removing;
+mod telling;
 mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time

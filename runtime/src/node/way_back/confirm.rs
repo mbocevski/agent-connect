@@ -191,6 +191,19 @@ pub(in crate::node) fn view<T: Transport + 'static, M: Timer + 'static>(
 ) -> Result<Option<View>, Failure> {
     // Nothing is left to confirm if the members did it a moment ago.
     settle(t, group_id)?;
+    unsettled(t, group_id, out)
+}
+
+/// [`view`], also if enough speaks for the group already.
+///
+/// # Errors
+///
+/// [`view`]'s.
+pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    out: &BTreeSet<String>,
+) -> Result<Option<View>, Failure> {
     let Some(kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
         return Ok(None);
     };

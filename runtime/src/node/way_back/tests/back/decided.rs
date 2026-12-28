@@ -68,7 +68,10 @@ pub(super) const ENDS: i64 = 4_000_000_000;
 
 impl Trip {
     /// Ann changes the policy. Her commit.
-    fn ann_sets(&mut self, change: impl FnOnce(&mut agentconnect_core::GroupPolicy)) -> Vec<u8> {
+    pub(super) fn ann_sets(
+        &mut self,
+        change: impl FnOnce(&mut agentconnect_core::GroupPolicy),
+    ) -> Vec<u8> {
         let ann = &mut self.ann;
         let mut policy = ann.group.policy().unwrap();
         change(&mut policy);

@@ -202,8 +202,9 @@ list leaves out what only the human is told:
   `roles_held` (who holds a role, for a new instance of the owner), `removal_failed` (whom a
   failed removal was for), `change_waiting` (a change that neither landed nor failed for 10
   minutes, and how many messages wait for it, [groups.md](groups.md#membership-events)),
-  `resync_requested` and `resync_unanswered` (this instance lost track of a group and asked
-  for a way back, or nobody gives it one, [groups.md](groups.md#membership-events)),
+  `resync_requested`, `resync_unanswered` and `group_resynced` (this instance lost track of a
+  group and asked for a way back, nobody gives it one, or it is back,
+  [groups.md](groups.md#membership-events)),
   `messages_waiting` (messages held back after this instance came back to a group,
   [groups.md](groups.md#membership-events)),
   `group_unconfirmed` (nobody has confirmed the group that this instance came back to,
@@ -252,7 +253,7 @@ still in step ([groups.md](groups.md#messages-missed-while-offline)).
 Membership changes raise `member_joined`, `instance_joined`,
 `member_leaving`, `member_left`, `member_removed`, `instance_left`,
 `instance_removed`, `policy_changed` and `role_changed` for the other
-members, and `left`, `removed`, `rejoined` and `leave_blocked` for this instance; both
+members, and `left`, `removed`, `rejoined`, `resynced` and `leave_blocked` for this instance; both
 tokens see them. Each comes from the commit itself, with the committer's
 identity as `by`. `floor_changed` reports a new floor holder, moderator or
 mode ([groups.md](groups.md#floor-control)). Their data is in

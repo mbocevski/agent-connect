@@ -27,7 +27,7 @@ pub mod knocks;
 mod listing;
 mod named;
 mod removals;
-mod resync;
+pub(in crate::node) mod resync;
 mod safety;
 mod send;
 #[cfg(any(test, not(feature = "native")))]
