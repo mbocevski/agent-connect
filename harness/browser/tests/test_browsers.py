@@ -1458,15 +1458,31 @@ class Watched(NamedTuple):
         assert (got["unconsumed"], got["integrity"]) == (0, ["ok"])
 
 
+async def heard(member: Member, group: str) -> None:
+    """`member` holds the one message that a joiner sends by itself, what it
+    accepts. A test that notes what `member` holds before that takes it for
+    something new."""
+    until = asyncio.get_running_loop().time() + 30
+    while True:
+        inbox = (await holds(member, group))["inbox"]
+        # The owner's commit or Welcome, and the joiner.
+        senders = {sender.removeprefix("welcome:") for sender, _, _ in inbox}
+        if len(senders) == 2:
+            return
+        assert asyncio.get_running_loop().time() < until, inbox
+        await asyncio.sleep(0.05)
+
+
 async def watched(page: Page, relay: RelayProcess) -> Watched:
     main, owner, control = (Member(page, relay, name) for name in ("main", "owner", "control"))
     for member in (main, owner, control):
         await member.open()
     group = (await owner.done("POST", "/v0/groups", {"name": "Stopped"}))["group_id"]
-    for member in (control, main):
+    for member, told in ((control, owner), (main, control)):
         url = (await owner.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
         await member.done("POST", "/v0/invites/accept", {"url": url})
         await joined(owner, group, member)
+        await heard(told, group)
     return Watched(main, owner, control, group)
 
 
