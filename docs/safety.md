@@ -817,7 +817,8 @@ messages that wait for you, whoever ended it.
 - **A message that waited for the group to be verified** (`require_verified`)
   becomes a held message, with a `message_held` event and
   `approval_ttl_secs` from then on. The limits and the `reason` are those for a
-  device that is gone.
+  device that is gone. The same goes for what waited in a group that was out of
+  sync, whatever its rules.
 - **Your list** marks both: `group_ended: true` in the API, and a line in
   `agentconnect approvals`.
 - **If you approve one,** your agent gets it, marked as from a sender that isn't

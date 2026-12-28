@@ -367,3 +367,145 @@ async fn codes_that_differ_after_the_groups_end_drop_what_waits() {
         assert_eq!(unknown.unwrap_err().code, "not_found");
     }
 }
+
+/// A message of the peer's that the core has opened, as its envelope and its
+/// event.
+fn arrives(group: &str, msg_id: &str) -> (serde_json::Value, serde_json::Value) {
+    let instance = "00000000000000aa";
+    let inner = serde_json::json!({
+        "v": 0, "seq": 1, "sender": PEER, "instance_id": instance, "to": ["*"],
+        "hop": 0, "origin": "human", "kind": "a2a.message",
+        "body": {"message": {"messageId": msg_id, "role": "ROLE_USER", "parts": [{"text": "hi"}]}},
+    });
+    let env = serde_json::json!({
+        "v": 0, "kind": "application", "group_id": group, "epoch": 0,
+        "msg_id": msg_id, "sender": "mb-peer", "ct": "AA",
+    });
+    let event = serde_json::json!({
+        "type": "application", "epoch": 0,
+        "plaintext": agentconnect_core::encoding::b64(inner.to_string().as_bytes()),
+        "sender": {"identity": PEER, "instance_id_hex": instance, "mailbox_id": "mb-peer"},
+    });
+    (env, event)
+}
+
+/// The human reports that short codes differ. The leave it starts isn't
+/// waited for.
+async fn codes_differ(node: &Arc<Native>, group: &str) {
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    tokio::select! {
+        told = node.sas_mismatch(&human, group, None) => { told.unwrap(); }
+        () = settle() => {}
+    }
+}
+
+/// A message that couldn't be saved is tried again. Once the group has ended
+/// meanwhile, nobody gets it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_saved_only_after_the_groups_end_is_dropped() {
+    for ends in ["codes differ", "removed", "left"] {
+        let (_dir, node, group, _timer) = opened();
+        let (env, event) = arrives(&group, "m-late");
+        write(
+            &node,
+            "CREATE TRIGGER full BEFORE INSERT ON inbox BEGIN SELECT RAISE(ABORT, 'full'); END",
+            &[],
+        );
+        crate::receive::finish(&*node, &env, &event, false, "receive")
+            .await
+            .unwrap_err();
+        write(&node, "DROP TRIGGER full", &[]);
+        assert_eq!(number(&node, "SELECT count(*) FROM inbox"), 0);
+        match ends {
+            "codes differ" => codes_differ(&node, &group).await,
+            ends => end(&node, &group, ends == "removed").await,
+        }
+        crate::receive::finish(&*node, &env, &event, false, "receive")
+            .await
+            .unwrap();
+        assert_eq!(state(&node, "m-late"), "dropped", "{ends}");
+    }
+}
+
+/// The group ends on another thread after the message's step found it active:
+/// the step sees it in its own transaction, and nobody gets the message.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_whose_group_ends_as_it_is_saved_is_dropped() {
+    for ends in ["codes differ", "removed", "left"] {
+        let (_dir, node, group, _timer) = opened();
+        let (env, event) = arrives(&group, "m-late");
+        match ends {
+            "codes differ" => codes_differ(&node, &group).await,
+            ends => end(&node, &group, ends == "removed").await,
+        }
+        let applied = node.apply_effects("receive", &env, &event, true);
+        assert_eq!(applied.unwrap(), "dropped", "{ends}");
+        assert_eq!(state(&node, "m-late"), "dropped", "{ends}");
+        assert_eq!(listed(&node).as_array().unwrap().len(), 0, "{ends}");
+    }
+}
+
+/// A group that was out of sync when it ended: what waits is the human's to
+/// decide, whatever the group's rules were.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_that_ends_out_of_sync_holds_what_waits() {
+    for removed in [true, false] {
+        let (_dir, node, group, _timer) = opened();
+        waits(&node, &group, &device(PEER, STAYS), "m-1", "{}");
+        write(&node, "UPDATE groups SET out_of_sync = 1", &[]);
+        let a = Recorder::new("a", Mode::Ack);
+        end(&node, &group, removed).await;
+        start(&node, &[&a], &["a"]);
+        settle().await;
+        assert_eq!(a.calls.load(Ordering::SeqCst), 0, "removed: {removed}");
+        assert_eq!(state(&node, "m-1"), "held");
+        approve(&node, &hold_of(&node, "m-1"));
+        wake(&node).await;
+        assert_eq!(a.msg_ids(), ["m-1"]);
+    }
+}
+
+/// The human approved a message after the group's end, and this instance
+/// joins the group again before the agent got it: the group's rules as they
+/// are then decide, and the approval from before doesn't count for a sender
+/// who isn't in it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approval_from_before_doesnt_count_in_the_group_joined_again() {
+    let (_dir, node, group, _timer) = verified_group();
+    let hold = held(&node, &group, "m-1");
+    let known = node
+        .tx(|tx| crate::store::admissions::load(tx, &group))
+        .unwrap();
+    // Not `end`: the core forgets the group with it, and the join needs it.
+    write(&node, "UPDATE groups SET status = 'removed'", &[]);
+    approve(&node, &hold);
+    assert_eq!(state(&node, "m-1"), "pending");
+    node.transact(None, |t| {
+        let host = crate::node::groups::GroupsHost::new(t);
+        let back = crate::groups::rejoin::rejoined(&host, &group, "Again", "");
+        crate::node::apply::run_to_end(back).unwrap().unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state(&node, "m-1"), "pending", "nobody is verified yet");
+    // Everybody who is in it now is; the sender isn't in it.
+    node.tx(|tx| crate::store::admissions::save(tx, &group, &known))
+        .unwrap();
+    set_member(
+        &node,
+        &group,
+        &serde_json::json!([
+            {"instance_id": format!("id-{STAYS}"), "mailbox_id": STAYS, "confirmed": true}
+        ]),
+    );
+    wake(&node).await;
+    assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state(&node, "m-1"), "held", "asked about once more");
+    let waits = "SELECT count(*) FROM held WHERE status = 'pending' AND msg_id = 'm-1'";
+    assert_eq!(number(&node, waits), 1);
+}
