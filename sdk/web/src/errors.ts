@@ -44,7 +44,15 @@ export type CallCode =
   /** The relay can't be reached now. */
   | "offline"
   /** Too much at once: try again later. */
-  | "busy";
+  | "busy"
+  /** A call that needs a click of the person came without one, or with one from
+   * before what it answers. Nothing was done: ask for the click again. */
+  | "needs_click"
+  /** `same` came too late, or for a comparison that isn't the last one. */
+  | "compare_again"
+  /** Two comparisons with this member ended with a warning. Show the text, and
+   * offer `different(groupId)` and `compare(…, { again: true })`. */
+  | "comparison_stopped";
 
 export type ErrorCode = Reason | CallCode;
 
@@ -70,6 +78,10 @@ const TEXTS: Readonly<Record<CallCode | "other", string>> = {
   wrong_relay: "This invite is for another relay than this app's.",
   offline: "The relay can't be reached now. Try again later.",
   busy: "That was too much at once. Try again later.",
+  needs_click: "Only the person can do this, with a click made for it. Ask them to click again.",
+  compare_again: "This code doesn't count any more. That is no sign of an attack: compare again.",
+  comparison_stopped:
+    "Comparisons with this member ended twice without a code. Somebody in the middle causes this, but so does a relay that drops messages, or an ordinary change to the group. If the other person saw a code, or no comparison comes to an end, treat it as different codes. Otherwise you can compare again.",
   other: "This didn't work. Try again later.",
 };
 
@@ -91,6 +103,7 @@ const CODES: Readonly<Record<string, CallCode>> = {
   bad_invite: "invite_over",
   wrong_relay: "wrong_relay",
   relay_unreachable: "offline",
+  sas_stopped: "comparison_stopped",
   busy: "busy",
   rate_limited: "busy",
 };
@@ -107,6 +120,9 @@ export interface Answer {
   readonly status: number;
   readonly body: unknown;
 }
+
+/** An error of the package's own. */
+export const refusal = (code: CallCode): AgentConnectError => new AgentConnectError(code, TEXTS[code]);
 
 /** For the runtime's `code`, or the supervisor's. */
 export function failed(code: unknown): AgentConnectError {

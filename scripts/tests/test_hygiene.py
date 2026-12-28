@@ -40,6 +40,7 @@ CONDUCTOR = "orches" + "trator"
         f"{GEN} with {AI.capitalize()} Code",
         f"docs: written in {AI.capitalize()} Code",
         "docs: thanks \U0001f916",
+        '["\U0001f916", "made this"]',
         f"chore: close {PLAN} task 12",
         f"# written with {AI} help",
         f"see {VENDOR} docs",
@@ -95,6 +96,7 @@ def test_rejects(text: str) -> None:
         f"stopped: an {DOER} reports Ack or Retry",
         f"and an {CONDUCTOR} would then restart a working directory",
         "the team leads the release",
+        '  ["\U0001f916", "Robot"],',
     ],
 )
 def test_allows(text: str) -> None:

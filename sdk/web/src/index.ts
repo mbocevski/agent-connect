@@ -6,7 +6,8 @@ import { groupCalls } from "./groups.js";
 import { Messages, type Ask } from "./messages.js";
 import type { AgentRoutes } from "./routes.gen.js";
 import type { State as Told } from "./runtime/supervisor.js";
-import type { GroupInfo, GroupSummary, Invite, OnGroups, OnMessage, SendOptions, Sent } from "./types.js";
+import { PersonSide } from "./person.js";
+import type { GroupInfo, GroupSummary, Invite, OnGroups, OnMessage, OnPerson, SendOptions, Sent } from "./types.js";
 
 export { AgentConnectError } from "./errors.js";
 export type { CallCode, ErrorCode, Reason } from "./errors.js";
@@ -43,6 +44,8 @@ export interface OpenOptions {
   /** Without it, messages wait in this browser: the newest 10,000. */
   readonly onMessage?: OnMessage;
   readonly onGroups?: OnGroups;
+  /** Without it, nobody can compare codes here or see their notices. */
+  readonly onPerson?: OnPerson;
 }
 
 export interface Member {
@@ -67,7 +70,7 @@ export interface Member {
   stop(): Promise<void>;
 }
 
-const FUNCTIONS = ["onState", "onMessage", "onGroups"] as const;
+const FUNCTIONS = ["onState", "onMessage", "onGroups", "onPerson"] as const;
 const OPTIONS = ["relay", "name", "displayName", ...FUNCTIONS];
 // How often it is asked whether it has its relay: nothing tells by itself.
 const ASK_MS = 2000;
@@ -117,7 +120,7 @@ function told(state: Told, connected: boolean, answers: boolean): State {
  * Fails if it gives up before it was open once; by then it has tried several
  * times, for up to a minute and a half, unless trying again changes nothing. */
 export async function openMember(options: OpenOptions): Promise<Member> {
-  const { relay, name, displayName, onState, onMessage, onGroups } = checked(options);
+  const { relay, name, displayName, onState, onMessage, onGroups, onPerson } = checked(options);
   return new Promise((resolve, reject) => {
     let identity: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -147,6 +150,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     };
     const request: Ask = async (name, ...args) => answered(await call(name, ...args));
     const messages = onMessage && new Messages(request, onMessage);
+    const person = onPerson && new PersonSide({ request, messages, onPerson, safely });
     // One answer holds a part of the events, so until there are no more.
     const readEvents = async () => {
       for (let more = true; more; ) {
@@ -182,7 +186,9 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         say(mine);
       }
       // `onState` can stop it or start it anew.
-      if (mine !== running || !changed) return;
+      if (mine !== running) return;
+      void person?.look();
+      if (!changed) return;
       changed = false;
       safely(() => onGroups?.());
     };
@@ -203,6 +209,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         changed = true;
         void ask();
       } else if (state.state === "gave_up" && identity === undefined) {
+        person?.close();
         stopping = supervisor.stop();
         reject(new AgentConnectError(state.why, state.help));
       }
@@ -215,13 +222,15 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         start: () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
         open: async (call) => {
           const settings = { relay: { url: relay }, daemon: { display_name: displayName } };
-          const opened = (await call("open", name, settings, false)) as string;
+          const opened = (await call("open", name, settings, person !== undefined)) as string;
           // The browser deleted everything meanwhile, and this is a new member.
           if (opened !== (identity ??= opened)) throw Object.assign(new Error("another member"), { why: "lost" });
         },
         tell,
+        human: person ? (handle) => person.got(handle) : null,
       });
     } catch {
+      person?.close();
       reject(new AgentConnectError("worker", "No worker can be made here."));
       return;
     }
@@ -241,6 +250,8 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       clearTimeout(timer);
       running = undefined;
       messages?.pause();
+      // The person said that codes differ, and that isn't recorded yet.
+      await person?.finish(STOP_MS);
       let late: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         // Its files are closed even if that fails, and there is nobody to ask again.

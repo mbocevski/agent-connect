@@ -1,8 +1,8 @@
 # AgentConnect in a browser page
 
-This package runs an AgentConnect member in a web page. It isn't published. So
-far a member joins groups, sends and gets messages and leaves; what the person
-does, such as comparing codes, is missing.
+This package runs an AgentConnect member in a web page. It isn't published. A
+member joins groups, sends and gets messages and leaves, and its person compares
+short codes and reads their notices.
 
 ```js
 import { openMember } from "@agentconnect/web";
@@ -21,7 +21,8 @@ const member = await openMember({
 await member.acceptInvite(link);
 ```
 
-`onMessage` and `onGroups` are called only once `openMember` is done.
+`onMessage` and `onGroups` are called only once `openMember` is done, `onPerson`
+once before that.
 
 ## The member's life
 
@@ -71,6 +72,86 @@ await member.acceptInvite(link);
   (until a person approves it). None of these says that somebody got it.
 - **Errors** have a `code` from a fixed list. `interrupted` means that nobody
   knows whether the call was carried out: look before you repeat it.
+
+## The person's part
+
+Whether two members are who they say they are is decided by two people who compare
+a short code. `onPerson` gets the controls for that, and for leaving, staying and
+the person's notices. **Give them to no agent**, nor anything they answer: some
+notices say what the rules did with a message, which its sender mustn't learn.
+
+```js
+let person;
+const member = await openMember({ relay, name, displayName, onPerson: (p) => (person = p) });
+
+let comparison;
+startButton.onclick = async () => {
+  comparison = await person.compare(groupId, identity);
+  for (show(comparison); comparison.state !== "over"; show(comparison)) {
+    comparison = await comparison.next();
+  }
+};
+sameButton.onclick = () => comparison.same();
+differentButton.onclick = () => comparison.different();
+```
+
+### What to show
+
+- **Before `compare`:** whom it is with, by name and `fingerprint`, and that
+  nobody has confirmed the name. Both people start it, on a call or in person,
+  never over the group itself.
+- **With the code, both questions:** does the other person see the same code? And
+  do they see the same two labels, `mine` and `theirs` the other way round?
+  Without the second, somebody can stand between two devices of the same people.
+- **`help`** at each step, and "treat this as different codes" beside it when
+  `offerDifferent` is true.
+- **`remaining` after `same`:** the member's devices that aren't confirmed yet.
+  Each needs a comparison of its own, with `device`. `null` means that this one is
+  confirmed and the others couldn't be read.
+
+The code is in the page, so any script there can read it. That isn't enough for
+an attack: what counts is that two people compare it over another channel.
+
+### Clicks
+
+`compare`, `leave`, `stay`, `same`, `otherStarted` and `otherLabels`
+need a click of the person in the window that called `openMember`, and each a
+click of its own. For the last three it has to come after the comparison was
+handed out. Without one they fail with `needs_click` and nothing is done: ask for
+the click again. So:
+
+- Call them straight from a button's click. A button used by keyboard works; the
+  Enter key in a text field doesn't, nor a button in a frame of its own.
+- This stops an agent's code that answers by itself. It doesn't stop a script
+  that waits for any click of the person, so keep such scripts out of the page.
+- It was tried in Chromium, Firefox and WebKit as Playwright ships them, not in
+  the released Safari, on phones or with screen readers. A browser that can't tell
+  about clicks refuses these calls.
+
+### When the codes differ
+
+- **`different()`** is never refused for want of a click or as too late. From the
+  call on, `onMessage` gets nothing more of that group. A handler at work isn't
+  stopped. The member leaves the group.
+- **It is done only when it resolves.** Until then say so, and warn before the
+  page is closed: nothing is kept of an answer that isn't recorded, and after a
+  reload the group goes on as before. Ask the person again then;
+  `person.different(groupId)` needs no comparison.
+- **The same code but other labels** goes to `otherLabels`. It answers `mirrored`
+  (they are the same after all), `check` (read them again, then send them with
+  `sure`), `compare_with` (compare once more with that device), `unclear` (compare
+  again, or say `different`) or `left`.
+
+### Notices
+
+They come oldest first, up to 200 at a time. Pass as `seen` only the last
+one that the person saw: it and all before it count as read. If `more` is true,
+newer ones wait behind these, and they may be urgent, such as an owner who asks
+everyone to leave. A member can cause many notices on purpose, so show these and
+ask on. `onNotices` says when to look.
+
+This app can't confirm a device without comparing, block or remove anybody, or
+approve what waits for approval.
 
 Only what the package's main file exports is its interface. Everything else can
 change in any release.

@@ -32,6 +32,8 @@ interface Held {
 }
 
 interface Entry extends Held {
+  /** Its group was left as its handler was at work: it is over with that. */
+  gone?: boolean;
   /** When the call that got it began: the lease is no older. */
   at: number;
   payload: Record<string, unknown>;
@@ -65,6 +67,11 @@ export class Messages {
   /** Handled, but the runtime hasn't confirmed that yet. */
   readonly #done = new Set<number>();
   readonly #attempts = new Map<number, number>();
+  /** Groups of which nothing is given out for now. */
+  readonly #blocked = new Set<string>();
+  /** Groups of which everything was dropped, with the last call begun before
+   * that: what comes with it or an earlier one is dropped too. */
+  readonly #forgotten = new Map<string, number>();
   /** Counts the starts and pauses: what belongs to an earlier one ends. */
   #turn = 0;
   #running = false;
@@ -97,6 +104,31 @@ export class Messages {
     }
   }
 
+  /** Gives out nothing more of this group. What is held stays, for `release`. */
+  block(groupId: string): void {
+    this.#blocked.add(groupId);
+  }
+
+  /** Goes on with a group that was blocked, in order. */
+  release(groupId: string): void {
+    const group = this.#groups.get(groupId);
+    if (this.#blocked.delete(groupId) && group) this.#next(groupId, group);
+  }
+
+  /** The runtime dropped all it had of this group, and so does this. What comes
+   * with a later call is given out: the group can be joined anew. */
+  forget(groupId: string): void {
+    this.#blocked.delete(groupId);
+    this.#forgotten.set(groupId, this.#calls);
+    const group = this.#groups.get(groupId);
+    if (!group) return;
+    if (group.retry !== null) clearTimeout(group.retry);
+    for (const { id } of group.ready) this.#attempts.delete(id);
+    [group.ready, group.parked, group.retry, group.asked] = [[], [], null, 0];
+    if (group.working) group.working.gone = true;
+    else this.#groups.delete(groupId);
+  }
+
   async #take(turn: number): Promise<void> {
     while (turn === this.#turn) {
       const call = ++this.#calls;
@@ -111,7 +143,7 @@ export class Messages {
       }
       if (turn !== this.#turn) return;
       for (const { delivery_id, message } of batch?.deliveries ?? []) {
-        this.#came({ id: Number(delivery_id), lease: batch?.lease ?? "", at: asked, payload: message });
+        this.#came({ id: Number(delivery_id), lease: batch?.lease ?? "", at: asked, payload: message }, call);
       }
       if (batch && !batch.more) this.#answered = call;
       for (const [id, group] of this.#groups) this.#next(id, group);
@@ -121,10 +153,11 @@ export class Messages {
     }
   }
 
-  #came(entry: Entry): void {
+  #came(entry: Entry, call: number): void {
     const { id, lease, at, payload } = entry;
     if (this.#done.has(id)) return this.#acknowledge(id, lease);
     const groupId = String((payload["group"] as { id?: unknown } | undefined)?.id);
+    if (call <= (this.#forgotten.get(groupId) ?? 0)) return;
     let group = this.#groups.get(groupId);
     if (!group) {
       group = { ready: [], parked: [], working: null, retry: null, asked: 0 };
@@ -145,7 +178,7 @@ export class Messages {
   }
 
   #next(id: string, group: Group): void {
-    if (!this.#running || group.working || group.retry !== null) return;
+    if (!this.#running || this.#blocked.has(id) || group.working || group.retry !== null) return;
     if (this.#answered <= group.asked) return;
     const first = group.ready[0];
     const age = first ? Date.now() - first.at : 0;
@@ -180,10 +213,17 @@ export class Messages {
     try {
       await this.#handle(message(entry.payload, attempt));
       this.#attempts.delete(entry.id);
-      this.#done.add(entry.id);
-      if (this.#running) this.#acknowledge(entry.id, entry.lease);
+      if (!entry.gone) {
+        this.#done.add(entry.id);
+        if (this.#running) this.#acknowledge(entry.id, entry.lease);
+      }
     } catch (e) {
       reportError(e);
+      if (entry.gone) {
+        this.#attempts.delete(entry.id);
+        group.working = null;
+        return this.#next(id, group);
+      }
       this.#attempts.set(entry.id, attempt);
       if (this.#running) group.ready.unshift(entry);
       group.retry = setTimeout(() => {
