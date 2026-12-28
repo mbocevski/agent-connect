@@ -576,7 +576,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The store's.
     #[allow(clippy::cast_precision_loss)] // unix seconds
-    async fn mismatch_leave_step(&self) -> Result<Option<f64>, Failure> {
+    pub(super) async fn mismatch_leave_step(&self) -> Result<Option<f64>, Failure> {
         self.expire_mismatch_leaves()?;
         let mut times = Vec::new();
         for (group, leave) in self.leaves_under_way()? {
@@ -835,6 +835,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
             leave.handed_over = true;
             let host = GroupsHost::new(t);
+            let unconfirmed = host
+                .with_group(id, |g, client| Ok(g.unconfirmed(client)?.is_some()))
+                .map_err(|e: groups::GroupError| host.failure(id, e))?;
+            if unconfirmed {
+                // It would reach a false copy only.
+                return Ok(None);
+            }
             let new_owner = groups::next_owner(&host, group).map_err(|e| host.failure(id, e))?;
             Ok(new_owner.map(|to| groups::build_hand_over(&host, id, &to)))
         })?;

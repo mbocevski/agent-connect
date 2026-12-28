@@ -411,6 +411,11 @@ impl MemberHost for Host<'_> {
 }
 
 impl FollowupHost for Host<'_> {
+    /// The vectors know no return by re-sync: the policy in force.
+    fn confirmed_policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        self.policy(group_id)
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,

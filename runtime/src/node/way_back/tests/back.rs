@@ -11,6 +11,7 @@ use crate::journal::step;
 use crate::platform::Action;
 
 mod decided;
+mod leaving;
 mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time

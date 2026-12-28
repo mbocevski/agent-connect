@@ -175,7 +175,7 @@ async fn a_decision_about_somebody_missing_holds() {
 }
 
 /// What the outbox sends: the `msg_id` of a message, the kind of the rest.
-async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
+pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
     let mut worker = std::pin::pin!(w.node.outbox_worker());
     let mut sent = Vec::new();
     for _ in 0..200 {
