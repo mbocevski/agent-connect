@@ -326,6 +326,8 @@ def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
             "Short codes don't help here: the devices of those who are left are ones that you "
             "were removing, or were let in by one."
         )
+        if "wait" in ways:
+            lines.append("The members who are there can still confirm it by themselves.")
     else:
         if "wait" not in ways:
             lines.append("The members who are there can't confirm it by themselves: it takes you.")

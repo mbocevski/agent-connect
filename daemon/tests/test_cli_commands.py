@@ -1956,6 +1956,9 @@ def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:
     lines, _ = shown_event(fake, "group_unconfirmed", {**data, "ways": ["leave"], "hint": None})
     assert "Short codes don't help here" in lines[2]
     assert [line.strip() for line in lines[3:4]] == ["Or leave the group."]
+    data = {**data, "ways": ["wait", "leave"], "hint": None}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "can still confirm it by themselves" in lines[3]
     # From a runtime that says less.
     assert len(shown_event(fake, "group_unconfirmed", {"ways": None})[0]) > 1
 
