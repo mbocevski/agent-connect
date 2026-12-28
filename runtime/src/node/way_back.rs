@@ -324,8 +324,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Err(why) => {
                     // A member that can't take one back, or a group that this
                     // instance isn't in: later, when that may have changed.
-                    let (group, why) = (crate::log::hid_str(Some(group_id)), why.kind());
-                    tracing::info!(%group, error = why.as_str(), "resync_not_possible");
+                    let (group, why) = (crate::log::hid_str(Some(group_id)), why.kind().as_str());
+                    tracing::info!(%group, error = why, "resync_not_possible");
                     self.give_up_waiting(group_id);
                     return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
                 }
