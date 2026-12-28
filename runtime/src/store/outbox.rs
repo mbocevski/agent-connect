@@ -248,7 +248,8 @@ pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError
 }
 
 /// Whether a leave of the group waits, or a change that isn't one the runtime
-/// makes by itself. A row that can't be read counts.
+/// makes by itself. A row that can't be read counts. Not one that waits for the
+/// group to be confirmed: nothing may wait for that one in turn.
 ///
 /// # Errors
 ///
@@ -259,7 +260,11 @@ pub fn asked_change(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
          AND kind IN ('commit', 'proposal')",
         &[t(group_id)],
     )?;
+    let unconfirmed = super::membership::is_unconfirmed(tx, group_id)?;
     Ok(found.iter().any(|r| {
+        if unconfirmed && matches!(&r[0], SqlValue::Text(kind) if kind == "commit") {
+            return false;
+        }
         let own = payload(&r[1]).is_ok_and(|p| {
             let kind = p.get("intent").and_then(|i| i.get("type"));
             matches!(kind, Some(Json::String(k)) if crate::commit::OWN_INTENTS.contains(&k.as_str()))

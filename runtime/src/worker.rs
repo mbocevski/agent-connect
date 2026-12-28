@@ -149,7 +149,7 @@ pub trait WorkerHost: Sync {
 }
 
 /// Python's truth value of a JSON value.
-fn truthy(v: Option<&Json>) -> bool {
+pub(crate) fn truthy(v: Option<&Json>) -> bool {
     match v {
         None | Some(Json::Null) => false,
         Some(Json::Bool(b)) => *b,

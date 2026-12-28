@@ -26,6 +26,7 @@ struct Trip {
     _dir: tempfile::TempDir,
     node: Memory,
     clock: Arc<FakeClock>,
+    incoming: Incoming,
     group: String,
     ann: Member,
     cat: Member,
@@ -72,7 +73,8 @@ fn let_in<S: Store>(
 /// The node, Ann, who made the group, and Cat. All keep what a way back needs.
 fn trip() -> Trip {
     let clock = Arc::new(FakeClock::new(Duration::from_secs(NOW)));
-    let (transport, _) = MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
     let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
     let (ann, cat) = (member(&clock, "ann"), member(&clock, "cat"));
@@ -99,6 +101,7 @@ fn trip() -> Trip {
         _dir: dir,
         node,
         clock,
+        incoming,
         group: id,
         ann: Member { client: ann, group },
         cat: Member {

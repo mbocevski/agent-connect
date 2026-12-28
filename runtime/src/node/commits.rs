@@ -281,6 +281,28 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
         }
     }
 
+    /// [`CommitHost::build`], unless this instance came back to the group since
+    /// the row was chosen: then the row waits for the group to be confirmed.
+    /// Whatever the building said was of a group that may be a false copy, and
+    /// nothing ends by that. A return after this makes the core drop the commit.
+    fn build_known(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let built = self.build(group_id, intent);
+        if !crate::resync::commit_goes_unconfirmed(intent) {
+            let unconfirmed = self.core(group_id, |c, g| {
+                let unconfirmed = g.unconfirmed(c)?.is_some();
+                if unconfirmed && built.is_ok() {
+                    g.discard_pending_commit(c)?;
+                }
+                Ok(unconfirmed)
+            });
+            // A group that the core can't tell of has its answer from the building.
+            if matches!(unconfirmed, Ok(true)) {
+                return Err(NotBuilt::Retry(Stop::Transient));
+            }
+        }
+        built
+    }
+
     /// The policy `intent` sets, planned in a node transaction through the
     /// groups' host (the present identities, a departed role's return), and
     /// the epoch whose policy it was planned against.
@@ -522,7 +544,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         payload: &mut dyn FnMut(Built) -> Json,
     ) -> Result<(), NotBuilt> {
         if !matches!(text(intent, "type"), Some("remove" | "remove_instances")) {
-            let out = self.build(group_id, intent)?;
+            let out = self.build_known(group_id, intent)?;
             return self
                 .store_payload(seq, &payload(out))
                 .map_err(NotBuilt::Retry);
@@ -536,7 +558,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 // Its next turn reads what it is now.
                 return Ok(Err(NotBuilt::Retry(Stop::Transient)));
             }
-            match self.build(group_id, intent) {
+            match self.build_known(group_id, intent) {
                 Ok(out) => outbox::update(tx, seq, Some(&payload(out)), None).map(Ok),
                 Err(why) => Ok(Err(why)),
             }

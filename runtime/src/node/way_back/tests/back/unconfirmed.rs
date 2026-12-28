@@ -3,6 +3,8 @@
 
 use super::decided::{CONNECTIONS, ENDS, QUEUED, TOLD};
 use super::*;
+use crate::node::outbox::tests::incoming_peer;
+use agentconnect_core::policy::RemovePermission;
 
 /// `who` answers what the node asked, in the group as `who` has it.
 fn answer_of(who: &mut Member, w: &Trip, asked: &Live) -> Value {
@@ -168,4 +170,182 @@ async fn a_decision_about_somebody_missing_holds() {
         assert_eq!(removals[0].contains("remove_instances"), !whole, "{how}");
         assert!(removals[0].contains(&cat), "{how}: {removals:?}");
     }
+}
+
+/// What the outbox sends: the `msg_id` of a message, the kind of the rest.
+async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
+    let mut worker = std::pin::pin!(w.node.outbox_worker());
+    let mut sent = Vec::new();
+    for _ in 0..200 {
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        tokio::task::yield_now().await;
+        let Ok(frame) = peer.from_runtime.try_recv() else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let env = &frame["env"];
+        let msg_id = env["msg_id"].as_str().unwrap();
+        say(peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        let kind = env["kind"].as_str().unwrap();
+        sent.push(if kind == "application" { msg_id } else { kind }.to_owned());
+    }
+    sent
+}
+
+impl Trip {
+    /// The node's person is an admin, and admins may remove members.
+    fn removes_members(&mut self) {
+        let me = self.node.me();
+        self.both_read(|policy| {
+            policy.admins.push(me);
+            policy.remove = RemovePermission::Admins;
+        });
+    }
+}
+
+/// The node is back in the group, connected, with nothing queued.
+async fn back_online(w: &mut Trip) -> Peer {
+    w.missed();
+    w.returns();
+    let peer = incoming_peer(&w.node, &mut w.incoming).await;
+    held_since_now(&w.node);
+    w.clock.advance(Duration::from_secs(61));
+    let now = w.node.now_secs();
+    let renewed = format!("UPDATE groups SET last_own_commit_at = {now}, msgs_since_commit = 0");
+    write(&w.node, &renewed);
+    write(&w.node, "DELETE FROM outbox");
+    peer
+}
+
+/// A message of the node's; its `msg_id` says what it is.
+fn message(w: &Trip, kind: &str, origin: &str) -> (&'static str, Value) {
+    let mut inner: Value = serde_json::from_slice(&saying(w.node.instance())).unwrap();
+    inner["kind"] = kind.into();
+    inner["origin"] = origin.into();
+    if kind != "a2a.message" {
+        inner["body"] = json!({});
+    }
+    (
+        "app",
+        json!({"msg_id": format!("{kind}/{origin}"), "inner": inner}),
+    )
+}
+
+fn queues(w: &Trip, rows: &[(&str, Value)]) {
+    for (kind, payload) in rows {
+        write(
+            &w.node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                 VALUES ('{kind}', '{}', '{payload}', 'queued', 0)",
+                w.group
+            ),
+        );
+    }
+}
+
+const OPEN: &str = "SELECT kind || ' ' || state FROM outbox WHERE state != 'done' ORDER BY seq";
+
+/// Until the group is confirmed, only what every copy may see goes out, past
+/// what waits before it. The rest goes then, each once and in its order.
+#[tokio::test]
+async fn nothing_is_said_or_changed_in_an_unconfirmed_group() {
+    let mut w = trip();
+    w.removes_members();
+    let cat = w.cat.client.instance().identity().to_owned();
+    let mut peer = back_online(&mut w).await;
+    let rows = [
+        message(&w, "a2a.message", "agent"),
+        message(&w, "control.pause", "human"),
+        (
+            "commit",
+            json!({"intent": {"type": "remove", "identity": cat}}),
+        ),
+        message(&w, "control.beacon", "agent"),
+        message(&w, "control.capabilities", "agent"),
+        ("commit", json!({"intent": {"type": "update"}})),
+        message(&w, "control.leave", "human"),
+    ];
+    queues(&w, &rows);
+    let goes = [
+        "control.beacon/agent",
+        "control.capabilities/agent",
+        "commit",
+        "control.leave/human",
+    ];
+    assert_eq!(sends(&w, &mut peer).await, goes);
+    assert_eq!(w.texts(OPEN), ["app queued", "app queued", "commit queued"]);
+
+    w.confirmed();
+    let goes = ["a2a.message/agent", "control.pause/human", "commit"];
+    assert_eq!(sends(&w, &mut peer).await, goes);
+    assert_eq!(w.texts(OPEN), Vec::<String>::new());
+}
+
+/// The same if the node came back just after a row was chosen, when the store
+/// didn't say yet that the group isn't confirmed: the core does. Nothing goes
+/// out and nothing is finished, not even the removal of somebody who isn't in
+/// the copy.
+#[tokio::test]
+async fn a_row_chosen_before_the_return_waits_too() {
+    for (what, there) in [("message", true), ("removal", true), ("removal", false)] {
+        let mut w = trip();
+        w.removes_members();
+        let mut cat = w.cat.client.instance().identity().to_owned();
+        if !there {
+            cat = member(&w.clock, "somebody else")
+                .instance()
+                .identity()
+                .to_owned();
+        }
+        let mut peer = back_online(&mut w).await;
+        write(&w.node, "DELETE FROM kv WHERE key LIKE 'unconfirmed/%'");
+        let row = if what == "message" {
+            message(&w, "a2a.message", "agent")
+        } else {
+            (
+                "commit",
+                json!({"intent": {"type": "remove", "identity": cat}}),
+            )
+        };
+        let waits = format!("{} queued", row.0);
+        queues(&w, &[row]);
+        let none = Vec::<String>::new();
+        assert_eq!(sends(&w, &mut peer).await, none, "{what}, there: {there}");
+        assert_eq!(w.texts(OPEN), [waits], "{what}, there: {there}");
+    }
+}
+
+/// The node goes on renewing its key while a change waits for the group to be
+/// confirmed.
+#[tokio::test]
+async fn a_waiting_change_stops_no_new_key() {
+    let mut w = trip();
+    w.removes_members();
+    let cat = w.cat.client.instance().identity().to_owned();
+    let _peer = back_online(&mut w).await;
+    crate::receive::Dispatching::caught_up(&w.node, w.node.link.connections());
+    assert!(w.node.link_drained());
+    queues(
+        &w,
+        &[(
+            "commit",
+            json!({"intent": {"type": "remove", "identity": cat}}),
+        )],
+    );
+    let look = || {
+        let check = |t: &InTx<'_, _, _>| crate::node::renewal::check(t, &w.group);
+        w.node.transact(None, check).unwrap();
+    };
+    look();
+    // The renewal is due now.
+    let key = crate::groups::renewal::key(&w.group);
+    let due = format!(
+        "UPDATE kv SET value = json_set(value, '$.from', {}, '$.after', 0) WHERE key = '{key}'",
+        w.node.now_secs()
+    );
+    write(&w.node, &due);
+    look();
+    let renewals = "SELECT 1 FROM outbox WHERE payload LIKE '%\"update\"%'";
+    assert_eq!(w.texts(renewals), ["1"]);
 }
