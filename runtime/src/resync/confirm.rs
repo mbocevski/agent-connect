@@ -10,7 +10,8 @@ use agentconnect_core::policy::GroupPolicy;
 
 use crate::admissions::{Admissions, Instance, LetIn};
 
-/// So many other identities have to be heard if the policy names no number.
+/// So many other identities have to be heard at least, whatever the policy says:
+/// whoever let this instance back in doesn't confirm the group alone.
 const HEARD: usize = 2;
 
 /// The group as this instance last knew it for sure, and as it is now.
@@ -56,7 +57,9 @@ fn anchor(policy: &GroupPolicy) -> Option<&str> {
 fn needed(policy: &GroupPolicy) -> usize {
     let own = policy.freshness.as_ref().filter(|f| f.interval.is_some());
     own.map_or(HEARD, |f| {
-        usize::try_from(f.identities).unwrap_or(usize::MAX)
+        usize::try_from(f.identities)
+            .unwrap_or(usize::MAX)
+            .max(HEARD)
     })
 }
 
@@ -105,13 +108,17 @@ impl Return<'_> {
         needed(&self.last.policy).max(needed(&self.last.own_policy))
     }
 
-    /// Whether the group is confirmed once `heard` were heard: identities of
-    /// those that count ([`Self::counts`]). `anchored`: this instance is fresh
+    /// Whether the group is confirmed once `heard` were heard: identities, of
+    /// which those count that still have a member who does ([`Self::counts`]). `anchored`: this instance is fresh
     /// in the group's anchor, which is confirmed itself and has every other
     /// instance of this group.
     #[must_use]
     pub fn verdict(&self, heard: &BTreeSet<String>, anchored: bool) -> Verdict {
-        let others = heard.iter().filter(|h| *h != self.me).count();
+        let counts = |h: &&String| {
+            let mut members = self.members.iter();
+            members.any(|m| m.identity == **h && self.counts(m))
+        };
+        let others = heard.iter().filter(counts).count();
         if !(others >= self.needed() || self.is_the_same_pair() || self.anchored(anchored)) {
             Verdict::Open
         } else if self.needs_the_human() {
@@ -148,8 +155,9 @@ impl Return<'_> {
     }
 
     /// Whether the human has to look at it whoever confirmed it: the policy asks
-    /// for that, somebody new is in the group, or it has another owner or other
-    /// admins.
+    /// for that, somebody new is in the group, or its owner or admins aren't those
+    /// that were last confirmed, or those that this instance had itself: a role
+    /// that the human took away may be back.
     #[must_use]
     pub fn needs_the_human(&self) -> bool {
         let policies = [&self.last.policy, &self.last.own_policy, self.policy];
@@ -160,6 +168,7 @@ impl Return<'_> {
         policies.iter().any(|p| p.require_verified)
             || self.members.iter().any(|m| !knew(&m.identity))
             || in_charge(self.policy) != in_charge(&self.last.policy)
+            || in_charge(self.policy) != in_charge(&self.last.own_policy)
     }
 }
 

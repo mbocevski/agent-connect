@@ -189,15 +189,34 @@ fn whoever_was_to_be_removed_does_not_count() {
     assert!(!c.view().counts(&member("bob-2")));
 }
 
+/// Whoever was heard and doesn't count any more, or is gone, isn't counted.
+#[test]
+fn who_was_heard_has_to_count_still() {
+    let heard = ["ann", "bob"].map(|d| member(d).identity).into();
+    let changes: [(&str, Verdict, Change); 3] = [
+        ("nothing", Verdict::Confirmed, |_| {}),
+        ("barred", Verdict::Open, |c| c.bars("bob")),
+        ("gone", Verdict::Open, |c| {
+            c.members.retain(|m| *m != member("bob"));
+        }),
+    ];
+    for (what, verdict, change) in changes {
+        let mut c = back(&["me", "ann", "bob", "cat"]);
+        change(&mut c);
+        assert_eq!(c.view().verdict(&heard, false), verdict, "{what}");
+    }
+}
+
 /// The stricter of the last confirmed policy and the instance's own says how
-/// many people it takes. What the group says now lowers nothing.
+/// many people it takes, but never fewer than two: one alone may be who let this
+/// instance back in. What the group says now lowers nothing.
 #[test]
 fn the_stricter_policy_says_how_many() {
     for (last, own, needed) in [
         (None, None, 2),
         (Some(beacons(1)), None, 2),
         (None, Some(beacons(1)), 2),
-        (Some(beacons(1)), Some(beacons(1)), 1),
+        (Some(beacons(1)), Some(beacons(1)), 2),
         (Some(beacons(3)), Some(beacons(1)), 3),
         (Some(beacons(1)), Some(beacons(3)), 3),
         (Some(beacons(3)), None, 3),
@@ -289,7 +308,7 @@ fn an_anchor_confirms_the_group() {
 /// member who is gone isn't one of them, nor is a new device.
 #[test]
 fn the_person_looks_at_what_changed() {
-    let changes: [(&str, Verdict, Change); 9] = [
+    let changes: [(&str, Verdict, Change); 12] = [
         ("nothing", Verdict::Confirmed, |_| {}),
         ("somebody left", Verdict::Confirmed, |c| {
             c.members.retain(|m| *m != member("cat"));
@@ -305,6 +324,20 @@ fn the_person_looks_at_what_changed() {
         }),
         ("another admin", Verdict::Human, |c| {
             c.policy.admins.push(member("bob").identity);
+        }),
+        (
+            "an admin again whose role she took away",
+            Verdict::Human,
+            |c| {
+                c.policies(|p| p.admins.push(member("bob").identity));
+                c.last.own_policy.admins.clear();
+            },
+        ),
+        ("no admin whom she made one", Verdict::Human, |c| {
+            c.last.own_policy.admins.push(member("bob").identity);
+        }),
+        ("an owner again who handed it on", Verdict::Human, |c| {
+            c.last.own_policy.owner = member("cat").identity;
         }),
         ("verified members only, now", Verdict::Human, |c| {
             c.policy.require_verified = true;

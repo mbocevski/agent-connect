@@ -640,8 +640,10 @@ group starts **unconfirmed**.
 not the policy sets `freshness`. The group is confirmed once the instance has
 authenticated a beacon, sealed in the Welcome's epoch or a later one, from `k`
 identities of its last confirmed epoch. `k` is the policy's
-`identities` if it sets an interval, and 2 otherwise. The instance's own
-identity doesn't count. The committer's does.
+`identities` if it sets an interval, but at least 2, and 2 otherwise. The
+instance's own identity doesn't count. The committer's does, but never alone,
+whatever the policy says: a commit that the instance skipped may have removed
+it.
 
 **Whose beacon counts.** Only that of an instance in the last confirmed roster,
 by its `signature_key`, that the instance didn't try to remove. That goes for an
@@ -711,7 +713,9 @@ count, not instances: several instances of one identity are one voice.
 
 **The human is needed as well**, whoever confirmed, when the policy has
 `require_verified`, or when the change adds an identity, or moves the owner or
-an admin (ADR-013 (d)).
+an admin (ADR-013 (d)). That is compared with the last confirmed policy and with
+the instance's own newest one: a role that the human took away in a commit that
+nobody saw doesn't come back without her.
 
 **What waits until then:**
 
