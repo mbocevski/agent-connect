@@ -49,4 +49,5 @@ node runtime-wasm/tests/node.mjs "$testing" "$out/debug/agentconnect-relay"
 node runtime-wasm/tests/supervisor.mjs
 
 # The harness's scenarios that the browser member runs (harness/CONTRACT.md).
-AC_WASM_TEST_BINDINGS="$testing" uv run --all-packages --frozen pytest -q -n auto -m browser_member harness/tests
+AC_WASM_TEST_BINDINGS="$testing" scripts/ram-tmp.sh uv run --all-packages --frozen \
+    pytest -q -n auto -m browser_member harness/tests
