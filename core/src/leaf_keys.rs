@@ -41,7 +41,7 @@ const MAX_KEPT: usize = MAX_LEAVES - 1;
 ///
 /// It says what isn't known, not that something is wrong: members that send
 /// nothing look the same as members that don't get the changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangesUnseen {
     /// How many: own commits that the relay accepted and that gave this
     /// instance a new leaf key. With [`MAX_LEAVES`] keys, at least so many.
@@ -54,6 +54,10 @@ pub struct ChangesUnseen {
     /// How many leaf keys this instance has for the group, the current one
     /// and those of refused commits included.
     pub leaf_keys: usize,
+    /// Who hasn't been heard since the first of them, and would count as a
+    /// sign that the group followed it: only instances that were there
+    /// before, and none of an identity that another instance spoke for.
+    pub not_heard: Vec<MemberInfo>,
 }
 
 /// The first byte of the stored form.
@@ -119,6 +123,22 @@ fn note(marks: &mut Vec<Mark>, member: &MemberInfo, epoch: u64) -> bool {
         }),
     }
     true
+}
+
+/// Whether `m` has a mark in `epoch` or later.
+fn since(marks: &[Mark], m: &MemberInfo, epoch: u64) -> bool {
+    marks
+        .iter()
+        .any(|mark| mark.is_of(m) && mark.epoch >= epoch)
+}
+
+/// What the others showed of a leaf that this instance's view no longer has.
+struct Signs<'a> {
+    /// How many voices there are, and how many of them were heard without it.
+    all: usize,
+    followed: usize,
+    /// The instances of the voices that weren't.
+    not_heard: Vec<&'a MemberInfo>,
 }
 
 /// The private key of one leaf, named by the SHA-256 of the leaf's
@@ -306,50 +326,57 @@ impl KeptKeys {
         }
     }
 
-    /// Erases each key that the group is seen not to need: `k` other
-    /// identities of `members`, or all of them if there are fewer, were heard
-    /// in an epoch without its leaf. With no other identity the other
-    /// instances of `me` count instead, and alone nobody is waited for.
+    /// Who of `members` was heard in the epoch `until` or later, from where on
+    /// this instance's view is without a leaf. Each other identity is one
+    /// voice. With no other identity the other instances of `me` are.
     ///
-    /// Only instances that were in the group while it had the leaf count,
-    /// for the number as well: one added since never was on a branch with it.
-    pub fn erase_followed(&mut self, me: &MemberInfo, members: &[MemberInfo], k: usize) {
-        let others: Vec<&MemberInfo> = members
+    /// Only instances that were in the group while it had the leaf count: one
+    /// added since never was on a branch with it.
+    fn signs<'a>(&self, until: u64, me: &MemberInfo, members: &'a [MemberInfo]) -> Signs<'a> {
+        let there: Vec<&MemberInfo> = members
             .iter()
-            .filter(|m| m.leaf_index != me.leaf_index)
+            .filter(|m| m.leaf_index != me.leaf_index && !since(&self.joined, m, until))
             .collect();
-        let (heard, joined) = (&self.heard, &self.joined);
-        let since = |marks: &[Mark], m: &MemberInfo, epoch| {
-            marks
-                .iter()
-                .any(|mark| mark.is_of(m) && mark.epoch >= epoch)
+        let alone = there.iter().all(|m| m.identity == me.identity);
+        let voice = |m: &MemberInfo| {
+            if alone {
+                Some((m.identity.clone(), m.instance_id))
+            } else {
+                // Its replicas are one voice, this instance's own none.
+                (m.identity != me.identity).then(|| (m.identity.clone(), 0))
+            }
         };
-        self.keys.retain(|key| {
-            let there: Vec<&MemberInfo> = others
-                .iter()
-                .copied()
-                .filter(|m| !since(joined, m, key.until))
-                .collect();
-            let alone = there.iter().all(|m| m.identity == me.identity);
-            let voice = |m: &MemberInfo| {
-                if alone {
-                    Some((m.identity.clone(), m.instance_id))
-                } else {
-                    // Its replicas are one voice, this instance's own none.
-                    (m.identity != me.identity).then(|| (m.identity.clone(), 0))
-                }
-            };
-            let all: BTreeSet<_> = there.iter().filter_map(|m| voice(m)).collect();
-            let followed: BTreeSet<_> = there
-                .iter()
-                .filter(|m| since(heard, m, key.until))
-                .filter_map(|m| voice(m))
-                .collect();
-            followed.len() < k.min(all.len())
+        let all: BTreeSet<_> = there.iter().filter_map(|m| voice(m)).collect();
+        let followed: BTreeSet<_> = there
+            .iter()
+            .filter(|m| since(&self.heard, m, until))
+            .filter_map(|m| voice(m))
+            .collect();
+        Signs {
+            all: all.len(),
+            followed: followed.len(),
+            not_heard: there
+                .into_iter()
+                .filter(|m| voice(m).is_some_and(|v| !followed.contains(&v)))
+                .collect(),
+        }
+    }
+
+    /// Erases each key that the group is seen not to need: `k` of the voices
+    /// among `members`, or all of them if there are fewer, were heard in an
+    /// epoch without its leaf. Alone nobody is waited for.
+    pub fn erase_followed(&mut self, me: &MemberInfo, members: &[MemberInfo], k: usize) {
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.retain(|key| {
+            let signs = self.signs(key.until, me, members);
+            signs.followed < k.min(signs.all)
         });
+        self.keys = keys;
         for marks in [&mut self.heard, &mut self.joined] {
             marks.retain(|mark| {
-                others.iter().any(|m| mark.is_of(m))
+                members
+                    .iter()
+                    .any(|m| m.leaf_index != me.leaf_index && mark.is_of(m))
                     && self.keys.iter().any(|k| k.until <= mark.epoch)
             });
         }
@@ -373,7 +400,7 @@ impl KeptKeys {
 
     /// The own commits that were merged here and that the group isn't seen to
     /// have followed. One the relay refused isn't among them.
-    pub fn unseen(&self) -> Option<ChangesUnseen> {
+    pub fn unseen(&self, me: &MemberInfo, members: &[MemberInfo]) -> Option<ChangesUnseen> {
         let mut merged = self
             .keys
             .iter()
@@ -384,6 +411,12 @@ impl KeptKeys {
             since,
             first_epoch,
             leaf_keys: self.keys.len() + 1,
+            not_heard: self
+                .signs(first_epoch, me, members)
+                .not_heard
+                .into_iter()
+                .cloned()
+                .collect(),
         })
     }
 
@@ -651,7 +684,7 @@ mod tests {
     #[test]
     fn only_own_merged_changes_are_counted_and_dated() {
         let unseen = |kept: &KeptKeys| {
-            let u = kept.unseen()?;
+            let u = kept.unseen(&member(0, "a"), &[])?;
             Some((u.count, u.since, u.first_epoch, u.leaf_keys))
         };
         let mut kept = KeptKeys::default();
@@ -675,7 +708,7 @@ mod tests {
         for n in 0..MAX_KEPT + 5 {
             kept.keep(key(n), n as u64 + 1, Some(n as u64 + 100));
         }
-        let unseen = kept.unseen().unwrap();
+        let unseen = kept.unseen(&member(0, "a"), &[]).unwrap();
         assert_eq!((unseen.since, unseen.first_epoch), (100, 1));
         assert_eq!((unseen.count, unseen.leaf_keys), (MAX_KEPT, MAX_LEAVES));
     }

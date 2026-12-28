@@ -254,21 +254,23 @@ pub(in crate::node) struct CoreView {
     pub unseen: Option<ChangesUnseen>,
 }
 
+/// Which instances they are.
+pub(in crate::node) fn named(instances: Vec<MemberInfo>) -> Json {
+    let shown = instances.into_iter().map(|m| {
+        let id = m.instance_id_hex();
+        Json::Object(vec![
+            ("identity".into(), Json::String(m.identity)),
+            ("instance_id".into(), Json::String(id)),
+        ])
+    });
+    Json::Array(shown.collect())
+}
+
 /// `None` while the group's row is behind the core.
 pub(in crate::node) fn core_view<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
 ) -> Result<Option<CoreView>, Stop> {
-    let named = |instances: Vec<MemberInfo>| {
-        let shown = instances.into_iter().map(|m| {
-            let id = m.instance_id_hex();
-            Json::Object(vec![
-                ("identity".into(), Json::String(m.identity)),
-                ("instance_id".into(), Json::String(id)),
-            ])
-        });
-        Json::Array(shown.collect())
-    };
     GroupsHost::new(t)
         .active_or_applying(group_id, |g, client| {
             Ok(CoreView {

@@ -928,6 +928,57 @@ fn own_changes_are_unseen_until_the_others_follow() {
     assert_eq!(unseen(&w), None);
 }
 
+/// Who hasn't been heard since the first unseen change: whoever's sign counts.
+/// One who joined since isn't among them, nor another instance of an identity
+/// that was heard, nor this instance's own.
+#[test]
+fn the_silent_members_are_those_whose_sign_would_count() {
+    let mut w = World::of(&["a", "b", "c", "d"]);
+    w.add_instance("a", "a2");
+    w.add_instance("b", "b2");
+    w.all_heard();
+    let id = |w: &World, i: usize| w.cs[i].instance().instance_id();
+    let silent = |w: &World| {
+        let unseen = w.gs[0].changes_unseen(&w.cs[0]).unwrap()?;
+        let ids = unseen.not_heard.iter().map(|m| m.instance_id);
+        Some(ids.collect::<BTreeSet<_>>())
+    };
+    assert_eq!(silent(&w), None);
+    let out = w.update(0);
+    w.accept(0, &out);
+    let (b, c, d, b2) = (id(&w, 1), id(&w, 2), id(&w, 3), id(&w, 5));
+    assert_eq!(silent(&w), Some([b, c, d, b2].into()));
+    w.add("e");
+    assert_eq!(silent(&w), Some([b, c, d, b2].into()), "E joined after it");
+    w.hear(0, 4);
+    assert_eq!(silent(&w), Some([b, c, d, b2].into()), "A's own instance");
+    w.hear(0, 5);
+    assert_eq!(silent(&w), Some([c, d].into()), "B2 speaks for B");
+    let left = w.cs[3].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &left).unwrap();
+    w.accept(0, &out);
+    assert_eq!(silent(&w), Some([c].into()), "D is gone");
+    w.hear(0, 2);
+    // Two followed the first change. For the removal, C and nobody else did.
+    let since: BTreeSet<_> = [b, b2, id(&w, 6)].into();
+    assert_eq!(silent(&w), Some(since));
+}
+
+/// Among one identity's own instances, each one's sign counts.
+#[test]
+fn a_silent_instance_of_ones_own_is_named_where_there_is_nobody_else() {
+    let mut w = World::of(&["a"]);
+    w.add_instance("a", "a2");
+    w.add_instance("a", "a3");
+    w.all_heard();
+    let out = w.update(0);
+    w.accept(0, &out);
+    w.hear(0, 1);
+    let unseen = w.gs[0].changes_unseen(&w.cs[0]).unwrap().unwrap();
+    let ids: Vec<_> = unseen.not_heard.iter().map(|m| m.instance_id).collect();
+    assert_eq!(ids, [w.cs[2].instance().instance_id()]);
+}
+
 /// A request to come back names every leaf there is a key for, and may name
 /// 256: at the limit the current one has to fit in, and the request is still
 /// one that the others read.

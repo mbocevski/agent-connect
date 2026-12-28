@@ -2356,7 +2356,9 @@ def _echo_unseen(unseen: dict[str, Any] | None) -> None:
     )
     typer.echo("  key updates it makes by itself: it hasn't seen the others follow them yet. They")
     typer.echo("  may have had nothing to send since. Until they follow, someone you removed may")
-    typer.echo("  still be able to read what they send.")
+    typer.echo("  still be able to read what they send. Not heard since then:")
+    for silent in unseen["not_heard"]:
+        typer.echo(f"    {silent['identity']} instance {silent['instance_id']}")
 
 
 def _mismatch_leave(leave: dict[str, Any]) -> str:

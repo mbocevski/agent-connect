@@ -1831,12 +1831,14 @@ def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
     sas_routes(fake)
     shown = fake.routes[f"GET /v0/groups/{GID}"]
     assert "Unseen" not in fake.run("groups", "show", GID).stdout
-    unseen = {"changes": 2, "since": 1_800_000_000}
+    silent = [{"identity": BOB, "instance_id": "0a"}]
+    unseen = {"changes": 2, "since": 1_800_000_000, "not_heard": silent}
     fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
     text = " ".join(fake.run("groups", "show", GID).stdout.split())
     assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC, counting the key" in text
     assert "They may have had nothing to send since" in text
     assert "someone you removed may still be able to read" in text
+    assert f"Not heard since then: {BOB} instance 0a" in text
     out = fake.json("groups", "show", GID)[1]
     assert out["changes_unseen"] == unseen
     assert conforms(out, SCHEMAS["groups show"])

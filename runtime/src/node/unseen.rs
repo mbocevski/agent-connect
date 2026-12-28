@@ -3,14 +3,15 @@
 //!
 //! A relay can accept a commit and pass it on to nobody, and members that are
 //! offline look the same. So the group's details always show how many own
-//! changes there are and since when, and the event comes twice at most for
-//! each stretch of silence: at [`QUIET_AT_KEYS`] leaf keys, and at
+//! changes there are, since when, and who hasn't been heard since. The event
+//! names nobody, as that changes, and comes twice at most for each stretch of silence: at [`QUIET_AT_KEYS`] leaf keys, and at
 //! [`MAX_LEAVES`], from where on the core no longer keeps every key.
 
 use agentconnect_core::ChangesUnseen;
 use agentconnect_core::group::{Group, QUIET_AT_KEYS};
 use agentconnect_core::resync::MAX_LEAVES;
 
+use super::api::group_info::named;
 use super::group_timer::AGAIN_SECS;
 use super::groups::GroupsHost;
 use super::tx::InTx;
@@ -29,7 +30,11 @@ fn number(n: impl TryInto<i64>) -> Json {
 
 /// What the group's details show.
 pub(super) fn view(unseen: Option<ChangesUnseen>) -> Json {
-    unseen.map_or(Json::Null, |u| Json::Object(fields(&u)))
+    unseen.map_or(Json::Null, |u| {
+        let mut shown = fields(&u);
+        shown.push(("not_heard".into(), named(u.not_heard)));
+        Json::Object(shown)
+    })
 }
 
 fn fields(unseen: &ChangesUnseen) -> Vec<(String, Json)> {

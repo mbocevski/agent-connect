@@ -96,7 +96,10 @@ async fn it_is_told_once_until_the_others_follow() {
 
     // With the current one, 63 keys.
     let mut commits = change(&node, &group, QUIET_AT_KEYS - 2);
-    let quiet = json!({"changes": QUIET_AT_KEYS - 2, "since": since});
+    let silent = json!([{
+        "identity": id.id(), "instance_id": peer.instance().cert().instance_id_hex(),
+    }]);
+    let quiet = json!({"changes": QUIET_AT_KEYS - 2, "since": since, "not_heard": silent});
     assert_eq!(shown(&node, &group).await, quiet);
     assert_eq!(look(), None);
     commits.extend(change(&node, &group, 1));
