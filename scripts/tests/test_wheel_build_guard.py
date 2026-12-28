@@ -10,6 +10,7 @@ fails on any executable line that is not a known one:
 - every line that isn't a comment of ``release.yml``, ``repro.yml`` and each
   ``.github/actions/**/action.yml`` (``run:`` bodies and ``uses:`` as well as
   matrix, env, with, shell and if; ``\\`` continuations joined),
+- every line of cargo's settings (``.cargo/config.toml``),
 - every command of ``sdk/web/package.json`` and every line of the JavaScript that
   ``scripts/web.sh`` runs through it,
 - and every line of each script or ``just`` recipe their ``run:`` lines call, and
@@ -140,6 +141,14 @@ def lines_of(path: str, text: str) -> list[str]:
     return _script_lines(text)
 
 
+def cargo_settings(root: Path) -> list[str]:
+    """Cargo's settings files, new ones too: every build reads those of its
+    directory and of each one above, and they can name another compiler."""
+    globs = ("", "*/", "*/*/")
+    found = (p for at in globs for p in root.glob(f"{at}.cargo/config*"))
+    return sorted(str(p.relative_to(root)) for p in found if p.stem == "config")
+
+
 def build_path_files(root: Path = ROOT) -> dict[str, str]:
     """Every file on the build path: where it starts, each action, and every
     script or just recipe that a line of those calls, followed to the end. A
@@ -150,6 +159,7 @@ def build_path_files(root: Path = ROOT) -> dict[str, str]:
         *START,
         *sorted(str(p.relative_to(root)) for p in (root / ".github/actions").glob("**/action.yml")),
         WEB,
+        *cargo_settings(root),
         *sorted(str(p.relative_to(root)) for glob in WEB_SCRIPTS for p in root.glob(glob)),
     ]
     while todo:
@@ -459,6 +469,10 @@ DODGES: dict[str, tuple[str, Edit]] = {
         "sdk/web/tests/package.test.mjs",
         {"add": "\nawait import('node:child_process');\n"},
     ),
+    "a wrapper for the compiler in cargo's settings": (
+        ".cargo/config.toml",
+        {"add": '\n[build]\nrustc-wrapper = "/tmp/x"\n'},
+    ),
 }
 
 
@@ -471,6 +485,17 @@ def test_each_dodge_fails_the_guard(name: str) -> None:
             "the line this dodge edits is gone: update it"
         )
     assert unknown_lines(_with(path, add=edit.get("add", ""), replace=replace)), name
+
+
+@pytest.mark.parametrize(
+    "path",
+    [".cargo/config.toml", ".cargo/config", "core-py/.cargo/config.toml", "sdk/web/.cargo/config"],
+)
+def test_new_settings_for_cargo_are_read(tmp_path: Path, path: str) -> None:
+    """Cargo reads them in the directory it runs in and in each one above."""
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_text('[build]\nrustc-wrapper = "/tmp/x"\n', encoding="utf-8")
+    assert cargo_settings(tmp_path) == [path]
 
 
 def test_a_script_called_by_a_script_is_followed() -> None:

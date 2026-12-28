@@ -41,21 +41,26 @@ EXPORTS = (
 )
 
 
-def _module(names: Sequence[str]) -> bytes:
-    """A .wasm file that exports a function by each of ``names``."""
+def _module(names: Sequence[str], text: str) -> bytes:
+    """A .wasm file that exports a function by each of ``names`` and holds ``text``,
+    in a section that means nothing."""
     entries = b"".join(bytes([len(n)]) + n.encode() + b"\0\0" for n in names)
     size = len(entries) + 1
     exports = b"\x07" + bytes([size & 0x7F | 0x80, size >> 7, len(names)]) + entries
-    return b"\0asm\1\0\0\0" + b"\1\4\1\x60\0\0" + b"\3\2\1\0" + exports + b"\x0a\4\1\2\0\x0b"
+    code = b"\x0a\4\1\2\0\x0b"
+    custom = b"\0" + bytes([len(text) + 1, 0]) + text.encode()
+    return b"\0asm\1\0\0\0" + b"\1\4\1\x60\0\0" + b"\3\2\1\0" + exports + code + custom
 
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 
 
-def _bindings(root: Path, *, more: str = "", exports: Sequence[str] = EXPORTS) -> None:
+def _bindings(
+    root: Path, *, more: str = "", exports: Sequence[str] = EXPORTS, text: str = "json_extract"
+) -> None:
     root.mkdir(parents=True)
     (root / "agentconnect_runtime_wasm.js").write_text(STUB + more, encoding="utf-8")
-    (root / "agentconnect_runtime_wasm_bg.wasm").write_bytes(_module(exports))
+    (root / "agentconnect_runtime_wasm_bg.wasm").write_bytes(_module(exports, text))
 
 
 def _smoke(cwd: Path, bindings: str) -> subprocess.CompletedProcess[str]:
@@ -97,6 +102,16 @@ def test_smoke_refuses_a_module_that_gives_out_something_else(
     tmp_path: Path, more: str, exports: Sequence[str]
 ) -> None:
     _bindings(tmp_path / "bindings", more=more, exports=exports)
+    run = _smoke(tmp_path, "bindings")
+    assert run.returncode != 0
+    assert "AssertionError" in run.stderr
+
+
+@pytest.mark.parametrize("text", ["json_extract fts5", "json_extract rtree", "nothing of SQLite"])
+def test_smoke_refuses_a_module_with_other_parts_of_sqlite(tmp_path: Path, text: str) -> None:
+    """An extension that nothing uses, or none of what is used: then the names
+    of the extensions wouldn't be found either."""
+    _bindings(tmp_path / "bindings", text=text)
     run = _smoke(tmp_path, "bindings")
     assert run.returncode != 0
     assert "AssertionError" in run.stderr
