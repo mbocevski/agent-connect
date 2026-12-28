@@ -233,7 +233,10 @@ class BrowserNode(RustNode):
         """The person's events of every group. Always from the first: what a
         later read goes on from is marked read, and retention may take it."""
         page = super().api_now("GET", "/v0/events?after=0")
-        rows = [] if page is None else list(page["events"])
+        if page is None:
+            msg = "the member has no list of the person's events"
+            raise RuntimeError(msg)
+        rows = list(page["events"])
         if len(rows) >= PAGE:
             msg = "more of the person's events than one read gives"
             raise RuntimeError(msg)
