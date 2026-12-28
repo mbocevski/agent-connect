@@ -826,7 +826,12 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         )
     }
 
+    /// Whatever waited for a policy that couldn't be read any more is looked at
+    /// again once it commits ([`Checked::Waits`]).
+    ///
+    /// [`Checked::Waits`]: crate::deliver::Checked::Waits
     fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError> {
+        self.t.wake_delivery();
         self.stored(|tx| membership::delete_data(tx, group_id))
     }
 

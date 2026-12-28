@@ -410,10 +410,9 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         let Some(known) = self.tx(|tx| groups::get(tx, group))? else {
             return Ok(Checked::Passes);
         };
-        // The core is read outside the transaction, as `gated` reads it. It
-        // has no policy for a group whose end it has seen, which the row
-        // doesn't say before the end is stored: that says nothing about what
-        // the group asked for.
+        // The core is read outside the transaction, as `gated` reads it. The
+        // group may have ended since its row was read, and the core has no
+        // policy for it then: that says nothing about what it asked for.
         let core = (known.status == "active").then(|| self.core_required(group));
         if core == Some(None) {
             return Ok(Checked::Waits);

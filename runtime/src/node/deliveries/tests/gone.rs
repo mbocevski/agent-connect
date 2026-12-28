@@ -470,33 +470,54 @@ fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
     deliver::Host::hold_if_gone(&host, group, row).unwrap()
 }
 
-/// The core has seen this instance's removal and has no policy for the group
-/// any more, and the store doesn't say so yet: the message sent before it is
-/// neither held nor handed out. Once the removal is stored, it goes out in a
-/// group that asked for nothing.
+/// The core has no policy for the group any more, and the store didn't say yet
+/// that it has ended: the message sent before is neither held nor handed out.
+/// Once the end is stored, it goes out in a group that asked for nothing, and
+/// nothing but the end wakes the delivery for it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_message_waits_while_the_removal_behind_it_is_being_stored() {
+async fn a_message_waits_until_the_groups_end_is_stored() {
     // No group of the core's.
     const ENDING: &str = "AAAAAAAAAAAAAAAAAAAAAA";
-    let (_dir, node, group, _timer) = opened();
-    write(
-        &node,
-        "UPDATE groups SET group_id = ? WHERE group_id = ?",
-        &[text(ENDING), text(&group)],
-    );
-    waits(&node, ENDING, &device(PEER, "mb-peer"), "m-before", "{}");
-    let a = Recorder::new("a", Mode::Ack);
-    start(&node, &[&a], &["a"]);
-    settle().await;
-    assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Waits);
-    assert_eq!(state(&node, "m-before"), "pending");
-    assert_eq!(a.calls.load(Ordering::SeqCst), 0, "no policy, no delivery");
+    for removed in [true, false] {
+        let (_dir, node, group, _timer) = opened();
+        write(
+            &node,
+            "UPDATE groups SET group_id = ? WHERE group_id = ?",
+            &[text(ENDING), text(&group)],
+        );
+        waits(&node, ENDING, &device(PEER, "mb-peer"), "m-before", "{}");
+        let a = Recorder::new("a", Mode::Ack);
+        start(&node, &[&a], &["a"]);
+        settle().await;
+        assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Waits);
+        assert_eq!(state(&node, "m-before"), "pending");
+        assert_eq!(a.calls.load(Ordering::SeqCst), 0, "no policy, no delivery");
 
-    write(&node, "UPDATE groups SET status = 'removed'", &[]);
-    assert_eq!(past_the_gate(&node, ENDING, "m-before"), Checked::Passes);
-    wake(&node).await;
-    assert_eq!(a.msg_ids(), ["m-before"]);
-    assert_eq!(events(&node, "message_held"), NONE);
+        if removed {
+            let env = serde_json::json!({
+                "v": 0, "kind": "commit", "group_id": ENDING, "epoch": 1,
+                "msg_id": "m-removal", "sender": "mb-peer", "ct": "AA",
+            });
+            let event = serde_json::json!({
+                "type": "removed", "left": [],
+                "committer": {"identity": PEER, "instance_id": "00", "mailbox_id": "mb-peer"},
+            });
+            crate::receive::finish(&*node, &env, &event, false, "receive")
+                .await
+                .unwrap();
+        } else {
+            node.transact(None, |t| {
+                let host = crate::node::groups::GroupsHost::new(t);
+                let left = crate::groups::end_leave(&host, ENDING, 1);
+                crate::node::apply::run_to_end(left).unwrap().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
+        settle().await;
+        assert_eq!(a.msg_ids(), ["m-before"], "removed: {removed}");
+        assert_eq!(events(&node, "message_held"), NONE);
+    }
 }
 
 /// In a group that asked for verified members, a message that is past the gate
