@@ -1,0 +1,32 @@
+{
+  "name": "@agentconnect/web",
+  "version": "0.0.0",
+  "description": "An AgentConnect member in a browser page: the runtime in a worker of its own.",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mbocevski/agent-connect.git",
+    "directory": "sdk/web"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": "./dist/worker.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "routes": "node scripts/routes.mjs",
+    "build": "node scripts/routes.mjs --check && tsc && node scripts/assemble.mjs",
+    "check": "node --test tests/package.test.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2"
+  }
+}

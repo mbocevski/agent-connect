@@ -13,8 +13,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = ("release.yml", "repro.yml")
 
-#: Every action the release path may use, with the settings that keep it from
-#: caching. A new action fails here until its cache inputs have been read.
+#: Every action the release path may use, with the settings it needs, most of
+#: them to keep it from caching. A new action fails here until its cache inputs have been read.
 ACTIONS: dict[str, tuple[str, ...]] = {
     "actions/attest-build-provenance": (),
     "actions/checkout": (),
@@ -30,6 +30,8 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     "pypa/gh-action-pypi-publish": (),
     "sigstore/cosign-installer": (),
     "softprops/action-gh-release": (),
+    # Has no cache. Without this it may fetch a tool that it has no digest for.
+    "taiki-e/install-action": ("fallback: none",),
 }
 USES = re.compile(r"^(?P<indent> *)(?P<dash>- )?uses: +(?P<what>[^ #\n]+)", re.MULTILINE)
 

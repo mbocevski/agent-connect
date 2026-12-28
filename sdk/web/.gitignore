@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# The module's bindings, put there by scripts/web.sh for the compiler.
+src/wasm/

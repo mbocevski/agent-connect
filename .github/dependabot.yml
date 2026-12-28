@@ -49,6 +49,19 @@ updates:
       python-minor-patch:
         update-types: [minor, patch]
 
+  # What builds the browser package. It has no dependency at run time.
+  - package-ecosystem: npm
+    directory: /sdk/web
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: build
+      include: scope
+    labels: [dependencies, skip-changelog]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

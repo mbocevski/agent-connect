@@ -40,9 +40,9 @@ import sys
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-GROUPS = ("rust", "python", "harness", "images", "docs", "ci")
+GROUPS = ("rust", "python", "harness", "web-package", "images", "docs", "ci")
 
-# Top directories -> groups.
+# Top directories, and sdk/web -> groups.
 DIRS: dict[str, frozenset[str]] = {
     "core": frozenset({"rust"}),
     "core-py": frozenset({"rust"}),
@@ -57,6 +57,8 @@ DIRS: dict[str, frozenset[str]] = {
     ".config": frozenset({"rust"}),
     "daemon": frozenset({"python"}),
     "sdk": frozenset({"python"}),
+    # The release script's tests read its package.json.
+    "sdk/web": frozenset({"python", "web-package"}),
     "harness": frozenset({"python", "harness"}),
     "examples": frozenset({"python"}),
     "packaging": frozenset({"python"}),
@@ -117,7 +119,8 @@ JOB_GROUPS: dict[str, frozenset[str]] = {
     "integration": frozenset({"rust", "python", "images"}),
     # The browser build (runtime-wasm) builds the core and the runtime, and runs
     # the harness's scenarios for a browser member, which `just test` skips.
-    "wasm": frozenset({"rust", "harness"}),
+    # The same step's tools build the browser package.
+    "wasm": frozenset({"rust", "harness", "web-package"}),
 }
 
 # Documents with sections that scripts/gen_reference.py generates from the
@@ -136,7 +139,7 @@ def groups_of(path: str) -> frozenset[str] | None:
         return frozenset({"docs", "python"})
     top, sep, _ = path.partition("/")
     if sep:
-        return DIRS.get(top)
+        return DIRS.get("sdk/web" if path.startswith("sdk/web/") else top)
     if path in ROOT_FILES:
         return ROOT_FILES[path]
     if path.endswith(".md"):

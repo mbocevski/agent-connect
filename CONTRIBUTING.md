@@ -399,6 +399,17 @@ appear on their own; a new route, config key or `--json` shape needs its entry
 in the table named above, and tests fail until it has one. The generator is
 `scripts/gen_reference.py`.
 
+The browser package has the routes' types in a generated file too,
+`sdk/web/src/routes.gen.ts`. If your change touches `routes.json` or the list
+of a browser member's routes, also run this, and commit the result:
+
+```sh
+npm --prefix sdk/web run routes
+```
+
+`just web` (CI's `quick-checks`, step `web package`) fails with that
+instruction while the file is stale. It needs Node, but no build of the module.
+
 ## Tests
 
 | Command | Tier |
@@ -561,10 +572,12 @@ Release with the CHANGELOG section, the install command and the image
 digests. It then installs the published CLI on clean Linux and macOS
 machines. Verify a release with `just release-verify X.Y.Z`.
 
-The npm path is ready and inert until `sdk/web` exists. `npm-dist` packs the
-package without running its scripts (until then the dry run packs the private
-placeholder in `packaging/npm-placeholder`, and a tag packs nothing), and on a
-tag the `npm` job publishes it through npm trusted publishing (OIDC, no token)
+The npm path is ready and held back while `sdk/web/package.json` says
+`"private": true`: a dry run builds and packs the package, and a tag packs and
+publishes nothing. Taking `private` out makes the next tag publish it, so do it
+on purpose, in a pull request of its own, which also sets the package's version
+to the release's. `npm-dist` builds the package with `scripts/web.sh` and packs
+it without running its scripts, and on a tag the `npm` job then publishes it through npm trusted publishing (OIDC, no token)
 with provenance, after the same checks as the PyPI upload. A pre-release takes
 the `next` dist-tag, never `latest`. The package's version is the release's in
 npm's form (`0.1.0a5` is `0.1.0-alpha.5`), and its `repository.url` has to name

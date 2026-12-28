@@ -1,0 +1,27 @@
+name: wasm-tools
+description: >-
+  The tools that build runtime-wasm for the browser, on Linux x86-64:
+  wasm-bindgen at the version of the crate in Cargo.lock, and wasm-opt from
+  binaryen's release, checked against its digest.
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      with:
+        tool: wasm-bindgen@0.2.129
+        # A version that the action has no digest for fails, and isn't fetched
+        # another way.
+        fallback: none
+    - name: wasm-opt
+      shell: bash
+      env:
+        BINARYEN: version_133
+        BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+      run: |
+        set -euo pipefail
+        tarball="binaryen-$BINARYEN-x86_64-linux.tar.gz"
+        curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$tarball" \
+          "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$tarball"
+        echo "$BINARYEN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+        tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"

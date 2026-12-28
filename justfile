@@ -352,6 +352,14 @@ wasm: build-relay-dev
     rustup target add wasm32-unknown-unknown
     scripts/wasm.sh
 
+# The browser package sdk/web: build it, compare its types with the runtime's
+# routes and check the files it would publish. Publishes nothing
+# (scripts/web.sh; needs wasm-bindgen, wasm-opt, Node and npm)
+web:
+    rustup target add wasm32-unknown-unknown
+    scripts/web.sh
+    npm --prefix sdk/web test
+
 # The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm in
 # headless Chromium against the harness relay (scripts/browser-tests.sh; needs
 # the wasm32 target and wasm-bindgen; installs the `browser` dependency group
