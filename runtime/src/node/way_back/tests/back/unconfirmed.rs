@@ -6,6 +6,7 @@ use super::*;
 use crate::node::api::Caller;
 use crate::node::outbox::tests::incoming_peer;
 use crate::pyjson;
+use crate::receive::Dispatching as _;
 use agentconnect_core::policy::RemovePermission;
 
 /// `who` answers what the node asked, in the group as `who` has it.
@@ -178,6 +179,14 @@ impl Trip {
     /// The node came back into a copy of Dan's, in which Cat is missing. She is in
     /// the real group through a rule of the person's. Her identity.
     fn in_a_copy_without_cat(&mut self) -> String {
+        let (cat, welcome) = self.answered_without_cat();
+        self.node.on_welcome_env(&welcome).unwrap();
+        write(&self.node, "DELETE FROM events");
+        cat
+    }
+
+    /// Cat's identity, and the Welcome into the copy without her.
+    fn answered_without_cat(&mut self) -> (String, Value) {
         let mut dan = self.dan_joins();
         let me = self.node.me();
         let commit = self.both_read(|policy| policy.admins.push(me));
@@ -188,9 +197,36 @@ impl Trip {
         let asked = self.asks();
         takes_out(&mut dan, &cat);
         let welcome = answer_of(&mut dan, self, &asked);
-        self.node.on_welcome_env(&welcome).unwrap();
-        write(&self.node, "DELETE FROM events");
-        cat
+        (cat, welcome)
+    }
+
+    /// The core joins by `welcome`, and the node can't record it: the message
+    /// fails alone once its tries are used up, or `bare`, as the last resort.
+    async fn fails_to_return(&self, welcome: &Value, bare: bool) {
+        let points = self.node.failpoints_for_tests();
+        points.arm("welcome.in_tx", Action::Error, 1).unwrap();
+        self.node.route_env(welcome).await.unwrap_err();
+        let entry = self.node.journal_pending().unwrap().remove(0);
+        if bare {
+            assert!(crate::journal::fail_entry_bare(&self.node, &entry).await);
+            return;
+        }
+        for _ in 0..crate::inbound::MAX_ENTRY_ATTEMPTS {
+            self.node
+                .tx(|tx| crate::store::attempts::attempt(tx, &entry.key, 0))
+                .unwrap();
+        }
+        self.node.replay_journal().await.unwrap();
+    }
+
+    /// The person gives up on removing `cat`.
+    fn abandons(&self, cat: &str) -> Result<(), String> {
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let done = self
+            .node
+            .trust_revoke(&human, &self.group, Some(cat), false, true);
+        done.map(drop).map_err(|e| e.code)
     }
 
     /// The human blocks `cat`, whose approved join isn't known to be in yet.
@@ -316,18 +352,11 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
     let mut w = trip();
     let cat = w.in_a_copy_without_cat();
     w.revokes(&cat, false);
-    let abandon = |w: &Trip| {
-        let proof = crate::tokens::HumanDigest::for_tests("human token");
-        let human = proof.admit("human token").unwrap();
-        let (group, cat) = (&w.group, Some(cat.as_str()));
-        let done = w.node.trust_revoke(&human, group, cat, false, true);
-        done.map(drop).map_err(|e| e.code)
-    };
-    assert_eq!(abandon(&w), Err("resync_unconfirmed".into()));
+    assert_eq!(w.abandons(&cat), Err("resync_unconfirmed".into()));
     assert!(w.held());
     assert_eq!(w.texts(QUEUED).len(), 1);
     w.back_in_the_real_group();
-    assert_eq!(abandon(&w), Ok(()));
+    assert_eq!(w.abandons(&cat), Ok(()));
     assert!(!w.held());
 }
 
@@ -400,6 +429,56 @@ fn queues(w: &Trip, rows: &[(&str, Value)]) {
                 w.group
             ),
         );
+    }
+}
+
+/// The core is back in the group, but that can't be recorded: the Welcome
+/// fails for good. The group counts as unconfirmed all the same, however the
+/// failure is recorded, and what was last confirmed is kept. When the next
+/// request goes out isn't changed by it.
+#[tokio::test]
+async fn a_return_that_fails_leaves_the_group_unconfirmed() {
+    for (bare, leaves) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("bare: {bare}, leaves: {leaves}");
+        let mut w = trip();
+        let (cat, welcome) = w.answered_without_cat();
+        w.revokes(&cat, false);
+        write(&w.node, "UPDATE members SET verified = 1");
+        let id = w.group.clone();
+        let of = |table: &str, w: &Trip| {
+            w.texts(&format!(
+                "SELECT identity FROM {table} WHERE group_id = '{id}' ORDER BY 1"
+            ))
+        };
+        let kept = |w: &Trip| {
+            let asked = w.texts("SELECT hex(digest) || ' ' || made || ' ' || made_at FROM resyncs");
+            (w.texts(CONNECTIONS), of("members", w), asked)
+        };
+        let (before, known) = (kept(&w), of("admissions", &w));
+        assert!(before.1.contains(&cat) && !known.is_empty());
+
+        w.fails_to_return(&welcome, bare).await;
+        assert_eq!(w.node.journal_pending().unwrap().len(), 0, "{what}");
+        let group = w.texts("SELECT status || ' ' || out_of_sync_reason FROM groups");
+        assert_eq!(group, ["active welcome_failed"], "{what}");
+        let unconfirmed = "SELECT COUNT(*) FROM kv WHERE key LIKE 'unconfirmed/%'";
+        assert_eq!(w.texts(unconfirmed), ["1"], "{what}");
+        assert_eq!(kept(&w), before, "{what}");
+        assert_eq!(of("admissions_confirmed", &w), known, "{what}");
+        let verified = format!("SELECT SUM(verified) FROM members WHERE group_id = '{id}'");
+        assert_eq!(w.texts(&verified), ["0"], "{what}");
+        assert!(w.held(), "{what}");
+        let abandoned = w.abandons(&cat);
+        assert_eq!(abandoned, Err("resync_unconfirmed".into()), "{what}");
+
+        if leaves {
+            assert_eq!(w.leaves_now(), Ok(()), "{what}");
+            continue;
+        }
+        w.back_in_the_real_group();
+        assert_eq!(w.texts(unconfirmed), ["0"], "{what}");
+        assert!(w.held(), "{what}");
+        assert_eq!(w.abandons(&cat), Ok(()), "{what}");
     }
 }
 

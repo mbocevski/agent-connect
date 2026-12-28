@@ -627,12 +627,18 @@ pub fn drop_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErr
              (SELECT invite_id FROM invites WHERE group_id = ?1 AND status = 'revoking')",
             &[t(group_id)],
         )?;
-        tx.execute(
-            "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?",
-            &[t(group_id)],
-        )
-        .map(drop)
+        unverify(tx, group_id)
     })
+}
+
+/// Nobody in the group counts as verified.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unverify(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let sql = "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?";
+    tx.execute(sql, &[t(group_id)]).map(drop)
 }
 
 /// Replace the group's member set with `members`, `(identity, role,

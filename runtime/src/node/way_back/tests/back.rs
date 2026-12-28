@@ -612,10 +612,11 @@ async fn what_the_group_sent_is_held_while_it_can_answer() {
 }
 
 /// A group that this instance left isn't joined again, whether it ended before
-/// the Welcome came or after the core joined by it.
+/// the Welcome came or after the core joined by it, and not either if that
+/// can't be recorded.
 #[tokio::test]
 async fn a_group_that_ended_isnt_brought_back() {
-    for cut_off in [false, true] {
+    for (cut_off, fails) in [(false, false), (true, false), (true, true)] {
         let mut w = trip();
         w.missed();
         let asked = w.asks();
@@ -634,6 +635,10 @@ async fn a_group_that_ended_isnt_brought_back() {
             w.node.erase_step();
             assert!(w.core_holds_it());
             for entry in w.node.journal_pending().unwrap() {
+                if fails {
+                    assert!(crate::journal::fail_entry_bare(&w.node, &entry).await);
+                    continue;
+                }
                 let step = step(&entry.key, &entry.context, entry.welcome);
                 w.node.finish_entry(&entry, step).await.unwrap();
             }
@@ -641,7 +646,11 @@ async fn a_group_that_ended_isnt_brought_back() {
             let ct = b64_decode(welcome["ct"].as_str().unwrap(), "ct").unwrap();
             assert_eq!(w.node.welcome_back(&welcome, &ct).unwrap(), None);
         }
-        assert_eq!(w.texts("SELECT status FROM groups"), ["left"], "{cut_off}");
+        assert_eq!(
+            w.texts("SELECT status FROM groups"),
+            ["left"],
+            "{cut_off}, {fails}"
+        );
         assert_eq!(w.node.journal_pending().unwrap().len(), 0, "{cut_off}");
         let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
         assert_eq!(w.texts(gaps), ["0"], "{cut_off}");

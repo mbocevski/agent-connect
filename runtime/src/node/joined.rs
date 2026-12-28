@@ -71,6 +71,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// Whether the core is in `group_id` by re-sync, and nobody confirmed the
+    /// group since. It counts as that too if the core can't say.
+    ///
+    /// # Errors
+    ///
+    /// The core's database couldn't work.
+    fn core_came_back(&self, group_id: &str) -> Result<bool, Failure> {
+        let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
+        let Some(databases) = self.databases() else {
+            return Ok(true);
+        };
+        let outages = databases.core_faults().outages();
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let back = match client.load_group(&gid) {
+            Ok(Some(group)) => !matches!(group.unconfirmed(&client), Ok(None)),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if databases.core_faults().outages() > outages {
+            return Err(storage("the core's database can't work"));
+        }
+        Ok(back)
+    }
+
     /// The group's view as `_refresh` takes it (members, roles, policy, the
     /// floor row, the creator): a refresh that fails leaves nothing of
     /// itself, and the group stays recorded.
@@ -104,6 +131,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// after any rejoin, and the comparisons of short codes from before are
     /// over. The join through `invite_id`, if any, is over.
     ///
+    /// If it came back by re-sync, the group isn't confirmed either, and what
+    /// was last confirmed is kept, its members too. One that ended meanwhile
+    /// stays ended, as it does when the return is recorded.
+    ///
     /// # Errors
     ///
     /// The store's, or an event's.
@@ -114,15 +145,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         invite_id: Option<&str>,
     ) -> Result<(), Failure> {
         if let Some(group) = t.stored(|tx| groups::get(tx, group_id))? {
+            let back = self.core_came_back(group_id)?;
             if group.status != "active" {
+                if back {
+                    return Ok(());
+                }
                 let host = GroupsHost::new(t);
                 run_to_end(rejoined_unread(&host, group_id))
                     .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
                     .map_err(|e| host.failure(group_id, e))?;
             }
-            t.stored(|tx| store::admissions::forget(tx, group_id))?;
-            // Who is in it now, none of them confirmed.
-            Self::refresh_joined(t, group_id)?;
+            if back {
+                let now = t.now_secs();
+                t.stored(|tx| {
+                    store::admissions::keep_confirmed(tx, group_id)?;
+                    store::membership::set_unconfirmed(tx, group_id, now)?;
+                    store::membership::unverify(tx, group_id)
+                })?;
+            } else {
+                t.stored(|tx| store::admissions::forget(tx, group_id))?;
+                // Who is in it now, none of them confirmed.
+                Self::refresh_joined(t, group_id)?;
+            }
             Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
             self.with_runs(t, Some(group_id), |h, runs| {
                 crate::sas::run::on_joined_again(h, runs, group_id, false)
