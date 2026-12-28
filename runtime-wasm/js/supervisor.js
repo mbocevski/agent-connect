@@ -102,6 +102,7 @@ export class Supervisor {
   #ready = false;
   // Asked to end and not ended yet, and whether another is to begin then.
   #leaving = null;
+  #gone = Promise.resolve();
   #waiting = false;
   #failures = 0;
   #since = 0;
@@ -138,11 +139,13 @@ export class Supervisor {
   }
 
   // Ends the worker for good. A node that should end tidily is stopped first.
+  // Done when the worker is gone, also one that a restart had ended.
   stop() {
     this.#stopped = true;
     this.#waiting = false;
     this.#cancel();
     this.#end();
+    return this.#gone;
   }
 
   #cancel() {
@@ -288,11 +291,14 @@ export class Supervisor {
   }
 
   #leave(worker) {
+    let left;
+    this.#gone = new Promise((done) => (left = done));
     const gone = () => {
       if (worker !== this.#leaving) return;
       this.#time.cancel(timer);
       this.#leaving = null;
       worker.terminate();
+      left();
       if (this.#waiting) this.#again();
     };
     this.#leaving = worker;

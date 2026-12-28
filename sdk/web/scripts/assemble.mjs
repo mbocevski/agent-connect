@@ -1,5 +1,5 @@
 // Puts next to the compiled code in dist/ what it loads: the module with its
-// bindings (scripts/web.sh made them) and the runtime's own two scripts. The
+// bindings (scripts/web.sh made them) and the runtime's own scripts. The
 // bindings' type definitions stay out: nothing of theirs is public.
 
 import { cpSync, existsSync } from "node:fs";
@@ -16,6 +16,6 @@ cpSync(bindings, here("../dist/wasm"), {
   recursive: true,
   filter: (path) => !path.endsWith(".d.ts"),
 });
-for (const name of ["supervisor.js", "worker.js"]) {
+for (const name of ["calls.js", "supervisor.js", "worker.js"]) {
   cpSync(here(`../../../runtime-wasm/js/${name}`), here(`../dist/runtime/${name}`));
 }
