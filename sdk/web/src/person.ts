@@ -16,7 +16,7 @@ type Group = AgentRoutes["GET /v0/groups/{gid}"]["response"];
 type Rows = AgentRoutes["GET /v0/groups"]["response"]["groups"];
 
 /** What a `Comparison` says, without its functions. */
-type Seen = Pick<Comparison, "state" | "code" | "help" | "warning" | "endedBy" | "offerDifferent">;
+type Seen = Pick<Comparison, "state" | "code" | "help" | "warning" | "endedBy" | "stoppedBy" | "offerDifferent">;
 /** One comparison. A change of the group starts it anew: `run` is the last. */
 interface Track {
   readonly groupId: string;
@@ -61,10 +61,13 @@ const over = (help: string | null): Seen => ({
   help,
   warning: false,
   endedBy: null,
+  stoppedBy: [],
   offerDifferent: false,
 });
 
-function seen(run: Run, confirmed: boolean): Seen {
+const seen = (run: Run, confirmed: boolean): Seen => ({ ...now(run, confirmed), stoppedBy: run.committers ?? [] });
+
+function now(run: Run, confirmed: boolean): Seen {
   const never = run.unpaired_text !== undefined;
   const code = codeOf(run);
   if (code && run.answerable) return { ...over(HELP.code), state: "code", code };
@@ -85,13 +88,15 @@ function seen(run: Run, confirmed: boolean): Seen {
 
 function noticeOf({ seq, at, type, group_id, data }: Events[number]): Notice {
   // Only what has an identity's form: other fields hold what a peer wrote.
-  const identity = ABOUT.map((field) => data[field]).find((one) => typeof one === "string" && IDENTITY.test(one));
+  const isIdentity = (one: unknown): one is string => typeof one === "string" && IDENTITY.test(one);
+  const committers = data["committers"];
   return {
     id: seq,
     at: new Date(at * 1000),
     kind: type,
     groupId: group_id,
-    identity: (identity as string | undefined) ?? null,
+    identity: ABOUT.map((field) => data[field]).find(isIdentity) ?? null,
+    stoppedBy: Array.isArray(committers) ? committers.filter(isIdentity) : [],
     text: notice(type, data),
   };
 }
