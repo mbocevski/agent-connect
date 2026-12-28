@@ -115,7 +115,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Whether the outbox holds `row` of `group` back while the group isn't
-    /// confirmed ([`crate::resync::goes_unconfirmed`]) or is
+    /// confirmed or a removal goes first ([`membership::holds`]), or is
     /// stale (`Freshness.holds`), in the caller's transaction `tx`, judged
     /// by the group as `tx` reads it, never the row the caller read before
     /// (`freshness` may have been turned on since). Fails closed: a group this
@@ -123,9 +123,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// store can't give, holds it.
     #[must_use]
     pub fn holds_in(&self, tx: &dyn Tx, row: &OutboxRow, group: &GroupRow) -> bool {
-        if membership::is_unconfirmed(tx, &group.group_id).unwrap_or(true)
-            && !crate::resync::goes_unconfirmed(row)
-        {
+        if membership::holds(tx, &group.group_id, row).unwrap_or(true) {
             return true;
         }
         let view = self.fresh_view(tx);

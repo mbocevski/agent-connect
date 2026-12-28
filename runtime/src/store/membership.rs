@@ -18,7 +18,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 24] = [
+pub const GROUP_KEYS: [&str; 25] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -44,6 +44,7 @@ pub const GROUP_KEYS: [&str; 24] = [
     "resync-waits",
     UNCONFIRMED,
     CONFIRMED_AT,
+    REMOVAL_FIRST,
 ];
 
 /// The `kv` key of a group that this instance came back to by re-sync and that
@@ -54,6 +55,10 @@ const UNCONFIRMED: &str = "unconfirmed";
 /// The `kv` key of when a group was confirmed last: what waited for that waits
 /// for the relay from then on.
 const CONFIRMED_AT: &str = "confirmed-at";
+
+/// The `kv` key of a group that was confirmed while somebody was in it whom the
+/// human was removing: everything else waits until they are out.
+const REMOVAL_FIRST: &str = "removal-first";
 
 /// What is kept while the group isn't confirmed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -124,6 +129,45 @@ pub fn unconfirmed_since(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, Sto
 pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str, now: i64) -> Result<(), StorageError> {
     delete_keys(tx, group_id, &[UNCONFIRMED])?;
     super::kv::set(tx, &format!("{CONFIRMED_AT}/{group_id}"), &now.to_string())
+}
+
+/// Whether everything else waits for a removal ([`set_removal_first`]).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn is_removal_first(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    Ok(super::kv::get(tx, &format!("{REMOVAL_FIRST}/{group_id}"))?.is_some())
+}
+
+/// Whether a removal goes before everything else in the group from now on.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_removal_first(tx: &mut dyn Tx, group_id: &str, first: bool) -> Result<(), StorageError> {
+    if first {
+        super::kv::set(tx, &format!("{REMOVAL_FIRST}/{group_id}"), "1")
+    } else {
+        delete_keys(tx, group_id, &[REMOVAL_FIRST])
+    }
+}
+
+/// Whether the outbox `row` of the group waits after this instance came back to
+/// it: for the group to be confirmed, or for a removal to land first. The one
+/// place that says so.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn holds(
+    tx: &dyn Tx,
+    group_id: &str,
+    row: &super::outbox::OutboxRow,
+) -> Result<bool, StorageError> {
+    use crate::resync::{goes_before_removal, goes_unconfirmed};
+    Ok(is_unconfirmed(tx, group_id)? && !goes_unconfirmed(row)
+        || is_removal_first(tx, group_id)? && !goes_before_removal(row))
 }
 
 /// When the group was confirmed last, if this instance ever came back to it.

@@ -65,6 +65,17 @@ pub fn goes_unconfirmed(row: &OutboxRow) -> bool {
     }
 }
 
+/// Whether the outbox row goes out although somebody is still in the group whom
+/// the human was removing when this instance fell out of sync: the removal
+/// itself, and what says nothing. Unlike before the confirmation, a beacon does,
+/// as the others may wait for it.
+#[must_use]
+pub fn goes_before_removal(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("intent").and_then(|i| i.get("type"));
+    let removes = matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances");
+    row.kind == "commit" && removes || is_beacon(row) || goes_unconfirmed(row)
+}
+
 /// Whether the outbox row is a beacon.
 #[must_use]
 pub fn is_beacon(row: &OutboxRow) -> bool {

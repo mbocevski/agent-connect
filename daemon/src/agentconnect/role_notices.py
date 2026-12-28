@@ -330,6 +330,13 @@ def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
 def _waiting(kind: object, data: Mapping[str, Any]) -> list[str]:
     if kind == "group_unconfirmed":
         return _unconfirmed(data)
+    if kind == "messages_waiting" and data.get("reason") == "removal_first":
+        return [
+            "What you and your agent send to this group is waiting and has not been sent.",
+            "This device came back to the group, and somebody you were removing is still in it. "
+            "The removal goes first. If it fails, the rest waits until you remove them "
+            "again, no longer want them removed, or leave the group.",
+        ]
     if kind == "messages_waiting":
         return [
             "What you and your agent send to this group, and changes to it, are waiting and "

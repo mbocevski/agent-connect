@@ -297,6 +297,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
                 .filter(|group_id| {
                     self.node.is_stale_in(tx, group_id)
                         || membership::is_unconfirmed(tx, group_id).unwrap_or(true)
+                        || membership::is_removal_first(tx, group_id).unwrap_or(true)
                 })
                 .collect())
         })
@@ -1095,13 +1096,18 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     /// instance from seals nothing any more: no later try would. Nor does
     /// one where a leave came since the run looked for one: MLS would refuse.
     /// If this instance came back to the group since the row was chosen, the
-    /// row waits for the group to be confirmed, unless it goes before that.
+    /// row waits for the group to be confirmed, unless it goes before that, and
+    /// for a removal that goes first.
     fn seal(
         &mut self,
         group_id: &str,
         plaintext: &[u8],
-        unconfirmed: bool,
+        row: &OutboxRow,
     ) -> Result<(Vec<u8>, u64), Stop> {
+        let unconfirmed = crate::resync::goes_unconfirmed(row);
+        if membership::holds(&**self.t.lend(), group_id, row).map_err(retried)? {
+            return Err(Stop::Transient);
+        }
         let sealed = self.app.core(group_id, |client, g| {
             if !unconfirmed && g.unconfirmed(client)?.is_some() {
                 return Ok(Err(Stop::Transient));

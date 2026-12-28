@@ -1931,6 +1931,9 @@ def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
     lines, _ = shown_event(fake, "messages_waiting", data)
     assert "have not been sent" in lines[1]
     assert "Until it is confirmed that this is the real group" in lines[2]
+    lines, _ = shown_event(fake, "messages_waiting", {**data, "reason": "removal_first"})
+    assert "has not been sent" in lines[1]
+    assert "The removal goes first" in lines[2]
 
 
 def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:

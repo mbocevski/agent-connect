@@ -149,7 +149,7 @@ impl SealTx for Tx<'_, '_> {
         &mut self,
         group_id: &str,
         plaintext: &[u8],
-        _unconfirmed: bool,
+        _row: &OutboxRow,
     ) -> Result<(Vec<u8>, u64), Stop> {
         self.0.call(format!(
             "seal:{group_id}:{}",

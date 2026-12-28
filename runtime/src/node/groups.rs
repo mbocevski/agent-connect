@@ -203,7 +203,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         FreshTx::new(self.t)
             .owe_beacon(group_id)
             .map_err(|_| GroupError::Failed("beacon".into()))?;
-        crate::groups::rejoin::confirmed(self, group_id)
+        crate::groups::rejoin::confirmed(self, group_id)?;
+        super::way_back::removal::goes_first(self.t, group_id)
+            .map_err(|f| GroupError::Failed(f.reason))
     }
 
     /// The groups' error for where a service of the node's stopped: a seam
@@ -580,11 +582,14 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
     ) -> Result<(Vec<String>, Vec<String>), GroupError> {
         // The core's: after a return the store still has the one from before.
         let epoch = MemberHost::epoch(self, group_id)?;
-        self.stored(|tx| {
+        let changed = self.stored(|tx| {
             let changed = membership::set_members(tx, group_id, members)?;
             admissions::follow(tx, group_id, &self.mailbox, epoch)?;
             Ok(changed)
-        })
+        })?;
+        super::way_back::removal::settle(self.t, group_id)
+            .map_err(|f| GroupError::Failed(f.reason))?;
+        Ok(changed)
     }
 
     fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError> {

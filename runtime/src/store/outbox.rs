@@ -247,26 +247,29 @@ pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError
         .collect())
 }
 
-/// Whether something the agent or the human wants in the group waits for it to
-/// be confirmed ([`crate::resync::goes_unconfirmed`]). A beacon is neither's. A
-/// row that can't be read
-/// is left out: it fails when its turn comes.
+/// Whether something the agent or the human wants in the group waits after a
+/// return ([`super::membership::holds`]). A beacon is neither's. A row that
+/// can't be read is left out: it fails when its turn comes.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn waits_for_confirming(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+pub fn waits_after_return(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
     let found = tx.query(
         "SELECT seq, kind, group_id, payload, state FROM outbox \
          WHERE state = 'queued' AND group_id = ? ORDER BY seq",
         &[t(group_id)],
     )?;
-    Ok(found.iter().filter_map(|r| row(r).ok()).any(|row| {
+    for row in found.iter().filter_map(|r| row(r).ok()) {
         let own = row.payload.get("intent").and_then(|i| i.get("type")).is_some_and(
             |kind| matches!(kind, Json::String(k) if crate::commit::OWN_INTENTS.contains(&k.as_str())),
         );
-        !own && !crate::resync::is_beacon(&row) && !crate::resync::goes_unconfirmed(&row)
-    }))
+        if !own && !crate::resync::is_beacon(&row) && super::membership::holds(tx, group_id, &row)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a beacon waits in the outbox for the group. A row that can't be read

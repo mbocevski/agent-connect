@@ -102,25 +102,31 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Tell of each group that messages or changes wait for it to be confirmed,
-    /// once for each return.
+    /// or for a removal to land first, each once for each return.
     fn tell_unconfirmed(&self) -> Result<(), Failure> {
         let waiting = self.tx(|tx| {
             let mut found = Vec::new();
             for group in groups::all(tx)? {
                 let there = group.status == "active" && !group.out_of_sync;
-                if let Some(since) = membership::unconfirmed_since(tx, &group.group_id)?
-                    && there
-                    && outbox::waits_for_confirming(tx, &group.group_id)?
-                {
-                    found.push((group.group_id, since));
+                let id = &group.group_id;
+                if !there || !outbox::waits_after_return(tx, id)? {
+                    continue;
+                }
+                if let Some(since) = membership::unconfirmed_since(tx, id)? {
+                    found.push((group.group_id, "group_unconfirmed", since));
+                } else if let Some(since) = membership::confirmed_at(tx, id)? {
+                    found.push((group.group_id, "removal_first", since));
                 }
             }
             Ok(found)
         })?;
-        for (group_id, since) in waiting {
-            let cause = format!("return/{since}");
+        for (group_id, reason, since) in waiting {
+            let cause = match reason {
+                "group_unconfirmed" => format!("return/{since}"),
+                _ => format!("{reason}/{since}"),
+            };
             let data = Json::Object(vec![
-                ("reason".into(), Json::String("group_unconfirmed".into())),
+                ("reason".into(), Json::String(reason.into())),
                 ("since".into(), Json::Number(since.into())),
             ]);
             self.transact(None, |t| {
@@ -194,9 +200,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let has = |key| row.payload.get(key).is_some();
                 let there = groups::get(tx, &group_id)?
                     .is_some_and(|g| g.status == "active" && !g.out_of_sync);
-                // What waits for the group to be confirmed doesn't wait for the
-                // relay, which had no say in it before that.
-                if has("confirmed") || !there || membership::is_unconfirmed(tx, &group_id)? {
+                // What waits for the group to be confirmed, or for a removal,
+                // doesn't wait for the relay, which has no say in it before that.
+                let waits = membership::is_unconfirmed(tx, &group_id)?
+                    || membership::holds(tx, &group_id, &row)?;
+                if has("confirmed") || !there || waits {
                     continue;
                 }
                 let since =

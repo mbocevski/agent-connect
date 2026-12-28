@@ -819,8 +819,10 @@ Some of what stays is looked at again, as after any commit:
   **Not while the group is unconfirmed:** a member may be missing there only
   because the group is a false copy. Until the group is confirmed, nothing that the
   human decided ends for good, and the removal waits like the agent's messages.
-  This has to hold before any release lets an instance come back; the runtime
-  doesn't do it yet.
+- **A removal under way** goes first once the group is confirmed, whether or not a
+  rule made the connection: messages, changes and whoever is to be let in wait until
+  the member is out. If it fails for good they go on waiting, and the human is told. They remove
+  the member again, take the removal back or leave.
 - **Introductions** by a member who is gone are void.
 - **Votes for a new owner** stay while they count. The human is told of one of
   theirs that no longer does, unless the group has another owner by now.

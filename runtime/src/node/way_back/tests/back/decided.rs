@@ -167,8 +167,7 @@ impl Trip {
 
 /// A connection that the person revoked stays held, and its removal is queued
 /// again. Nobody is told that it failed. One that failed while the node was out
-/// of the group is made again, too, if it says which instances: what a failed
-/// one said is erased, and the person was told of that.
+/// of the group is made again, too: the note of it says for whom it was.
 #[tokio::test]
 async fn a_revoked_connection_stays_revoked() {
     for (all, failed) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -194,8 +193,7 @@ async fn a_revoked_connection_stays_revoked() {
             [format!("revoked {ENDS} 1")],
             "{what}"
         );
-        let again = if all && failed { vec![] } else { wanted };
-        assert_eq!(w.texts(QUEUED), again, "{what}");
+        assert_eq!(w.texts(QUEUED), wanted, "{what}");
         assert_eq!(w.texts(TOLD), Vec::<String>::new(), "{what}");
         // The person sees it, and can revoke it once more.
         let proof = crate::tokens::HumanDigest::for_tests("human token");
@@ -318,6 +316,17 @@ async fn only_what_the_connection_brought_in_is_removed() {
             &w.node,
             &format!("UPDATE auto_connections SET instances = '{recorded}'"),
         );
+        if live == "0" {
+            // Nor is a removal of the one that is there noted.
+            let gid = b64_decode(&w.group, "group_id").unwrap();
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let mut group = core.load_group(&gid).unwrap().unwrap();
+            let mailbox = w.cat.client.instance().mailbox_id().clone();
+            group
+                .withdraw_removal(&core, &cat, Some(&[mailbox]))
+                .unwrap();
+        }
         w.missed();
         w.returns();
         w.confirmed();
@@ -526,7 +535,9 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 25] = [
+const KEYS_KEPT: [&str; 26] = [
+    // Looked at anew once the group is confirmed.
+    "removal-first",
     "before-return",
     "card_held",
     "changes-unseen",

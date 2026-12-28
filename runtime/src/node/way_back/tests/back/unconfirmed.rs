@@ -417,7 +417,7 @@ pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
 
 impl Trip {
     /// The node's person is an admin, and admins may remove members.
-    fn removes_members(&mut self) {
+    pub(super) fn removes_members(&mut self) {
         let me = self.node.me();
         self.both_read(|policy| {
             policy.admins.push(me);

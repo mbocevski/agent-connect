@@ -151,12 +151,13 @@ pub trait SealTx {
     /// # Errors
     ///
     /// The core's; [`Stop::ProposalPending`] if a leave waits for its commit.
-    /// [`Stop::Transient`] unless `unconfirmed`, if the group isn't confirmed.
+    /// [`Stop::Transient`] if the `row` waits after a return
+    /// ([`crate::store::membership::holds`]).
     fn seal(
         &mut self,
         group_id: &str,
         plaintext: &[u8],
-        unconfirmed: bool,
+        row: &OutboxRow,
     ) -> Result<(Vec<u8>, u64), Stop>;
 
     /// Store the row's payload, its envelope included.
@@ -592,7 +593,6 @@ pub async fn run_app<H: AppHost + ?Sized>(
                 return Ok(Ran::Failed(code.into()));
             }
             let (group_id, mailbox) = (group.group_id.clone(), host.mailbox().to_owned());
-            let unconfirmed = crate::resync::goes_unconfirmed(row);
             let mut sealing = payload.clone();
             let mut moved = false;
             let mut withdrawn = false;
@@ -613,7 +613,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     .ok_or_else(|| Stop::Error("inner".into()))?;
                 tx.freshness_seal(&mut inner, epoch);
                 set(&mut p, "inner", inner.clone());
-                let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner), unconfirmed) {
+                let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner), row) {
                     Err(Stop::ProposalPending) => {
                         // A leave came since the run looked for one. Nothing
                         // is sealed or stored, and the next look finds it.

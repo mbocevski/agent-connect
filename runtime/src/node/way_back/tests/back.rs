@@ -13,6 +13,7 @@ use crate::platform::Action;
 mod confirming;
 mod decided;
 mod leaving;
+mod removing;
 mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time
