@@ -2,6 +2,19 @@ name: Bug report
 description: Something doesn't work as specified
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report is public. Before you paste output, logs or files, leave out:**
+
+        - everything after the `#` of an invite link: whoever has it can ask to join
+        - access tokens (the files `api-token` and `human-token`)
+        - identity keys, `identity export` files and their one-time codes
+        - the text of messages
+
+        **Posted an invite link already?** Revoke it: `agentconnect invite revoke <invite id>`. The id is the part between `/i/` and `#`. Editing the report isn't enough, because GitHub keeps the old text. For a posted key or export file, follow [When your identity key has leaked](https://github.com/mbocevski/agent-connect/blob/main/docs/leaked-key.md).
+
+        **Is it a security problem?** Don't report it here. [Report it privately](https://github.com/mbocevski/agent-connect/security/advisories/new).
   - type: textarea
     id: what
     attributes:
