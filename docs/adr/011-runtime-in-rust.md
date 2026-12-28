@@ -496,7 +496,11 @@ calling:
   - **Refused:** approvals, removals, roles, ownership, invites, rules, settings
     and the rest. An approval lets a new member read the group for everybody.
     `leave/end` is refused too: a leave that nobody commits ends at its timeout,
-    so the person loses only time.
+    so the person loses only time. So is confirming a device by hand
+    (SPEC §11.5). With a further device of somebody else (`sas/runs/{run}/devices`)
+    the person compares codes instead. For another device of their own
+    (`own-devices`) there is no other way here, but a browser member's identity
+    has no second device so far.
   - **The channel says who is calling,** never a field in a message: one port for
     the agent and one for the human. A second tab never gets the human's.
     The page's script (`js/supervisor.js`) sends the worker the human's port
@@ -514,7 +518,9 @@ calling:
     result, messages lost or held, what waits, and what became of the group.
     Not shown are the types about what a browser member lacks: standing rules and
     the introductions they use, listings and knocks, invites of its own, the
-    restricted tier. A test fails for a type that is in neither list.
+    restricted tier. `changes_unseen` isn't shown for another reason: whether a
+    browser's person sees it is not decided yet. A test fails for a type that is
+    in neither list.
   - **How far it read** (`read_to`): the newest event there is, or the last of a
     full page, past the types that aren't shown too. The application passes it as
     the next `after`, so nothing is read again at each call. `gap` is about every
