@@ -670,7 +670,7 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
         "compare short codes with ".into(),
         format!("leave the group, in which {cat} stays"),
     ] {
-        assert!(message.contains(&part), "{part}: {message}");
+        assert!(message.contains(&part), "{part}");
     }
     // The refusal needs the core, and there is another if it can't be read.
     let databases = w.node.databases().unwrap();
