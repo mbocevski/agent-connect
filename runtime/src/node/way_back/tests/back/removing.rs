@@ -82,7 +82,7 @@ async fn the_only_other_member_is_out_before_anything_goes() {
 
     let shown = w.looks();
     let asks = shown["to_account_for"].as_array().unwrap();
-    assert_eq!(asks.len(), 2, "nobody else is left to ask: {asks:?}");
+    assert_eq!(asks.len(), 2, "nobody else is left to ask");
     let out: Vec<&str> = out.iter().map(String::as_str).collect();
     w.confirms(&shown, &out).unwrap();
     // Nobody is left to read the message once she is out, and the agent hears it.

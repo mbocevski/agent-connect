@@ -545,8 +545,8 @@ async fn codes_that_say_nothing_are_named_in_the_refusal() {
     let body = loads(body.as_bytes(), 1 << 16).unwrap();
     let refused = w.node.confirm_resync(&human, &w.group, &body).unwrap_err();
     assert_eq!(refused.code, "resync_unaccounted");
-    assert!(refused.message.contains("say nothing"), "{refused:?}");
-    assert!(refused.message.contains(&eve), "{refused:?}");
+    assert!(refused.message.contains("say nothing"));
+    assert!(refused.message.contains(&eve));
 }
 
 /// While the core's database can't work, the person sees nothing of the group and

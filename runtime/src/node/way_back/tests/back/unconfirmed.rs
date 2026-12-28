@@ -665,12 +665,13 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
     let (code, message) = w.abandons(&cat).unwrap_err();
     assert_eq!(code, "resync_unconfirmed");
     // In the real group Cat stays with the others, whatever the copy says.
-    for part in [
+    let parts = [
         format!("the connection with {cat} stays held"),
         "compare short codes with ".into(),
         format!("leave the group, in which {cat} stays"),
-    ] {
-        assert!(message.contains(&part), "{part}");
+    ];
+    for (n, part) in parts.iter().enumerate() {
+        assert!(message.contains(part), "part {n}");
     }
     // The refusal needs the core, and there is another if it can't be read.
     let databases = w.node.databases().unwrap();
@@ -1166,9 +1167,9 @@ async fn a_browser_members_person_isnt_told_to_confirm() {
         };
         assert_eq!(told["ways"], ways);
         let hint = told["hint"].as_str().unwrap();
-        assert!(hint.contains("for a new invite"), "{hint}");
-        assert_eq!(hint.contains("wait until"), others_can, "{hint}");
-        assert!(!hint.contains("confirm the group yourself"), "{hint}");
+        assert!(hint.contains("for a new invite"));
+        assert_eq!(hint.contains("wait until"), others_can);
+        assert!(!hint.contains("confirm the group yourself"));
     }
 }
 
