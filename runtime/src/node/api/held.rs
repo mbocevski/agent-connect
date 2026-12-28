@@ -369,7 +369,8 @@ mod tests {
         // one page.
         assert!(wal(&dir) <= ONE_PAGE, "expired");
 
-        hold(&node, &group, "m-4");
+        node.tx(|tx| tx.execute("DELETE FROM held", &[])).unwrap();
+        hold_send(&node, &group);
         node.transact(None, |t| {
             crate::held::drop_group_holds(&NodeHolds::new(t), &group)?;
             assert!(wal(&dir) > 0, "its transaction hasn't committed");

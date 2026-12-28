@@ -559,6 +559,28 @@ pub trait HeldRoutes: Holding {
     /// The store's failure.
     fn group_active(&self, group_id: &str) -> Result<bool, Failure>;
 
+    /// Why the pending `item` can't be released now, as a code and what the
+    /// human is told; `None` if it can.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn barred(&self, item: &HeldRow) -> Result<Option<(&'static str, &'static str)>, Failure> {
+        let active = self.group_active(&item.group_id)?;
+        Ok((!active).then_some(("not_found", "the group is no longer active")))
+    }
+
+    /// Whether the pending `item` stays the human's to decide on when its
+    /// group ends.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn outlives_group(&self, item: &Held) -> Result<bool, Failure> {
+        let _ = item;
+        Ok(false)
+    }
+
     /// The inner message of the inbox row `seq`, if it still has one.
     ///
     /// # Errors
@@ -1000,8 +1022,8 @@ crate::redact::redacting_debug!(Approved {
 ///
 /// # Errors
 ///
-/// `not_found` for no pending item or a group no longer active, `expired`
-/// past its window, `clock_unsure` if nobody can tell whether it is
+/// `not_found` for no pending item, what [`HeldRoutes::barred`] says of one
+/// that can't be released, `expired` past its window, `clock_unsure` if nobody can tell whether it is
 /// ([`HeldRoutes::unsure`]), `already_decided` for one another call decided after
 /// the check; the store's failure.
 pub fn approve_message<H: HeldRoutes + ?Sized>(
@@ -1010,8 +1032,8 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
     hold_id: &str,
 ) -> Result<Approved, RouteError> {
     let item = pending(host, hold_id)?;
-    if !host.group_active(&item.group_id)? {
-        return Err(refused("not_found", "the group is no longer active"));
+    if let Some((code, why)) = host.barred(&item)? {
+        return Err(refused(code, why));
     }
     if host.unsure(hold_id)? {
         return Err(refused(
@@ -1048,7 +1070,7 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
             // The task's updates held behind this one follow the human's
             // decision (SPEC §9.3).
             for queued in task_rows(host, &item)? {
-                if host.unsure(&queued.hold_id)? {
+                if host.barred(&queued)?.is_some() || host.unsure(&queued.hold_id)? {
                     continue; // it stays, to be decided on its own
                 }
                 if host.set_held_status(&queued.hold_id, "approved")? {
@@ -1127,9 +1149,9 @@ pub fn withdraw_send<H: HeldRoutes + ?Sized>(
     }
 }
 
-/// The group ended (`_drop_group_holds`): its held messages are dropped,
-/// and the agent's own held sends fail with `group_gone`. The events to
-/// notify.
+/// The group ended (`_drop_group_holds`): the agent's own held sends fail
+/// with `group_gone`, and its held messages are dropped but for those that
+/// stay the human's ([`HeldRoutes::outlives_group`]). The events to notify.
 ///
 /// # Errors
 ///
@@ -1140,7 +1162,7 @@ pub fn drop_group_holds<H: HeldRoutes + ?Sized>(
 ) -> Result<Vec<Json>, Failure> {
     let mut events = Vec::new();
     for item in host.held_items()? {
-        if item.group_id == group_id {
+        if item.group_id == group_id && !host.outlives_group(&item)? {
             events.extend(drop_hold(host, &item, "dropped", "group_gone")?);
         }
     }

@@ -642,6 +642,7 @@
           "created_at": "int",
           "expires_at": "int",
           "clock_unsure?": "bool",
+          "group_ended?": "bool",
           "reason?": "str",
           "approvable?": "bool"
         }
@@ -686,7 +687,7 @@
     "method": "GET",
     "path": "/v0/approvals/messages/{hid}",
     "handler": "_held_message",
-    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: nobody can tell whether its window has passed, as the computer's clock may be wrong, or was when the message was held.",
+    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: nobody can tell whether its window has passed, as the computer's clock may be wrong, or was when the message was held. `group_ended: true`, here and in the list, says that this instance is no longer in the group; a received message can still be decided on.",
     "request": null,
     "response": {
       "hold_id": "str",
@@ -703,6 +704,7 @@
       "created_at": "int",
       "expires_at": "int",
       "clock_unsure?": "bool",
+      "group_ended?": "bool",
       "reason?": "str",
       "untrusted": "bool",
       "to": {
@@ -730,7 +732,7 @@
     "method": "POST",
     "path": "/v0/approvals/messages/{hid}/approve",
     "handler": "_approve_message",
-    "summary": "Release a held message: to the adapter (inbound) or to the group (outbound).",
+    "summary": "Release a held message: to the adapter (inbound) or to the group (outbound). An inbound one can be released after the group has ended too. `409 blocked` if its sender isn't in the group any more and is blocked, and `409 connection_ended` if the connection that it came over was ended: the message stays held.",
     "request": null,
     "response": {
       "hold_id": "str",

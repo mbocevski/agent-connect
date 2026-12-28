@@ -2685,6 +2685,17 @@ def test_a_held_message_of_a_gone_device_says_why(held: Fake) -> None:
     assert conforms(data, SCHEMAS["approvals list"])
 
 
+def test_a_held_message_of_a_group_that_ended_says_so(held: Fake) -> None:
+    ended = {**HELD_ITEM, "reason": "device_gone", "group_ended": True}
+    held.routes["GET /v0/approvals"] = {"approvals": [], "messages": [ended]}
+    out = held.run("approvals").stdout
+    assert "you are no longer in the group it was sent to" in out
+    assert "is gone from the group" not in out
+    code, data = held.json("approvals", "list")
+    assert (code, data["messages"]) == (0, [ended])
+    assert conforms(data, SCHEMAS["approvals list"])
+
+
 def test_approving_a_held_message_shows_it_and_needs_the_human(held: Fake) -> None:
     decided = {"hold_id": "h1", "group_id": GID, "status": "approved"}
     held.routes["POST /v0/approvals/messages/h1/approve"] = decided

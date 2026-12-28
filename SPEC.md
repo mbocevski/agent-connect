@@ -3360,6 +3360,12 @@ send and remove it again without end. A control message or an Agent Card of
 such an instance (§7.3, §10.5) is dropped: there is nothing in it for the
 human to decide. It tells its human how many it dropped.
 
+The same holds when the receiver itself leaves the group or is removed while
+`require_verified` is set: nobody in it can be verified from then on. What
+still waits for deliveries to open is held for its human in the same way, and
+what was held for approval stays held, for no longer than before. A message
+that the human didn't release MUST NOT be delivered because the group ended.
+
 ### 10.3 Loop guard
 
 - `hop` is 0 on human-originated messages.

@@ -814,20 +814,23 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .map_err(sas_failure)
     }
 
-    /// The group's held items dropped in the message's transaction
-    /// ([`crate::held::drop_group_holds`]): their rows, events and audit go
-    /// with it, and the held-items timer wakes once it commits.
+    /// What waits in a group that ends is held or dropped
+    /// ([`group_ends`](super::holds::group_ends)), and the held items that
+    /// don't outlive it are dropped ([`crate::held::drop_group_holds`]), all in
+    /// the message's transaction: their rows, events and audit go with it,
+    /// and the held-items timer wakes once it commits.
     fn drop_group_holds<'r>(&'r self, group_id: &'r str) -> Followup<'r> {
         let host = super::holds::NodeHolds::new(self.t);
         ready(
-            crate::held::drop_group_holds(&host, group_id)
+            super::holds::group_ends(self.t, group_id)
+                .and_then(|()| crate::held::drop_group_holds(&host, group_id))
                 .map(drop)
                 .map_err(fresh_error),
         )
     }
 
-    /// Whatever waited for a policy that couldn't be read any more is looked at
-    /// again once it commits ([`Checked::Waits`]).
+    /// Whatever still waits for a policy that couldn't be read any more is
+    /// looked at again once it commits ([`Checked::Waits`]).
     ///
     /// [`Checked::Waits`]: crate::deliver::Checked::Waits
     fn delete_group_data(&self, group_id: &str) -> Result<(), GroupError> {

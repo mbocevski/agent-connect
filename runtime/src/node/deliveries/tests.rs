@@ -19,6 +19,7 @@ use crate::store::{inbox, tasks, trust};
 use super::super::Node;
 use super::*;
 
+mod ended;
 mod gone;
 
 type Native = Node<NativeTransport, ManualTimer>;

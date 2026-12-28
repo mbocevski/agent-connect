@@ -440,12 +440,20 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         self.tx(|tx| self.adapters.unavailable(tx, Some(group)))
     }
 
+    /// In a group that has ended, nobody can be verified any more: there
+    /// [`hold_if_gone`](deliver::Host::hold_if_gone) decides on each message,
+    /// and lets only what the human released pass.
     fn gated(&self, group: &str) -> Result<bool, Failure> {
         let row = self.tx(|tx| groups::get(tx, group))?;
+        let ended = row.as_ref().is_some_and(|g| g.status != "active");
         crate::gated::gated(
             row.as_ref(),
             || self.core_required(group),
             || {
+                if ended {
+                    let each = [("self".to_owned(), "verified".into())];
+                    return Ok(each.into_iter().collect());
+                }
                 let state = self.tx(|tx| decide::trust_state(tx, group, &self.me))?;
                 match serde_json::Value::from(&state) {
                     serde_json::Value::Object(map) => Ok(map),

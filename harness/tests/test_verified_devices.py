@@ -249,3 +249,32 @@ async def test_further_devices_are_confirmed_by_hand(cluster: Cluster, group: Gr
     await confirm(bob, gid, "own-devices", mine)
     assert await bob.wait_texts(gid, 1) == ["who is there?"]
     assert seen(bob, gid, phone) == [True]
+
+
+@pytest.mark.parametrize("how", ["left", "removed"])
+async def test_a_message_still_waits_for_the_human_after_the_group_ended(
+    group: GroupFixture, how: str
+) -> None:
+    """Bob's agent leaves, or Bob is removed, while a message waits because
+    he compared codes with nobody. His agent gets it once he approves it, not
+    before, a restart included."""
+    (alice, bob), gid = await group(2)
+    await gate(alice, [alice, bob], gid)
+    await say(alice, gid, "for bob to decide")
+    await bob.wait(lambda: inbox_pending(bob) == 1)
+    if how == "left":
+        await bob.leave(gid, scope="agent")
+    else:
+        await alice.remove_member(gid, bob.me)
+    await bob.wait(lambda: status(bob, gid) == how)
+    (held,) = bob.held_messages()
+    assert (held["sender"], held["group_ended"]) == (alice.me, True)
+    (told,) = bob.human_events(gid, "message_held")
+    assert told["hold_id"] == held["hold_id"]
+    await bob.stop()
+    await bob.start()
+    await bob.idle()
+    assert texts(bob, gid) == []
+    await bob.approve_message(held["hold_id"])
+    assert await bob.wait_texts(gid, 1) == ["for bob to decide"]
+    assert bob.held_messages() == []

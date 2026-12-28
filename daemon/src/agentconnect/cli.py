@@ -1535,7 +1535,14 @@ def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
     _say(f"  group        {clean(m['group_id'])}", as_json=as_json)
     _say(f"  held         {_when(int(m['created_at']))}", as_json=as_json)
     _say(f"  expires      {_when(int(m['expires_at']))}", as_json=as_json)
-    if m.get("reason") == "device_gone":
+    if m.get("group_ended"):
+        _say(
+            "  why          you are no longer in the group it was sent to. If you approve it, "
+            "your agent gets it with the sender marked as not verified, and can't answer there. "
+            "If you do nothing, it is dropped when it expires.",
+            as_json=as_json,
+        )
+    elif m.get("reason") == "device_gone":
         _say(
             "  why          the instance that sent it is gone from the group, so you can't "
             "compare codes with it any more. If you approve it, your agent gets it with the "

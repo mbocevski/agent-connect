@@ -2180,6 +2180,7 @@ There is no group-wide short code: each pair of members compares its own with `a
     "created_at": int,
     "expires_at": int,
     "clock_unsure"?: bool,
+    "group_ended"?: bool,
     "reason"?: str
   }]
 }

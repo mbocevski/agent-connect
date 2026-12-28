@@ -5,10 +5,10 @@
 use super::*;
 use crate::admissions::{Change, Instance};
 
-const STAYS: &str = "mb-stays";
-const NONE: [serde_json::Value; 0] = [];
+pub(super) const STAYS: &str = "mb-stays";
+pub(super) const NONE: [serde_json::Value; 0] = [];
 
-fn device(identity: &str, mailbox: &str) -> Instance {
+pub(super) fn device(identity: &str, mailbox: &str) -> Instance {
     Instance {
         identity: identity.into(),
         instance_id: format!("id-{mailbox}"),
@@ -18,7 +18,7 @@ fn device(identity: &str, mailbox: &str) -> Instance {
 
 /// A group that asks for verified members, with the peer's device
 /// [`STAYS`], confirmed, in it.
-fn verified_group() -> (tempfile::TempDir, Arc<Native>, String, Arc<ManualTimer>) {
+pub(super) fn verified_group() -> (tempfile::TempDir, Arc<Native>, String, Arc<ManualTimer>) {
     let (dir, node, group, timer) = opened();
     require_verified(&node, &group);
     set_member(
@@ -65,12 +65,18 @@ fn remove(node: &Native, group: &str, of: &Instance) {
 }
 
 /// A waiting message `msg_id` from `of`.
-fn waits(node: &Native, group: &str, of: &Instance, msg_id: &str, body: &str) {
+pub(super) fn waits(node: &Native, group: &str, of: &Instance, msg_id: &str, body: &str) {
     waits_as(node, group, of, msg_id, ("a2a.message", body));
 }
 
 /// [`waits`], of another kind.
-fn waits_as(node: &Native, group: &str, of: &Instance, msg_id: &str, (kind, body): (&str, &str)) {
+pub(super) fn waits_as(
+    node: &Native,
+    group: &str,
+    of: &Instance,
+    msg_id: &str,
+    (kind, body): (&str, &str),
+) {
     // Recorded under an id of its own first: two devices may use one id.
     record(node, group, ("new", "pending"), kind, body, &[]);
     write(
@@ -87,7 +93,7 @@ fn waits_as(node: &Native, group: &str, of: &Instance, msg_id: &str, (kind, body
     );
 }
 
-fn events(node: &Native, kind: &str) -> Vec<serde_json::Value> {
+pub(super) fn events(node: &Native, kind: &str) -> Vec<serde_json::Value> {
     let sql = format!("SELECT data FROM events WHERE type = '{kind}' ORDER BY seq");
     query(node, &sql)
         .into_iter()
@@ -98,14 +104,14 @@ fn events(node: &Native, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn number(node: &Native, sql: &str) -> i64 {
+pub(super) fn number(node: &Native, sql: &str) -> i64 {
     match query(node, sql)[0][0] {
         SqlValue::Integer(n) => n,
         ref other => panic!("{other:?}"),
     }
 }
 
-async fn wake(node: &Arc<Native>) {
+pub(super) async fn wake(node: &Arc<Native>) {
     crate::settle::Settle::wake_delivery(&**node);
     settle().await;
 }
@@ -381,7 +387,7 @@ async fn a_message_of_a_device_that_is_there_is_checked_alone() {
     assert_eq!(checked("m-1").unwrap(), Checked::Passes);
     write(&node, unread, &kept);
     assert_eq!(checked("m-2").unwrap(), Checked::Held);
-    assert_eq!(checked("m-2").unwrap(), Checked::Passes, "it is held");
+    assert_eq!(checked("m-2").unwrap(), Checked::Held, "it stays held");
     assert_eq!(state(&node, "m-1"), "pending");
 }
 
@@ -447,7 +453,7 @@ async fn only_the_message_asked_about_is_looked_at() {
     set("state = 'done'", "m-settled");
     set("delivery = NULL", "m-empty");
     set("delivery = json_remove(delivery, '$.inner.kind')", "m-odd");
-    assert_eq!(checked("m-settled"), Checked::Passes);
+    assert_eq!(checked("m-settled"), Checked::Held, "not to be handed out");
     assert_eq!(checked("m-empty"), Checked::Passes);
     assert_eq!(state(&node, "m-odd"), "pending", "it wasn't asked about");
     assert_eq!(checked("m-odd"), Checked::Held);
@@ -457,7 +463,7 @@ async fn only_the_message_asked_about_is_looked_at() {
 
 /// What the delivery is told about the message `msg_id`, once it is past the
 /// gate.
-fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
+pub(super) fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
     let host = Host::<NativeTransport, ManualTimer>::new(
         Arc::downgrade(node),
         Adapters::with_config(&[]),
@@ -468,6 +474,31 @@ fn past_the_gate(node: &Arc<Native>, group: &str, msg_id: &str) -> Checked {
     let rows = deliver::Host::pending(&host, group, 10, None, 0).unwrap();
     let row = rows.iter().find(|r| r.msg_id == msg_id).unwrap();
     deliver::Host::hold_if_gone(&host, group, row).unwrap()
+}
+
+/// The group ends for this instance: it is removed, or its leave ends.
+pub(super) async fn end(node: &Arc<Native>, group: &str, removed: bool) {
+    if removed {
+        let env = serde_json::json!({
+            "v": 0, "kind": "commit", "group_id": group, "epoch": 1,
+            "msg_id": "m-removal", "sender": "mb-peer", "ct": "AA",
+        });
+        let event = serde_json::json!({
+            "type": "removed", "left": [],
+            "committer": {"identity": PEER, "instance_id": "00", "mailbox_id": "mb-peer"},
+        });
+        crate::receive::finish(&**node, &env, &event, false, "receive")
+            .await
+            .unwrap();
+    } else {
+        node.transact(None, |t| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            let left = crate::groups::end_leave(&host, group, 1);
+            crate::node::apply::run_to_end(left).unwrap().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 /// The core has no policy for the group any more, and the store didn't say yet
@@ -493,51 +524,9 @@ async fn a_message_waits_until_the_groups_end_is_stored() {
         assert_eq!(state(&node, "m-before"), "pending");
         assert_eq!(a.calls.load(Ordering::SeqCst), 0, "no policy, no delivery");
 
-        if removed {
-            let env = serde_json::json!({
-                "v": 0, "kind": "commit", "group_id": ENDING, "epoch": 1,
-                "msg_id": "m-removal", "sender": "mb-peer", "ct": "AA",
-            });
-            let event = serde_json::json!({
-                "type": "removed", "left": [],
-                "committer": {"identity": PEER, "instance_id": "00", "mailbox_id": "mb-peer"},
-            });
-            crate::receive::finish(&*node, &env, &event, false, "receive")
-                .await
-                .unwrap();
-        } else {
-            node.transact(None, |t| {
-                let host = crate::node::groups::GroupsHost::new(t);
-                let left = crate::groups::end_leave(&host, ENDING, 1);
-                crate::node::apply::run_to_end(left).unwrap().unwrap();
-                Ok(())
-            })
-            .unwrap();
-        }
+        end(&node, ENDING, removed).await;
         settle().await;
         assert_eq!(a.msg_ids(), ["m-before"], "removed: {removed}");
         assert_eq!(events(&node, "message_held"), NONE);
     }
-}
-
-/// In a group that asked for verified members, a message that is past the gate
-/// when the group ends isn't held: the human couldn't release it. It waits
-/// with the group's others.
-#[tokio::test(flavor = "current_thread")]
-async fn nothing_is_held_that_nobody_can_release() {
-    let (_dir, node, group, _timer) = verified_group();
-    waits(&node, &group, &device(PEER, "mb-gone"), "m-gone", "{}");
-    write(
-        &node,
-        "UPDATE groups SET status = 'removed', policy = '{\"require_verified\": true}'",
-        &[],
-    );
-    assert_eq!(past_the_gate(&node, &group, "m-gone"), Checked::Waits);
-    // The end is stored after the group was read as active.
-    let seq = number(&node, "SELECT seq FROM inbox WHERE msg_id = 'm-gone'");
-    let checked = node.transact(None, |t| crate::node::holds::hold_gone(t, &group, seq));
-    assert_eq!(checked.unwrap(), Checked::Waits);
-    assert_eq!(state(&node, "m-gone"), "pending");
-    assert_eq!(events(&node, "message_held"), NONE);
-    assert_eq!(number(&node, "SELECT COUNT(*) FROM held"), 0);
 }

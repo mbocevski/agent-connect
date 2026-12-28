@@ -78,11 +78,17 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
     }
 
     /// The human's list or view of held messages, `shown`, with
-    /// `clock_unsure: true` on each that can't be approved for now
+    /// `group_ended: true` on each of a group that this instance is no longer
+    /// in, and `clock_unsure: true` on each that can't be approved for now
     /// ([`held_times::unsure`]).
     pub(super) fn marked(&self, shown: &mut [Json]) -> Result<(), Failure> {
         for item in shown {
             let Json::Object(fields) = item else { continue };
+            if let Some((_, Json::String(group))) = fields.iter().find(|(k, _)| k == "group_id")
+                && !HeldRoutes::group_active(self, group)?
+            {
+                fields.push(("group_ended".into(), Json::Bool(true)));
+            }
             let Some((_, Json::String(id))) = fields.iter().find(|(k, _)| k == "hold_id") else {
                 continue;
             };
@@ -157,7 +163,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
         self.stored(|tx| inbox::set_state(tx, seq, state))
     }
 
+    /// Nothing for a group that has ended: no update of the task follows.
     fn reject_task(&self, group_id: &str, sender: &str, task_id: &str) -> Result<(), Failure> {
+        if !HeldRoutes::group_active(self, group_id)? {
+            return Ok(());
+        }
         let now = self.t.now_secs();
         self.stored(|tx| tasks::set_task_state(tx, group_id, sender, task_id, "rejected", now))
     }
@@ -282,6 +292,53 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         Ok(group.is_some_and(|g| g.status == "active"))
     }
 
+    /// An own send needs its group. A received message doesn't: it is
+    /// released after the group's end too, but not if it came over a
+    /// connection that was ended, nor if its sender is in the group no more
+    /// and is blocked.
+    fn barred(&self, item: &HeldRow) -> Result<Option<(&'static str, &'static str)>, Failure> {
+        let group = item.group_id.as_str();
+        if item.direction != "in" {
+            let active = HeldRoutes::group_active(self, group)?;
+            return Ok((!active).then_some(("not_found", "the group is no longer active")));
+        }
+        self.stored(|tx| {
+            if super::decide::ending(tx, group, &item.sender, &item.instance)? {
+                return Ok(Some((
+                    "connection_ended",
+                    "the connection that this message came over was ended: reject the message",
+                )));
+            }
+            let member = store::members::of(tx, group)?
+                .iter()
+                .any(|m| m.identity == item.sender);
+            Ok(
+                (!member && store::knockers::blocked(tx, &item.sender)?).then_some((
+                    "blocked",
+                    "you block the sender of this message: reject the message, or end the block first",
+                )),
+            )
+        })
+    }
+
+    /// A received message does, unless it came over a connection that is being
+    /// ended: the record of that goes with the group.
+    fn outlives_group(&self, item: &Held) -> Result<bool, Failure> {
+        if item.direction != "in" {
+            return Ok(false);
+        }
+        self.stored(|tx| {
+            let Some(row) = table::held(tx, &item.hold_id)? else {
+                return Ok(false);
+            };
+            // One that has ended keeps its record: the approval names it.
+            Ok(
+                !store::trust::ending(tx, &item.group_id)?.contains(&item.sender)
+                    || !super::decide::ending(tx, &item.group_id, &item.sender, &row.instance)?,
+            )
+        })
+    }
+
     fn inbox_inner(&self, seq: i64) -> Result<Option<Json>, Failure> {
         let row = self.stored(|tx| inbox::get(tx, seq))?;
         Ok(row
@@ -292,7 +349,8 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     /// `_release_inbound`: the inbox row still held goes back to the
     /// adapters' queue, before the newer ones they took meanwhile, sets this instance's trigger if it addressed it, as
     /// it would have when it arrived, and goes into the transcript. A row
-    /// gone, decided, or without its message is left alone.
+    /// gone, decided, or without its message is left alone. In a group that
+    /// has ended nothing is triggered: there is nothing left to answer in.
     fn release_inbound(&self, item: &HeldRow) -> Result<(), Failure> {
         let row = self.stored(|tx| inbox::get(tx, item.inbox_seq.unwrap_or(0)))?;
         let Some((seq, delivery)) = row
@@ -308,7 +366,9 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             // it arrived.
             return Ok(());
         }
-        if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) {
+        if delivery.get("addressed_to_me") == Some(&Json::Bool(true))
+            && HeldRoutes::group_active(self, &item.group_id)?
+        {
             // The delivery's hop, as the decision wrote it: a whole number.
             let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
             super::decide::triggered(self.t, &item.group_id, hop, &item.msg_id, &item.sender)?;
@@ -343,7 +403,11 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         Ok(())
     }
 
+    /// Nothing for a group that has ended: no update of the task follows.
     fn approve_task(&self, group_id: &str, sender: &str, task_id: &str) -> Result<(), Failure> {
+        if !HeldRoutes::group_active(self, group_id)? {
+            return Ok(());
+        }
         let now = self.t.now_secs();
         self.stored(|tx| tasks::set_task_state(tx, group_id, sender, task_id, "approved", now))
     }
@@ -509,10 +573,11 @@ pub(super) fn hold_inbound<T: Transport + 'static, M: Timer + 'static>(
 /// device is gone becomes a held one (SPEC §10.4), except one the human
 /// released already. A control or an Agent Card is dropped: it gives the
 /// human nothing to decide. What is over the limits is dropped too, with one
-/// `held_dropped` that says how many. What the inbox row `asked` came to.
+/// `held_dropped` that says how many. What the inbox row `asked` came to: a
+/// row that doesn't wait any more isn't to be handed out.
 ///
-/// A group that has ended has no device in it, and its human can't release
-/// anything: there the row waits.
+/// A group that has ended has no device in it: all that waits there becomes
+/// held.
 ///
 /// # Errors
 ///
@@ -523,21 +588,95 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
     asked: i64,
 ) -> Result<Checked, Failure> {
     let host = NodeHolds::new(t);
+    let ended = !HeldRoutes::group_active(&host, group_id)?;
     let gone = host.stored(|tx| {
+        // It may have been held or settled since it was read as waiting.
+        if inbox::row_state(tx, asked)?.as_deref() != Some("pending") {
+            return Ok(None);
+        }
         // The one row first: this runs for every message handed over, and
         // the whole queue is read only when a device in it is gone.
-        let known = store::admissions::load(tx, group_id)?;
-        if gone_rows(tx, group_id, &known, Some(asked))?.is_empty() {
-            return Ok(Vec::new());
+        let known = if ended {
+            Admissions::default()
+        } else {
+            store::admissions::load(tx, group_id)?
+        };
+        if gone_rows(tx, group_id, &known, Some(asked), ended)?.is_empty() {
+            return Ok(Some(Vec::new()));
         }
-        gone_rows(tx, group_id, &known, None)
+        gone_rows(tx, group_id, &known, None, ended).map(Some)
     })?;
-    if gone.is_empty() {
-        return Ok(Checked::Passes);
+    match gone {
+        None => Ok(Checked::Held),
+        Some(gone) if gone.is_empty() => Ok(Checked::Passes),
+        Some(gone) => {
+            hold_rows(t, group_id, &gone)?;
+            Ok(Checked::Held)
+        }
     }
-    if !HeldRoutes::group_active(&host, group_id)? {
-        return Ok(Checked::Waits);
+}
+
+/// The group `group_id` ends for this instance, before anything of it is
+/// deleted: what waits for the agent in a group that asked for verified
+/// members becomes held messages, since nobody can be verified in it any more
+/// (SPEC §10.4). What came over a connection that is being ended is dropped,
+/// whatever the group asked for. Nothing for a group that is active.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn group_ends<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let Some(group) = t
+        .stored(|tx| groups::get(tx, group_id))?
+        .filter(|g| g.status != "active")
+    else {
+        return Ok(());
+    };
+    // What the human approved by `require_approval` before the end counts for
+    // that alone, as while the group is active.
+    let waiting = t.stored(|tx| gone_rows(tx, group_id, &Admissions::default(), None, false))?;
+    let mut left = Vec::new();
+    for g in waiting {
+        let from = &g.from;
+        if !t.stored(|tx| super::decide::ending(tx, group_id, &from.identity, &from.instance_id))? {
+            left.push(g);
+            continue;
+        }
+        let audited = AuditRow {
+            group_id,
+            at: t.now_secs(),
+            direction: "in",
+            sender: &from.identity,
+            msg_id: &g.msg_id,
+            kind: text_of(g.delivery.get("kind")),
+            size: g.size(),
+            decision: "drop",
+            reason: "connection_ending",
+        };
+        t.stored(|tx| {
+            inbox::set_state(tx, g.seq, "dropped")?;
+            audit_add(tx, &audited, t.node.kept.audit)
+        })?;
     }
+    if crate::gated::requires_verified(&group, || None) {
+        hold_rows(t, group_id, &left)?;
+    }
+    Ok(())
+}
+
+/// The messages `gone` become held ones, within the group's limits.
+fn hold_rows<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    gone: &[Gone],
+) -> Result<(), Failure> {
+    let Some(first) = gone.first() else {
+        return Ok(());
+    };
+    let host = NodeHolds::new(t);
     let settings = {
         let tx = t.lend();
         t.node.safety.settings(&**tx, group_id)
@@ -545,9 +684,9 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
     .map_err(|_| storage("settings"))?;
     let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
     let mut dropped = 0_i64;
-    for g in &gone {
+    for g in gone {
         let inner = g.delivery.get("inner").unwrap_or(&Json::Null);
-        let size = i64::try_from(crate::pyjson::dumps(inner).len()).unwrap_or(i64::MAX);
+        let size = g.size();
         let kind = text_of(inner.get("kind"));
         let content = HOLDABLE_KINDS.contains(&kind);
         let (items, ours, bytes) =
@@ -599,11 +738,11 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
         t.emit(
             Some(group_id),
             "held_dropped",
-            Some(&format!("gone={asked}")),
+            Some(&format!("gone={}", first.seq)),
             &data,
         )?;
     }
-    Ok(Checked::Held)
+    Ok(())
 }
 
 fn text_of(v: Option<&Json>) -> &str {
@@ -621,12 +760,24 @@ struct Gone {
     delivery: Json,
 }
 
-/// Those of the group's waiting messages, or of the row `only` alone.
+impl Gone {
+    /// The bytes of its inner message.
+    fn size(&self) -> i64 {
+        let inner = self.delivery.get("inner").unwrap_or(&Json::Null);
+        i64::try_from(crate::pyjson::dumps(inner).len()).unwrap_or(i64::MAX)
+    }
+}
+
+/// Those of the group's waiting messages, or of the row `only` alone, whose
+/// sender isn't in `known` and that the human didn't release. In a group that
+/// has `ended`, an approval by `require_approval` is such a release too: it is
+/// all that there is to decide.
 fn gone_rows(
     tx: &dyn Tx,
     group_id: &str,
     known: &Admissions,
     only: Option<i64>,
+    ended: bool,
 ) -> Result<Vec<Gone>, StorageError> {
     let mut gone = Vec::new();
     let after = only.map_or(0, |seq| seq - 1);
@@ -651,6 +802,12 @@ fn gone_rows(
         }
         let id = held::gone_hold_id(group_id, &from.mailbox_id, &row.msg_id);
         if table::held_status(tx, &id)?.as_deref() == Some("approved") {
+            continue;
+        }
+        if ended
+            && table::held(tx, &held::hold_id(group_id, "in", &row.msg_id))?
+                .is_some_and(|h| h.status == "approved" && h.inbox_seq == Some(row.seq))
+        {
             continue;
         }
         gone.push(Gone {
