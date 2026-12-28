@@ -1842,7 +1842,11 @@ mod tests {
                 committing
                     .stored(|tx| {
                         if change == CAME_BACK {
-                            membership::set_unconfirmed(tx, &group, 1)
+                            membership::set_unconfirmed(
+                                tx,
+                                &group,
+                                &membership::Unconfirmed::default(),
+                            )
                         } else {
                             tx.execute(&sql, &[]).map(drop)
                         }

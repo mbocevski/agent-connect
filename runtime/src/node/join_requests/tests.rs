@@ -294,8 +294,9 @@ async fn nothing_is_approved_in_an_unconfirmed_group() {
     let w = world("unconfirmed", |c| c.auto_approve = true);
     let secret = invite(&w, 1);
     let (raw, mailbox) = request(&w.joiner, &secret);
+    let back = crate::store::membership::Unconfirmed::default();
     let unconfirmed = |tx: &mut dyn crate::platform::Tx| {
-        crate::store::membership::set_unconfirmed(tx, &w.group, 1)
+        crate::store::membership::set_unconfirmed(tx, &w.group, &back)
     };
     w.node.stored(unconfirmed).unwrap();
     let env = envelope(&w, &mailbox, &raw);
@@ -894,8 +895,9 @@ async fn no_rule_approves_a_join_in_an_unconfirmed_group() {
     let identity = w.joiner.instance().identity().to_owned();
     pin(&w, &identity);
     let secret = invite_pinned(&w, 1, true);
+    let back = crate::store::membership::Unconfirmed::default();
     w.node
-        .stored(|tx| crate::store::membership::set_unconfirmed(tx, &w.group, 1))
+        .stored(|tx| crate::store::membership::set_unconfirmed(tx, &w.group, &back))
         .unwrap();
     let (raw, mailbox) = request(&w.joiner, &secret);
     let env = envelope(&w, &mailbox, &raw);
