@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from agentconnect import cli, cli_support
@@ -2166,6 +2167,49 @@ def test_the_group_commands_take_ids_that_start_with_a_dash(fake: Fake, gid: str
     assert fake.json("group", "policy", gid, "--invite", "members")[1]["group_id"] == gid
     assert fake.json("group", "role", gid, BOB, "admin")[1]["group_id"] == gid
     assert fake.json("group", "transfer", "--yes", gid, BOB)[1]["group_id"] == gid
+
+
+@pytest.mark.parametrize("gid", DASH_IDS)
+def test_the_trust_commands_take_ids_that_start_with_a_dash(fake: Fake, gid: str) -> None:
+    dashed(fake, gid)
+    fake.routes["POST /v0/trust/connections/revoke"] = {"revoked": []}
+    fake.routes["POST /v0/trust/agent-introductions"] = {
+        "group_id": gid,
+        "agent_may_introduce": True,
+    }
+    fake.routes[f"POST /v0/groups/{gid}/introductions"] = {"group_id": gid}
+    for args in (
+        ("trust", "revoke", gid, BOB, "--yes"),
+        ("trust", "allow-agent-introductions", gid),
+        ("introduce", gid, BOB, "--yes"),
+    ):
+        result = fake.run(*args, "--json")
+        assert result.exit_code == 0, (args, result.output)
+    assert gid in str(fake.posts("/connections/revoke")[-1][1])
+    assert fake.posts("/agent-introductions")[-1][1] == {"group_id": gid, "allow": True}
+    assert fake.posts("/introductions")
+
+
+# Positional arguments that are never an id the runtime made up.
+NOT_IDS = {"domain", "file", "listing", "name", "url", "value"}
+
+
+def test_every_command_with_an_id_argument_reads_one_that_starts_with_a_dash() -> None:
+    def commands(command: Any, path: str) -> Iterator[tuple[str, Any]]:
+        below = getattr(command, "commands", None)
+        if below is None:
+            yield path, command
+            return
+        for name, sub in below.items():
+            yield from commands(sub, f"{path} {name}")
+
+    missing = [
+        path
+        for path, command in commands(get_command(cli.app), "agentconnect")
+        if not isinstance(command, cli_support.IdArgsCommand)
+        and any(p.param_type_name == "argument" and p.name not in NOT_IDS for p in command.params)
+    ]
+    assert missing == []
 
 
 # -- roles and the policy ------------------------------------------------------------------
