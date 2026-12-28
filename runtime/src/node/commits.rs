@@ -3747,6 +3747,7 @@ mod tests {
             let row = reads.group(&group).unwrap().expect("the group is stored");
             assert_eq!(row.group_id, group);
             assert!(reads.group("AAAAAAAAAAAAAAAAAAAAAA").unwrap().is_none());
+            assert!(!reads.is_unconfirmed(&group).unwrap());
             let policy = reads.policy(&group).unwrap();
             let in_core = reads.core(&group, |_, g| g.policy()?.to_json()).unwrap();
             assert_eq!(policy, pyjson::loads(&in_core, crate::limits::MAX_DEPTH).unwrap());
