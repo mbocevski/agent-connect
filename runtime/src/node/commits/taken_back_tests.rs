@@ -445,13 +445,13 @@ const ALONE: [[&str; 6]; 6] = [
     ],
 ];
 
-struct Revoked {
-    w: crate::node::noted::tests::World,
+struct Revoked<'w> {
+    w: &'w crate::node::noted::tests::World,
     own: Value,
     other: Value,
 }
 
-impl Revoked {
+impl<'w> Revoked<'w> {
     fn run(&self, sql: &str) {
         self.w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
     }
@@ -473,12 +473,15 @@ impl Revoked {
             .unwrap();
     }
 
-    /// A rule's connection, revoked `how`; its device is in the group.
-    fn new(how: &str, another: bool) -> Self {
-        let w = crate::node::noted::tests::world();
+    /// A rule's connection, revoked `how`; its device is in the group. Nothing
+    /// is left of the case before.
+    fn new(w: &'w crate::node::noted::tests::World, how: &str, another: bool) -> Self {
         let own = json!({"instance_id": w.instance, "mailbox_id": w.mailbox});
         let other = json!({"instance_id": "b", "mailbox_id": "mb-other"});
         let r = Self { w, own, other };
+        for table in ["auto_connections", "outbox", "events"] {
+            r.run(&format!("DELETE FROM {table}"));
+        }
         let others = if another { vec![&r.other] } else { vec![] };
         let both = [&others[..], &[&r.own]].concat();
         r.there(&both);
@@ -577,25 +580,31 @@ impl Revoked {
     }
 }
 
-/// Every case of [`WITH_ANOTHER`] and [`ALONE`].
-#[tokio::test]
-async fn a_revoked_connection_lasts_until_what_it_holds_is_out() {
-    for (another, table) in [(true, WITH_ANOTHER), (false, ALONE)] {
-        let got = HOW.map(|how| {
-            THEN.map(|then| {
-                if !another && then == "other left" {
-                    return String::new();
-                }
-                let r = Revoked::new(how, another);
-                r.then(then, another);
-                r.outcome()
-            })
-        });
-        for ((how, got), want) in HOW.iter().zip(&got).zip(&table) {
+/// Every case of `table`.
+fn check(another: bool, table: &[[&str; 6]; 6]) {
+    let w = crate::node::noted::tests::world();
+    for (how, wants) in HOW.iter().zip(table) {
+        for (then, want) in THEN.iter().zip(wants) {
+            if !another && *then == "other left" {
+                continue;
+            }
+            let r = Revoked::new(&w, how, another);
+            r.then(then, another);
             assert_eq!(
-                got, want,
-                "revoked: {how}, another device: {another}, {THEN:?}"
+                r.outcome(),
+                *want,
+                "revoked: {how}, then: {then}, another device: {another}"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_revoked_connection_lasts_until_what_it_holds_is_out() {
+    check(true, &WITH_ANOTHER);
+}
+
+#[tokio::test]
+async fn a_revoked_connection_ends_with_the_members_only_device() {
+    check(false, &ALONE);
 }

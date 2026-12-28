@@ -244,7 +244,10 @@ def _still_held(data: Mapping[str, Any]) -> list[str]:
         again = f"To remove the member with every device: `{revoke} --all-instances`."
     else:
         why = f"The removal of the member that a rule connected failed ({code})."
-        again = f"To try again: `{revoke}`."
+        again = (
+            f"To try again: `{revoke} --all-instances` if you revoked every device of the "
+            f"member, or else `{revoke}`."
+        )
     return [
         why,
         "The member is still held, and nothing is sent to the group until you act.",

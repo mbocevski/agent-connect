@@ -1776,7 +1776,8 @@ def test_events_say_what_ends_the_hold_of_a_revoked_connection(fake: Fake) -> No
     assert lines[1:] == [
         "    The removal of the member that a rule connected failed (not_permitted).",
         "    The member is still held, and nothing is sent to the group until you act.",
-        f"    To try again: `{revoke}`.",
+        f"    To try again: `{revoke} --all-instances` if you revoked every device of the "
+        f"member, or else `{revoke}`.",
         f"    To let them go on as an ordinary member: `{revoke} --abandon`.",
     ]
     lines, _ = shown_event(fake, kind, {**data, "code": "no_instance"})
