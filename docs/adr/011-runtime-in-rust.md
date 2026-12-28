@@ -548,6 +548,24 @@ calling:
     `read_to` that this handle gave, so an `after` far ahead, given by mistake,
     marks nothing that is still to come. The first call after a restart marks
     nothing.
+  - **What waits for the person's answer is told apart from the notices**
+    (`asks`), in every answer, whatever `after` is. A page has at most 200
+    notices, and one member can cause that many, so a notice alone could stay
+    out of sight. `asks` is read from what the store keeps until the person
+    answers:
+    - `close_requested`: the owner asked everyone to leave, until the person
+      leaves or stays.
+    - `sas_requested`: a member asks to compare short codes, until that is
+      answered or withdrawn, the group changes or 10 minutes have passed. A
+      restart doesn't end it. A member has one entry in a group, however many of
+      its devices ask.
+    - An entry has the `kind`, the `group_id`, the `identity` and the time (`at`),
+      never a name or a text that somebody else chose. For `close_requested`, the
+      last two are missing once retention took the event.
+    - Owners' requests come first, then comparisons, oldest first. There are at
+      most 200, and `asks_cut` says whether some were left out.
+  - **`more` says that there are notices beyond this page's.** Neither it nor
+    `asks` changes `read_to` or marks anything as read.
   - **A message can be held without anybody to approve it:** one whose device has
     left the group (`message_held` with `reason: "device_gone"`). It runs out at
     `expires_at`, and `held_expired` says so.

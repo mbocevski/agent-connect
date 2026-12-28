@@ -377,8 +377,9 @@ impl std::fmt::Debug for HumanHandle {
 impl HumanHandle {
     /// Call `method` on `target` with `body`, as [`AgentHandle::call`].
     /// `GET /v0/events?after=` gives the person's events
-    /// (`emit::BROWSER_EVENTS`), and in `read_to` the next `after`, which
-    /// marks them read.
+    /// (`emit::BROWSER_EVENTS`), in `read_to` the next `after`, which marks
+    /// them read, and in `more` whether there are others. `asks` is what waits
+    /// for the person's answer, whatever `after` is.
     /// Any route but these answers `403 human_only`.
     pub async fn call(&self, method: String, target: String, body: String) -> String {
         shown(&self.answer(method, target, body).await)

@@ -317,6 +317,14 @@ try {
     (await done(bob.human("GET", `/v0/events?after=${readTo}`))).events.find((e) => e.type === "close_requested"),
   );
   assert.equal(wanted.data.reason, "all done");
+  // It waits for an answer, also for a page that is past the notice.
+  const waiting = async () => {
+    const { asks, asks_cut: cut, more } = await done(bob.human("GET", `/v0/events?after=${wanted.seq}`));
+    assert.deepEqual([cut, more], [false, false]);
+    return asks;
+  };
+  const question = { kind: "close_requested", group_id: group, identity: wanted.data.sender, at: wanted.at };
+  assert.deepEqual(await waiting(), [question]);
   const tried = [];
   for (const answer of ["leave", "stay"]) {
     const { http, code } = await bob.agent("POST", `/v0/groups/${group}/${answer}`, {});
@@ -324,6 +332,7 @@ try {
   }
   assert.deepEqual(tried, [[409, "human_decides"], [403, "human_only"]]);
   assert.equal((await done(bob.human("POST", `/v0/groups/${group}/stay`, {}))).status, "staying");
+  assert.deepEqual(await waiting(), []);
   assert.equal((await others(alice)).length, 1);
 
   // "The codes differ" does what it does on any host: this instance leaves.

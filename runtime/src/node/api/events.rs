@@ -10,6 +10,9 @@
 //! The event stream (`text/event-stream`) is the SSE adapter's, not this.
 
 #[cfg(any(test, not(feature = "native")))]
+mod asks;
+
+#[cfg(any(test, not(feature = "native")))]
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::super::Node;
@@ -223,7 +226,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// [`Node::events`] answers, and `read_to`: how far it read, also past
     /// events of other kinds. That is the next `after`, so nobody reads
     /// those again each time. `gap` is about every event, as there: it may be
-    /// one of those that went.
+    /// one of those that went. `more` says that there are notices beyond this
+    /// page's. `asks` is what waits for the person's answer now, whatever
+    /// `after` is, and `asks_cut` whether some of it was left out
+    /// ([`asks`](mod@asks)); neither changes `read_to` or marks anything.
     ///
     /// What the caller goes on from it has had, so that is marked read, the
     /// kinds it isn't shown too, and retention may take it. But never past
@@ -248,20 +254,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return Err(refuse(400, "bad_request", "malformed request"));
         };
         let had = after.min(handle.told.load(Ordering::SeqCst));
-        let outcome = self.outcome();
+        let (outcome, now) = (self.outcome(), self.now_secs());
         let (page, read_to) = self
             .api_tx(|tx| {
                 events::read(&mut *tx, had)?;
-                let rows = events::of_kinds(&*tx, after, PAGE, &crate::emit::BROWSER_EVENTS)?;
+                // One past the page, to say whether there are more.
+                let kinds = &crate::emit::BROWSER_EVENTS;
+                let mut rows = events::of_kinds(&*tx, after, PAGE + 1, kinds)?;
+                let more = i64::try_from(rows.len()).is_ok_and(|n| n > PAGE);
+                if more {
+                    rows.pop();
+                }
                 let purged = events::purged(&*tx)?.0;
                 // Only what is or was there, never the caller's own `after`.
                 let read_to = match rows.last() {
                     Some(last) if i64::try_from(rows.len()) == Ok(PAGE) => last.seq,
                     _ => events::newest(&*tx)?.max(purged),
                 };
+                let (asks, cut) = asks::asks(&*tx, now)?;
                 let mut page = page(rows, after, purged);
                 if let Json::Object(fields) = &mut page {
                     fields.push(("read_to".into(), Json::Number(read_to.into())));
+                    fields.push(("more".into(), Json::Bool(more)));
+                    fields.push(("asks".into(), Json::Array(asks)));
+                    fields.push(("asks_cut".into(), Json::Bool(cut)));
                 }
                 Ok((page, read_to))
             })
