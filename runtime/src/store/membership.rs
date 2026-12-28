@@ -41,12 +41,17 @@ pub const GROUP_KEYS: [&str; 24] = [
     "changes-unseen",
     "resync-waits",
     UNCONFIRMED,
+    CONFIRMED_AT,
 ];
 
 /// The `kv` key of a group that this instance came back to by re-sync and that
 /// isn't confirmed yet: when it came back. It may be a false copy (ADR-014), so
 /// nothing the human decided ends by who is missing from it.
 const UNCONFIRMED: &str = "unconfirmed";
+
+/// The `kv` key of when a group was confirmed last: what waited for that waits
+/// for the relay from then on.
+const CONFIRMED_AT: &str = "confirmed-at";
 
 /// Whether the group isn't confirmed yet ([`set_unconfirmed`]).
 ///
@@ -66,13 +71,39 @@ pub fn set_unconfirmed(tx: &mut dyn Tx, group_id: &str, at: i64) -> Result<(), S
     super::kv::set(tx, &format!("{UNCONFIRMED}/{group_id}"), &at.to_string())
 }
 
-/// The group is confirmed.
+/// When this instance came back to a group that isn't confirmed yet.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-    delete_keys(tx, group_id, &[UNCONFIRMED])
+pub fn unconfirmed_since(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    seconds(tx, UNCONFIRMED, group_id)
+}
+
+/// The group is confirmed, `now`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str, now: i64) -> Result<(), StorageError> {
+    delete_keys(tx, group_id, &[UNCONFIRMED])?;
+    super::kv::set(tx, &format!("{CONFIRMED_AT}/{group_id}"), &now.to_string())
+}
+
+/// When the group was confirmed last, if this instance ever came back to it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn confirmed_at(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    seconds(tx, CONFIRMED_AT, group_id)
+}
+
+/// The time under `key` of the group's, if there is one.
+fn seconds(tx: &dyn Tx, key: &str, group_id: &str) -> Result<Option<i64>, StorageError> {
+    let kept = super::kv::get(tx, &format!("{key}/{group_id}"))?;
+    let read = |at: String| at.parse().map_err(|_| StorageError::Corrupt(key.into()));
+    kept.map(read).transpose()
 }
 
 /// The `kv` key, with the group and the identity, of the last message (its

@@ -302,10 +302,18 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return _unseen(data)
     if kind == "change_landed":
         return ["This change was reported as failed. It has taken effect after all."]
-    return _waiting(data) if kind == "change_waiting" else []
+    waits = kind in ("change_waiting", "messages_waiting")
+    return _waiting(kind, data) if waits else []
 
 
-def _waiting(data: Mapping[str, Any]) -> list[str]:
+def _waiting(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind == "messages_waiting":
+        return [
+            "What you and your agent send to this group, and changes to it, are waiting and "
+            "have not been sent.",
+            "This device lost track of the group and came back to it. Until other members "
+            "confirm that it is the real group, nothing goes out. Then it goes in order.",
+        ]
     if not data.get("messages_waiting"):
         return [
             "This change has not taken effect in 10 minutes: this node is offline, or "

@@ -76,6 +76,7 @@ pub const HUMAN_EVENTS: [&str; 53] = [
     "member_silent",
     "message_failed",
     "message_held",
+    "messages_waiting",
     "mismatch_leave",
     "owner_domain_check_failed",
     "owner_domain_revoked",
@@ -105,7 +106,7 @@ pub const HUMAN_EVENTS: [&str; 53] = [
 /// human's handle there (ADR-011 §7). The rest are about what a browser
 /// member lacks: standing rules, listings and knocks, invites of its own. A
 /// new event is in neither list until somebody decides, and a test says so.
-pub const BROWSER_EVENTS: [&str; 30] = [
+pub const BROWSER_EVENTS: [&str; 31] = [
     "adapter_available",
     "adapter_unavailable",
     "beacon_clock_ahead",
@@ -122,6 +123,7 @@ pub const BROWSER_EVENTS: [&str; 30] = [
     "member_silent",
     "message_failed",
     "message_held",
+    "messages_waiting",
     "mismatch_leave",
     "owner_succeeded",
     "queue_unserved",

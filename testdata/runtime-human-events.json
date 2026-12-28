@@ -16,6 +16,7 @@
     "member_silent",
     "message_failed",
     "message_held",
+    "messages_waiting",
     "mismatch_leave",
     "owner_succeeded",
     "queue_unserved",

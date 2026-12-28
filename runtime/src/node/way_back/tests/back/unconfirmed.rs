@@ -349,3 +349,70 @@ async fn a_waiting_change_stops_no_new_key() {
     let renewals = "SELECT 1 FROM outbox WHERE payload LIKE '%\"update\"%'";
     assert_eq!(w.texts(renewals), ["1"]);
 }
+
+/// The person hears that messages wait for the group to be confirmed as soon as
+/// the first one does, and once for each return, not once for each message. Of
+/// what the runtime does by itself they hear nothing, and no change that waits
+/// for that is put down to the relay.
+#[tokio::test]
+async fn the_person_hears_of_the_first_message_that_waits() {
+    let told = "SELECT type || ' ' || data FROM events \
+                WHERE type IN ('messages_waiting', 'change_waiting') ORDER BY seq";
+    let mut w = trip();
+    w.removes_members();
+    let cat = w.cat.client.instance().identity().to_owned();
+    let removal = json!({"intent": {"type": "remove", "identity": cat}});
+    w.missed();
+    let since = w.node.now_secs();
+    w.returns();
+    write(&w.node, "DELETE FROM outbox");
+    let looks = |w: &Trip| {
+        w.node.tell_waiting_changes().unwrap();
+        w.texts(told)
+    };
+    queues(
+        &w,
+        &[
+            message(&w, "control.beacon", "agent"),
+            message(&w, "control.capabilities", "agent"),
+            ("commit", json!({"intent": {"type": "update"}})),
+            ("commit", json!({"intent": {"type": "drop_roles"}})),
+        ],
+    );
+    assert_eq!(looks(&w), Vec::<String>::new());
+    queues(&w, &[message(&w, "a2a.message", "agent")]);
+    let first = format!(r#"messages_waiting {{"reason": "group_unconfirmed", "since": {since}}}"#);
+    assert_eq!(looks(&w), [first.as_str()]);
+    queues(
+        &w,
+        &[
+            message(&w, "control.pause", "human"),
+            ("commit", removal.clone()),
+        ],
+    );
+    w.clock.advance(Duration::from_hours(25));
+    assert_eq!(looks(&w), [first.as_str()]);
+
+    // A second return, with a change of theirs alone.
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    write(&w.node, "DELETE FROM outbox");
+    let since = w.node.now_secs();
+    w.returns();
+    write(&w.node, "DELETE FROM outbox");
+    queues(&w, &[("commit", removal)]);
+    let second = format!(r#"messages_waiting {{"reason": "group_unconfirmed", "since": {since}}}"#);
+    assert_eq!(looks(&w), [first.as_str(), second.as_str()]);
+
+    // Confirmed at last, the change waits for the relay, and from now on.
+    w.clock.advance(Duration::from_hours(25));
+    let since = w.node.now_secs();
+    w.confirmed();
+    assert_eq!(looks(&w), [first.as_str(), second.as_str()]);
+    w.clock.advance(Duration::from_mins(10));
+    let change = format!(
+        r#"change_waiting {{"intent": "remove", "since": {since}, "messages_waiting": 0}}"#
+    );
+    assert_eq!(looks(&w), [first, second, change]);
+}
