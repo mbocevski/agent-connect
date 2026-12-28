@@ -165,3 +165,33 @@ fn a_time_ahead_of_the_clock_holds_nothing_up() {
     };
     assert_eq!(next(&answered, T, false), EARLIER);
 }
+
+/// Before the group is confirmed go a leave, a new key of this instance's own and
+/// a short-code run, and nothing that isn't known.
+#[test]
+fn only_these_go_before_the_group_is_confirmed() {
+    use crate::json_object;
+    let row = |kind: &str, payload: Json| OutboxRow {
+        seq: 1,
+        kind: kind.into(),
+        group_id: Some("g".into()),
+        payload,
+        state: "queued".into(),
+    };
+    let intent = |kind: &str| json_object! {"intent": json_object! {"type": kind}};
+    let message = |kind: &str| json_object! {"inner": json_object! {"kind": kind}};
+    for (kind, payload, goes) in [
+        ("proposal", json_object! {}, true),
+        ("commit", intent("update"), true),
+        ("commit", intent("remove"), false),
+        ("commit", json_object! {}, false),
+        ("app", json_object! {"sas": "run"}, true),
+        ("app", message("a2a.message"), false),
+        ("app", json_object! {}, false),
+        ("frame", json_object! {}, false),
+        ("unheard-of", json_object! {}, false),
+    ] {
+        let row = row(kind, payload);
+        assert_eq!(goes_unconfirmed(&row), goes, "{kind}: {:?}", row.payload);
+    }
+}
