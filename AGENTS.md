@@ -47,6 +47,7 @@ The README says in brief what works and links a guide for every part;
 | `daemon/` | `agentconnectd`, the runtime's Python surface (`runtime/`), the `agentconnect` CLI, the MCP server (`mcp/`), the A2A and webhook adapters, separate-OS-user mode | Python |
 | `harness/` | Multi-node test harness: relay process, daemons, malicious relay proxy | Python |
 | `sdk/python/` | Python SDK for headless agents: embedded runtime by default, attach to a daemon | Python |
+| `sdk/web/` | The browser package `@agentconnect/web`: `runtime-wasm` in a worker, with types from the runtime's routes; private, not published | TypeScript |
 | `examples/` | Runnable agent examples (Claude Agent SDK, LangGraph) | Python |
 | `packaging/` | systemd and launchd units and sample config for the separate-OS-user mode | Config |
 | `web/` | Static invite landing page | HTML/CSS |
@@ -66,6 +67,7 @@ just test       # fast tier, < 60 s: unit, property, contract, in-process multi-
 just contract   # testdata/MANIFEST.json vs. the Rust and Python suites
 just build-relay-dev  # debug relay and directory binaries for the harness (test-py runs it)
 just wasm       # the runtime for the browser: wasm32 build, size budget, Node smoke test
+just web        # the browser package sdk/web: build, types against the routes, files it would publish
 just test-int   # docker compose integration + demos
 just test-nightly # mutants, long property runs, quarantined tests
 just mutants-diff # mutants of the branch's own changes in core/: run it before a PR that touches core/

@@ -2,15 +2,20 @@
 """Pack the npm package of a release into a directory. Never publishes.
 
 The release workflow (.github/workflows/release.yml) calls it. The package is
-`sdk/web`; until it exists, a dry run packs the private placeholder in
-`packaging/npm-placeholder` instead, so the path is exercised, and a tag packs
-nothing (there is nothing to publish).
+`sdk/web`, which `scripts/web.sh` builds first. While its package.json says
+`"private": true`, a dry run packs it, so that the path is exercised, and a tag
+packs nothing, so nothing can be published. Taking `private` out is what lets a
+tag publish it: a step of its own, never a side effect of another change.
 
-usage: scripts/npm_dist.py <release-version> <out-dir> [--root DIR]
+usage: scripts/npm_dist.py <release-version> <out-dir> [--root DIR] [--plan]
+
+--plan packs nothing: it writes `build` to $GITHUB_OUTPUT, `true` if this run
+packs the package, so that it has to be built first.
 
 `<release-version>` is the release's version as the Python packages carry it
 (`0.1.0a5`); npm's is semantic (`0.1.0-alpha.5`). PUBLISH=true in the
-environment means a tag run. It writes `present`, `tag` (`next` for a
+environment means a tag run. It writes `present` (`true` only for a package that
+a tag may publish), `tag` (`next` for a
 pre-release, else `latest`), `semver`, `name` and `tarball` to
 $GITHUB_OUTPUT.
 """
@@ -28,7 +33,6 @@ import tempfile
 from pathlib import Path
 
 PACKAGE = "sdk/web"
-PLACEHOLDER = "packaging/npm-placeholder"
 RELEASE = re.compile(r"^(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?$")
 STAGE = {"a": "alpha", "b": "beta", "rc": "rc"}
 # Older npm runs a directory's `prepare` script when packing it, even with
@@ -56,6 +60,34 @@ def _normalised(url: str) -> str:
     return url.removesuffix("/").removesuffix(".git").lower()
 
 
+def is_private(manifest: dict[str, object]) -> bool:
+    """Whether the package is held back. Only ``true`` or ``false`` is taken, so
+    that nothing that npm reads another way (``"false"``, ``0``) decides it."""
+    private = manifest.get("private", False)
+    if not isinstance(private, bool):
+        msg = f"package.json's private is {private!r}: it has to be true or false"
+        raise ValueError(msg)
+    return private
+
+
+def _targets(exports: object) -> list[str]:
+    """Every file that package.json's ``exports`` names."""
+    if isinstance(exports, str):
+        return [exports]
+    if isinstance(exports, dict):
+        return [target for value in exports.values() for target in _targets(value)]
+    return []
+
+
+def check_built(manifest: dict[str, object], packed: list[str]) -> None:
+    """A package that was packed without its build holds none of the files that
+    its ``exports`` name."""
+    missing = [t for t in _targets(manifest.get("exports")) if t.removeprefix("./") not in packed]
+    if missing:
+        msg = f"the package isn't built (scripts/web.sh): it has no {', '.join(missing)}"
+        raise ValueError(msg)
+
+
 def check(manifest: dict[str, object], want: str, repository: str | None) -> None:
     """The package a tag may publish: public, at the release's version, and
     naming this repository exactly (npm refuses a trusted publish otherwise)."""
@@ -63,7 +95,7 @@ def check(manifest: dict[str, object], want: str, repository: str | None) -> Non
     if not isinstance(name, str) or not name:
         msg = "package.json has no name"
         raise ValueError(msg)
-    if manifest.get("private"):
+    if is_private(manifest):
         msg = f"{name} is marked private: npm would refuse to publish it"
         raise ValueError(msg)
     if manifest.get("version") != want:
@@ -111,6 +143,7 @@ def pack(source: Path, out: Path) -> tuple[str, str]:
         text=True,
     )
     packed = json.loads(result.stdout)[0]
+    check_built(manifest, [file["path"] for file in packed["files"]])
     return str(packed["name"]), str(packed["filename"])
 
 
@@ -119,30 +152,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("version")
     parser.add_argument("out", type=Path)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--plan", action="store_true")
     args = parser.parse_args(argv)
     publish = os.environ.get("PUBLISH") == "true"
     outputs = {"present": "false", "tag": "", "semver": "", "name": "", "tarball": ""}
     try:
         outputs["semver"] = semver(args.version)
         outputs["tag"] = dist_tag(args.version)
-        manifest_path = args.root / PACKAGE / "package.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        source = args.root / PACKAGE
+        manifest = json.loads((source / "package.json").read_text(encoding="utf-8"))
+        private = is_private(manifest)
+        if args.plan:
+            outputs = {"build": str(not (private and publish)).lower()}
+        elif not private:
             check(manifest, outputs["semver"], os.environ.get("GITHUB_REPOSITORY"))
-            outputs["name"], outputs["tarball"] = pack(args.root / PACKAGE, args.out)
+            outputs["name"], outputs["tarball"] = pack(source, args.out)
             outputs["present"] = "true"
         elif publish:
-            print(f"npm_dist: no npm package ({PACKAGE}) yet; nothing to publish")
+            print(f"npm_dist: {PACKAGE} is private; nothing to publish")
         else:
             with tempfile.TemporaryDirectory() as tmp:
                 copy = Path(tmp) / "package"
-                shutil.copytree(args.root / PLACEHOLDER, copy)
-                path = copy / "package.json"
-                manifest = json.loads(path.read_text(encoding="utf-8"))
+                shutil.copytree(source, copy, ignore=shutil.ignore_patterns("node_modules"))
                 manifest["version"] = outputs["semver"]
-                path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                (copy / "package.json").write_text(
+                    json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                )
                 outputs["name"], outputs["tarball"] = pack(copy, args.out)
-            print("npm_dist: dry run with the placeholder package")
+            print(f"npm_dist: dry run, {PACKAGE} is private")
     except (ValueError, subprocess.CalledProcessError, OSError) as e:
         detail = e.stderr if isinstance(e, subprocess.CalledProcessError) else e
         print(f"npm_dist: {detail}", file=sys.stderr)

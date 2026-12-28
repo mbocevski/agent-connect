@@ -64,6 +64,14 @@ def test_rust_only_runs_the_python_job_too_but_not_the_licence_check() -> None:
     assert ran("runtime-wasm/src/browser.rs") == got
 
 
+def test_the_browser_package_runs_the_job_that_builds_it() -> None:
+    assert "wasm" in ran("sdk/web/src/index.ts")
+    assert "wasm" in ran("sdk/web/package-lock.json")
+    assert "python" in ran("sdk/web/package.json")  # scripts/tests/test_npm_release.py
+    assert "rust" not in ran("sdk/web/src/index.ts")
+    assert "wasm" not in ran("sdk/webhooks.md")
+
+
 def test_the_browser_build_runs_for_rust_and_the_harness() -> None:
     assert "wasm" in ran("core/src/group.rs")
     # It runs the harness's scenarios on a browser member; `just test` skips them.

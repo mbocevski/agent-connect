@@ -417,10 +417,11 @@ paths = ["harness/**"]
 doc = "TESTING.md"
 readme = false
 
-# The runtime itself (ADR-011) and its browser build (runtime-wasm). What it
+# The runtime itself (ADR-011), its browser build (runtime-wasm) and the
+# browser package, which is not published yet (sdk/web). What it
 # does for a user is under the components above.
 [[component]]
 name = "rust-runtime"
-paths = ["runtime/**", "runtime-wasm/**"]
+paths = ["runtime/**", "runtime-wasm/**", "sdk/web/**"]
 doc = "docs/adr/011-runtime-in-rust.md"
 readme = false

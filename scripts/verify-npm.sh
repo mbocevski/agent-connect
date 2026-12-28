@@ -2,8 +2,8 @@
 # Verify the npm package of a published release: that it carries provenance
 # naming REPO's release workflow at the release's tag, and that the registry's
 # signatures and attestations check out (`npm audit signatures`). `just
-# release-verify` runs it. Until the repository has an npm package (sdk/web),
-# there is nothing to verify and it says so.
+# release-verify` runs it. While the npm package (sdk/web) is private, a release
+# doesn't publish it: there is nothing to verify, and it says so.
 #
 # usage: scripts/verify-npm.sh <release-version> <owner/repo> [<root>]
 set -euo pipefail
@@ -21,6 +21,11 @@ fail() { echo "verify-npm: $*" >&2; exit 1; }
 
 if [[ ! -f "$manifest" ]]; then
     echo "verify-npm: no npm package (sdk/web) in this checkout; nothing to verify"
+    exit 0
+fi
+
+if [[ "$(jq -r '.private' "$manifest")" == true ]]; then
+    echo "verify-npm: the npm package (sdk/web) is private, so no release has it; nothing to verify"
     exit 0
 fi
 

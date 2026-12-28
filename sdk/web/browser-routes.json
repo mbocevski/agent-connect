@@ -1,0 +1,24 @@
+{
+  "agent": [
+    "GET /v0/status",
+    "GET /v0/groups",
+    "GET /v0/groups/{gid}",
+    "POST /v0/groups/{gid}/messages",
+    "POST /v0/groups/{gid}/leave",
+    "POST /v0/invites/inspect",
+    "POST /v0/invites/accept",
+    "GET /v0/events",
+    "GET /v0/deliveries",
+    "POST /v0/deliveries/ack",
+    "POST /v0/deliveries/release"
+  ],
+  "person": [
+    "POST /v0/groups/{gid}/members/{identity}/sas",
+    "GET /v0/groups/{gid}/sas/runs/{run}",
+    "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",
+    "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
+    "POST /v0/groups/{gid}/sas/runs/{run}/labels",
+    "POST /v0/groups/{gid}/sas/mismatch",
+    "GET /v0/events"
+  ]
+}

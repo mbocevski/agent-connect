@@ -316,8 +316,7 @@ jobs:
       # The browser build (ADR-011, phase 4): the core and the runtime for
       # wasm32-unknown-unknown, its size budget and a smoke test in Node, then
       # the browser transport's tests in Node against a debug build of the
-      # relay (scripts/wasm.sh). wasm-bindgen is the version of the crate in
-      # Cargo.lock; wasm-opt is binaryen's release, checked against its digest.
+      # relay (scripts/wasm.sh).
       #
       # Its last part runs the harness, which needs the native module, the relay
       # and the directory. The `python` job builds the same, so this one reads
@@ -334,23 +333,19 @@ jobs:
           save-if: false
       - name: wasm tools
         if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: wasm-bindgen@0.2.129
+        uses: ./.github/actions/wasm-tools
       - name: wasm
         if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
-        env:
-          BINARYEN: version_133
-          BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-        run: |
-          set -euo pipefail
-          tarball="binaryen-$BINARYEN-x86_64-linux.tar.gz"
-          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$tarball" \
-            "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$tarball"
-          echo "$BINARYEN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
-          export PATH="$RUNNER_TEMP/binaryen-$BINARYEN/bin:$PATH"
-          just wasm
+        run: just wasm
+      # The browser package sdk/web, from the module that step built.
+      - if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: web package
+        if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        run: just web
       - name: changelog
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:

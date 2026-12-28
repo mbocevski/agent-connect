@@ -23,7 +23,7 @@ DIST = REPO / "scripts" / "npm_dist.py"
 VERIFY = REPO / "scripts" / "verify-npm.sh"
 RELEASE_YML = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 JUSTFILE = (REPO / "justfile").read_text(encoding="utf-8")
-# The tests that run a real `npm pack` get 60 s, not the suite's 10. Packing the placeholder
+# The tests that run a real `npm pack` get 60 s, not the suite's 10. Packing a small package
 # takes about 0.2 s on a developer machine, warm or with an empty npm cache, but one run on a
 # CI runner (four test workers, a cold disk, node starting for the first time) went past 10 s
 # before it printed anything, and the same test passed in the other three Python jobs of that
@@ -113,7 +113,7 @@ NO_NETWORK = {
 
 
 def _dist(
-    tmp_path: Path, root: Path, version: str, publish: bool
+    tmp_path: Path, root: Path, version: str, publish: bool, *, plan: bool = False
 ) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
@@ -123,7 +123,10 @@ def _dist(
     }
     env.pop("GITHUB_REPOSITORY", None)
     return subprocess.run(
-        ["python3", str(DIST), version, str(tmp_path / "out"), "--root", str(root)],
+        [
+            *("python3", str(DIST), version, str(tmp_path / "out"), "--root", str(root)),
+            *(["--plan"] if plan else []),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -136,40 +139,106 @@ def _outputs(tmp_path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in lines)
 
 
+def _web(tmp_path: Path, scripts: dict[str, str], **changes: Any) -> tuple[Path, Path]:
+    root = tmp_path / "root"
+    web = root / "sdk" / "web"
+    web.mkdir(parents=True)
+    manifest = _manifest(files=["index.js"], scripts=scripts, **changes)
+    (web / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (web / "index.js").write_text("export {};\n", encoding="utf-8")
+    return root, web
+
+
 @needs_npm
-def test_a_dry_run_without_a_package_packs_the_private_placeholder(tmp_path: Path) -> None:
-    result = _dist(tmp_path, REPO, "0.1.0a5", publish=False)
+def test_a_dry_run_packs_a_private_package_and_offers_nothing_to_publish(tmp_path: Path) -> None:
+    root, web = _web(tmp_path, {}, private=True, version="0.0.0")
+    (web / "node_modules").mkdir()
+    result = _dist(tmp_path, root, "0.1.0a5", publish=False)
     assert result.returncode == 0, result.stderr
     out = _outputs(tmp_path)
     assert (out["present"], out["tag"], out["semver"]) == ("false", "next", "0.1.0-alpha.5")
     (tarball,) = (tmp_path / "out").glob("*.tgz")
-    assert tarball.name == out["tarball"] == "agentconnect-npm-placeholder-0.1.0-alpha.5.tgz"
+    assert tarball.name == out["tarball"] == "agentconnect-web-0.1.0-alpha.5.tgz"
     with tarfile.open(tarball) as t:
+        assert sorted(t.getnames()) == ["package/index.js", "package/package.json"]
         member = t.extractfile("package/package.json")
         assert member is not None
         packed = json.load(member)
     assert packed["private"] is True  # npm refuses to publish it
-    # The placeholder in the tree is left as it was.
-    tree = json.loads((REPO / "packaging/npm-placeholder/package.json").read_text("utf-8"))
-    assert tree["version"] == "0.0.0"
+    # The package in the tree is left as it was.
+    assert json.loads((web / "package.json").read_text("utf-8"))["version"] == "0.0.0"
 
 
-@needs_npm
-def test_a_tag_without_a_package_packs_nothing(tmp_path: Path) -> None:
-    result = _dist(tmp_path, REPO, "0.1.0", publish=True)
+def test_a_tag_packs_nothing_of_a_private_package(tmp_path: Path) -> None:
+    root, _ = _web(tmp_path, {}, private=True, version="0.0.0")
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == 0, result.stderr
+    assert "sdk/web is private; nothing to publish" in result.stdout
+    assert _outputs(tmp_path)["present"] == "false"
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("version", ["0.1.0", "0.2.0a1"])
+def test_a_tag_of_this_repository_publishes_no_npm_package(tmp_path: Path, version: str) -> None:
+    """`sdk/web` is held back. Whoever takes `private` out publishes it with the next tag:
+    that change replaces this test, in a pull request of its own."""
+    result = _dist(tmp_path, REPO, version, publish=True)
     assert result.returncode == 0, result.stderr
     assert _outputs(tmp_path)["present"] == "false"
     assert not (tmp_path / "out").exists()
 
 
-def _web(tmp_path: Path, scripts: dict[str, str]) -> tuple[Path, Path]:
-    root = tmp_path / "root"
-    web = root / "sdk" / "web"
-    web.mkdir(parents=True)
-    manifest = _manifest(files=["index.js"], scripts=scripts)
+@needs_npm
+def test_the_day_private_is_taken_out_a_tag_has_a_package_to_publish(tmp_path: Path) -> None:
+    root, web = _web(tmp_path, {}, private=True)
+    manifest = json.loads((web / "package.json").read_text("utf-8"))
+    del manifest["private"]
     (web / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (web / "index.js").write_text("export {};\n", encoding="utf-8")
-    return root, web
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == 0, result.stderr
+    out = _outputs(tmp_path)
+    assert (out["present"], out["tarball"]) == ("true", "agentconnect-web-0.1.0.tgz")
+
+
+def test_the_day_private_is_taken_out_the_version_has_to_be_the_releases(tmp_path: Path) -> None:
+    root, _ = _web(tmp_path, {}, version="0.0.0")
+    for publish in (True, False):  # the dry run says so before the tag does
+        result = _dist(tmp_path, root, "0.1.0", publish=publish)
+        assert result.returncode == 1
+        assert "is at version '0.0.0', the release is '0.1.0'" in result.stderr
+
+
+@pytest.mark.parametrize("private", ["true", "false", 0, 1, None])
+def test_a_private_that_isnt_true_or_false_is_refused(tmp_path: Path, private: object) -> None:
+    root, _ = _web(tmp_path, {}, private=private)
+    result = _dist(tmp_path, root, "0.1.0", publish=True)
+    assert result.returncode == 1
+    assert "it has to be true or false" in result.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@needs_npm
+@pytest.mark.parametrize("private", [True, False])
+def test_a_package_that_wasnt_built_isnt_packed(tmp_path: Path, private: bool) -> None:
+    exports = {".": {"types": "./dist/index.d.ts", "default": "./index.js"}}
+    root, _ = _web(tmp_path, {}, private=private, exports=exports)
+    result = _dist(tmp_path, root, "0.1.0", publish=False)
+    assert result.returncode == 1
+    assert "isn't built (scripts/web.sh): it has no ./dist/index.d.ts" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("private", "publish", "build"),
+    [(True, False, "true"), (True, True, "false"), (False, False, "true"), (False, True, "true")],
+)
+def test_the_plan_builds_what_the_run_packs(
+    tmp_path: Path, private: bool, publish: bool, build: str
+) -> None:
+    root, _ = _web(tmp_path, {}, private=private)
+    result = _dist(tmp_path, root, "0.1.0", publish=publish, plan=True)
+    assert result.returncode == 0, result.stderr
+    assert _outputs(tmp_path) == {"build": build}
+    assert not (tmp_path / "out").exists()
 
 
 @needs_npm
@@ -202,7 +271,7 @@ def test_a_prepare_script_never_runs_whichever_npm_packs(tmp_path: Path) -> None
 FAKE_ENV_NPM = """#!/bin/sh
 if [ "$1" = --version ]; then echo 11.5.1; exit 0; fi
 echo "$npm_config_offline $npm_config_update_notifier" >npm-env
-echo '[{"name":"@agentconnect/web","filename":"web.tgz"}]'
+echo '[{"name":"@agentconnect/web","filename":"web.tgz", "files": []}]'
 """
 
 
@@ -225,7 +294,7 @@ def test_npm_is_told_not_to_use_the_network_when_it_packs(
 FAKE_OLD_NPM = """#!/bin/sh
 if [ "$1" = --version ]; then echo "$FAKE_NPM_VERSION"; exit 0; fi
 touch RAN
-echo '[{"name":"@agentconnect/web","filename":"web.tgz"}]'
+echo '[{"name":"@agentconnect/web","filename":"web.tgz", "files": []}]'
 """
 
 
@@ -293,12 +362,13 @@ def _statement(
 
 
 def _verify(
-    tmp_path: Path, *, with_package: bool = True, **env: str
+    tmp_path: Path, *, with_package: bool = True, private: bool = False, **env: str
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     root = tmp_path / "root"
     (root / "sdk" / "web").mkdir(parents=True)
     if with_package:
-        (root / "sdk/web/package.json").write_text(json.dumps(_manifest()), encoding="utf-8")
+        manifest = _manifest(**({"private": True} if private else {}))
+        (root / "sdk/web/package.json").write_text(json.dumps(manifest), encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, body in (("curl", FAKE_CURL), ("npm", FAKE_NPM)):
@@ -374,6 +444,14 @@ def test_without_a_package_there_is_nothing_to_verify(tmp_path: Path) -> None:
     assert calls == ""
 
 
+@needs_jq
+def test_a_private_package_has_nothing_to_verify(tmp_path: Path) -> None:
+    result, calls = _verify(tmp_path, private=True)
+    assert result.returncode == 0, result.stderr
+    assert "is private, so no release has it; nothing to verify" in result.stdout
+    assert calls == ""
+
+
 def test_release_verify_checks_the_npm_package() -> None:
     recipe = re.search(r"^release-verify [^\n]*:\n((?:    [^\n]*\n)+)", JUSTFILE, re.MULTILINE)
     assert recipe
@@ -437,10 +515,22 @@ def test_the_dry_run_packs_and_never_publishes() -> None:
     assert "if: needs.version" not in dist  # runs on the dry run too
 
 
+def test_what_is_packed_was_built_in_the_same_job() -> None:
+    steps = _job("npm-dist").split("\n      - ")
+    plan = next(i for i, s in enumerate(steps) if "npm-dist --plan" in s)
+    build = next(i for i, s in enumerate(steps) if "run: scripts/web.sh" in s)
+    pack = next(i for i, s in enumerate(steps) if s.startswith("id: pack"))
+    assert plan < build < pack
+    assert all("if: steps.plan.outputs.build == 'true'" in s for s in steps[plan + 1 : pack])
+
+
 def test_every_action_of_the_npm_jobs_is_pinned_by_sha_and_no_expression_reaches_a_shell() -> None:
     for name in ("npm-dist", "npm"):
         job = _job(name)
         for uses in re.findall(r"uses: (\S+)", job):
-            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses
+            # An action of this repository is pinned by the checkout: test_wheel_build_guard.py
+            # reads its lines, and those of every script that these jobs run.
+            local = uses.startswith("./.github/actions/")
+            assert local or re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses
         for run in re.findall(r"run: (\|\n(?:          .*\n)+|[^\n]+)", job):
             assert "${{" not in run

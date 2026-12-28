@@ -1,0 +1,27 @@
+#!/bin/sh
+# Build the browser package sdk/web and check what would be packed. Nothing is
+# published. The module is the shipped one: runtime-wasm without its `testing`
+# feature, optimised as scripts/wasm.sh does it.
+#
+# Needs the wasm32-unknown-unknown target, wasm-bindgen (the same version as
+# the crate in Cargo.lock), wasm-opt (binaryen), Node and npm. npm fetches
+# TypeScript, the only dependency there is, at the version and digest in
+# package-lock.json, and runs no package's scripts.
+set -eu
+
+target=wasm32-unknown-unknown
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=-Dwarnings
+out="${CARGO_TARGET_DIR:-target}"
+bindings=sdk/web/src/wasm
+
+cargo build --locked -p agentconnect-runtime-wasm --target "$target" --profile wasm
+rm -rf "$bindings" sdk/web/dist
+wasm-bindgen --target web --out-dir "$bindings" "$out/$target/wasm/agentconnect_runtime_wasm.wasm"
+wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+	--enable-reference-types --enable-multivalue \
+	-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
+
+cd sdk/web
+npm ci --ignore-scripts --no-audit --no-fund
+npm run --silent build
+npm run --silent test
