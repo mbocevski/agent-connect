@@ -3390,6 +3390,7 @@ def trust_rule_add_introductions(  # noqa: PLR0913, PLR0917 - one option per set
 
 @trust_app.command(
     "allow-agent-introductions",
+    cls=IdArgsCommand,
     help="Let your agent ask for introductions in this group of two (at most 4 a day), or "
     "stop it with --off. Needs the separate-OS-user mode. " + HUMAN_ONLY_HELP,
 )
@@ -3415,6 +3416,7 @@ def trust_allow_agent_introductions(
 
 @app.command(
     "introduce",
+    cls=IdArgsCommand,
     help="Introduce an identity to the other member of this group of two: their standing "
     "rule may then let it in when it knocks or joins (ADR-007). Tell it where to knock "
     "yourself. In a stale group (SPEC 9.5) it asks first; --yes sends it anyway. "
@@ -3541,6 +3543,7 @@ def trust_claim_domain(
 
 @trust_app.command(
     "revoke",
+    cls=IdArgsCommand,
     help="End one connection a rule made: delivery stops at once, then the peer is removed. "
     f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
 )

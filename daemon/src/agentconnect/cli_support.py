@@ -270,6 +270,9 @@ def guard(as_json: bool) -> Generator[None]:
         raise typer.Exit(EXIT_REFUSED) from None
 
 
+_MISTYPED = re.compile(r"(--[a-z][a-z-]*|-[a-z])(=.*)?", re.DOTALL)
+
+
 def options_first(params: Iterable[Any], args: list[str]) -> list[str]:
     """``args`` reordered as the known options (with their values), then
     ``--``, then every other token in its original order.
@@ -279,7 +282,10 @@ def options_first(params: Iterable[Any], args: list[str]) -> list[str]:
     for an option. Only exact names of the command's own options count as
     options here; anything else is a positional, and ``--`` makes the
     parser read it as one. Everything after a ``--`` the user typed stays
-    positional."""
+    positional. A token that looks like a mistyped option (lowercase
+    letters and hyphens only, which a random id all but never is) is left
+    for the parser to refuse: it would otherwise fill a positional that is
+    still open, such as ``trust revoke``'s member."""
     arity: dict[str, int] = {}
     for p in params:
         if getattr(p, "param_type_name", None) != "option":
@@ -300,6 +306,8 @@ def options_first(params: Iterable[Any], args: list[str]) -> list[str]:
             take = 0 if attached else arity[name]
         elif arg in arity:
             take = arity[arg]
+        elif _MISTYPED.fullmatch(arg):
+            take = 0
         else:
             positionals.append(arg)
             i += 1

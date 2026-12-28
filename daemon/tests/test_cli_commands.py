@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from agentconnect import cli, cli_support
@@ -2199,6 +2200,77 @@ def test_the_group_commands_take_ids_that_start_with_a_dash(fake: Fake, gid: str
     assert fake.json("group", "policy", gid, "--invite", "members")[1]["group_id"] == gid
     assert fake.json("group", "role", gid, BOB, "admin")[1]["group_id"] == gid
     assert fake.json("group", "transfer", "--yes", gid, BOB)[1]["group_id"] == gid
+
+
+@pytest.mark.parametrize("gid", DASH_IDS)
+def test_the_trust_commands_take_ids_that_start_with_a_dash(fake: Fake, gid: str) -> None:
+    dashed(fake, gid)
+    fake.routes["POST /v0/trust/connections/revoke"] = {"revoked": []}
+    fake.routes["POST /v0/trust/agent-introductions"] = {
+        "group_id": gid,
+        "agent_may_introduce": True,
+    }
+    fake.routes[f"POST /v0/groups/{gid}/introductions"] = {"group_id": gid}
+    for args in (
+        ("trust", "revoke", gid, BOB, "--yes"),
+        ("trust", "allow-agent-introductions", gid),
+        ("introduce", gid, BOB, "--yes"),
+    ):
+        result = fake.run(*args, "--json")
+        assert result.exit_code == 0, (args, result.output)
+    assert gid in str(fake.posts("/connections/revoke")[-1][1])
+    assert fake.posts("/agent-introductions")[-1][1] == {"group_id": gid, "allow": True}
+    assert fake.posts("/introductions")
+    # An ordinary option after the ids is still an option.
+    assert (
+        fake.run("trust", "revoke", gid, BOB, "--all-instances", "--yes", "--json").exit_code == 0
+    )
+    assert fake.posts("/connections/revoke")[-1][1]["all_instances"] is True
+    assert fake.run("trust", "allow-agent-introductions", gid, "--off", "--json").exit_code == 0
+    assert fake.posts("/agent-introductions")[-1][1] == {"group_id": gid, "allow": False}
+
+
+# Positional arguments that are never an id the runtime made up.
+NOT_IDS = {"domain", "file", "listing", "name", "url", "value"}
+
+
+def commands_taking_ids() -> list[tuple[list[str], Any]]:
+    """Every command with a positional argument that takes an id, as its
+    words on the command line."""
+
+    def leaves(command: Any, path: list[str]) -> Iterator[tuple[list[str], Any]]:
+        below = getattr(command, "commands", None)
+        if below is None:
+            yield path, command
+            return
+        for name, sub in below.items():
+            yield from leaves(sub, [*path, name])
+
+    return [
+        (path, command)
+        for path, command in leaves(get_command(cli.app), [])
+        if any(p.param_type_name == "argument" and p.name not in NOT_IDS for p in command.params)
+    ]
+
+
+def test_every_command_with_an_id_argument_reads_one_that_starts_with_a_dash() -> None:
+    missing = [
+        " ".join(path)
+        for path, command in commands_taking_ids()
+        if not isinstance(command, cli_support.IdArgsCommand)
+    ]
+    assert missing == []
+
+
+@pytest.mark.parametrize("typo", ["--jsno", "--all-instance", "--to=x", "-z"])
+def test_a_mistyped_option_after_an_id_is_still_an_error(fake: Fake, typo: str) -> None:
+    for path, command in commands_taking_ids():
+        if any(typo.partition("=")[0] in p.opts for p in command.params):
+            continue  # a real option of this command
+        result = fake.run(*path, DASH_IDS[0], typo)
+        assert result.exit_code == 2, (path, result.output)
+        assert "No such option" in result.output, (path, result.output)
+    assert not fake.posts("")
 
 
 # -- roles and the policy ------------------------------------------------------------------
