@@ -20,6 +20,7 @@ use std::cell::Cell;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::VerifiedJoinRequest;
 use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_core::policy::Role;
 use agentconnect_core::{Error as CoreError, JoinRequest};
 use zeroize::Zeroizing;
 
@@ -126,27 +127,19 @@ pub(super) fn role_held<T: Transport + 'static, M: Timer + 'static>(
     let databases = node
         .databases()
         .ok_or_else(|| GroupError::Failed("stopped".into()))?;
-    let policy = {
+    let merged = {
         let client = databases
             .client()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match client.load_group(&gid).map_err(core)? {
-            Some(group) => Some(group.policy().and_then(|p| p.to_json()).map_err(core)?),
-            None => None,
-        }
-    };
-    let merged = match policy {
-        Some(policy) => {
-            let policy: serde_json::Value = serde_json::from_slice(&policy)
-                .map_err(|_| GroupError::Corrupt("policy".into()))?;
-            crate::approvals::role_in(&Json::from(&policy), identity)
-        }
-        None => None,
+        let group = client.load_group(&gid).map_err(core)?;
+        let policy = group.map(|g| g.policy()).transpose().map_err(core)?;
+        policy.map(|p| p.role_of(identity))
     };
     match merged {
-        Some(role) => Ok(Some(role)),
-        None => Ok(crate::approvals::role_held(tx, group_id, identity)?),
+        Some(Role::Owner) => Ok(Some("owner")),
+        Some(Role::Admin) => Ok(Some("admin")),
+        Some(Role::Member) | None => Ok(crate::approvals::role_held(tx, group_id, identity)?),
     }
 }
 

@@ -430,12 +430,8 @@ pub(crate) fn role_held(
     identity: &str,
 ) -> Result<Option<&'static str>, StorageError> {
     let group = store::groups::get(tx, group_id)?;
-    Ok(group.and_then(|g| role_in(&Json::from(&g.policy), identity)))
-}
-
-/// The role above a member's that `policy` gives `identity`, if any.
-pub(crate) fn role_in(policy: &Json, identity: &str) -> Option<&'static str> {
-    Some(role_of(policy, identity)).filter(|role| *role != "member")
+    let role = group.map(|g| role_of(&Json::from(&g.policy), identity));
+    Ok(role.filter(|role| *role != "member"))
 }
 
 /// The fields that tell the human of a request under the identity of the
@@ -832,7 +828,8 @@ pub fn join_approvals(
             let holds = if own {
                 None
             } else {
-                role_held(&*tx, &a.group_id, &a.identity)?
+                h.role_held(&*tx, &a.group_id, &a.identity)
+                    .map_err(Failed)?
             };
             let key = (own || holds.is_some())
                 .then(|| stored_key(&a.request))

@@ -2215,6 +2215,20 @@ async fn a_role_given_before_the_add_is_built_sends_the_request_to_the_human() {
     }
 }
 
+/// Anyone else that the setting approved is added without a question.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plain_member_that_was_approved_unasked_is_added() {
+    let w = world("role-none", |c| c.auto_approve = true);
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let id = env["msg_id"].as_str().unwrap();
+    assert_eq!(build(&w, id), None);
+    assert_eq!(statuses(&w, &[id]), ["approving"]);
+    w.node.stop().await;
+}
+
 /// The event that tells the human again can't be stored: nothing of the step
 /// stays, and the next build tells them after all.
 #[tokio::test(flavor = "current_thread")]
