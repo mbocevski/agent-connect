@@ -27,7 +27,10 @@ const scripts = packed.files.map(({ path }) => path).filter((path) => path.endsW
 // Every file of the package. One that isn't here fails the build, so that
 // nothing gets published without somebody looking at it.
 const FILES = [
+  "LICENSE",
+  "NOTICE",
   "README.md",
+  "THIRD-PARTY-LICENCES.txt",
   "dist/index.d.ts",
   "dist/index.js",
   "dist/routes.gen.d.ts",
@@ -45,6 +48,18 @@ const FILES = [
 
 test("the package holds the listed files and no others", () => {
   assert.deepEqual(files, FILES);
+});
+
+test("it carries its licence and those of the code in its module", () => {
+  for (const name of ["LICENSE", "NOTICE"]) {
+    assert.equal(text(name), readFileSync(`${root}/../../${name}`, "utf8"));
+  }
+  // scripts/third_party_notices.py names every crate or fails. One of each
+  // kind here: a crate, C code of a build dependency and of a crate, and Rust.
+  const said = text("THIRD-PARTY-LICENCES.txt");
+  for (const name of ["openmls ", "sqlcipher-src ", "musl, in ", "Rust's standard library"]) {
+    assert.match(said, new RegExp(`^${name}`, "m"));
+  }
 });
 
 test("an application can import the package and its worker, nothing else", () => {

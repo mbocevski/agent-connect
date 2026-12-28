@@ -4,3 +4,7 @@ dist/
 src/wasm/
 # The routes' types, written by scripts/routes.mjs before the compiler runs.
 src/routes.gen.ts
+# The licences, put there by scripts/web.sh.
+LICENSE
+NOTICE
+THIRD-PARTY-LICENCES.txt

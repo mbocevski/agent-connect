@@ -1,0 +1,75 @@
+# What scripts/third_party_notices.py can't read from the crates themselves,
+# for the module of the browser package. The script says what each table is for.
+# A crate's version is part of its name here: after an update, look at the new
+# source again, copy the text if it changed, and write the new version.
+
+[[text]]
+crates = [
+    "openmls 0.10.0-rc.1",
+    "openmls_libcrux_crypto 0.5.0-rc.1",
+    "openmls_memory_storage 0.7.0-rc.1",
+    "openmls_sqlite_storage 0.4.0-rc.1",
+    "openmls_traits 0.7.0-rc.1",
+]
+file = "openmls.txt"
+from = "https://github.com/openmls/openmls/blob/b792393d8a710632c42cce2a6462d99cac48363c/LICENSE"
+
+[[text]]
+crates = ["refinery 0.10.0"]
+file = "refinery.txt"
+from = "https://github.com/rust-db/refinery/blob/809a712c14b155e99a0ce0309d658c90865d10ed/LICENSE"
+
+[[text]]
+crates = ["rsqlite-vfs 0.2.0"]
+file = "rsqlite-vfs.txt"
+from = "https://github.com/Spxg/sqlite-wasm-rs/blob/3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451/LICENSE"
+
+# Their repository has no text of the licence that they name.
+[[text]]
+crates = ["hpke-rs 0.8.0", "hpke-rs-crypto 0.8.0", "hpke-rs-libcrux 0.8.0"]
+file = "MPL-2.0.txt"
+from = "https://www.mozilla.org/media/MPL/2.0/index.txt"
+
+[[part]]
+crates = ["sqlite-wasm-rs 0.6.3"]
+name = "musl"
+licence = "MIT"
+file = "musl.txt"
+from = "https://github.com/emscripten-core/emscripten/blob/3619a4ccc0caf429721179071c1f2c52c47e961c/system/lib/libc/musl/COPYRIGHT"
+
+# Its changes to musl's headers.
+[[part]]
+crates = ["sqlite-wasm-rs 0.6.3"]
+name = "Emscripten"
+licence = "MIT"
+file = "emscripten.txt"
+from = "https://github.com/emscripten-core/emscripten/blob/3619a4ccc0caf429721179071c1f2c52c47e961c/LICENSE"
+
+[[part]]
+crates = ["sqlite-wasm-rs 0.6.3"]
+name = "printf"
+licence = "MIT"
+file = "printf.txt"
+from = "the head of shim/printf/printf.c in the crate"
+
+[[source]]
+crates = ["sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"]
+files = ["sqlcipher/LICENSE-sqlcipher", "sqlcipher/LICENSE-libtomcrypt"]
+
+[[not_compiled]]
+crates = ["cc"]
+why = "asks the compiler which one it is"
+
+[[not_compiled]]
+crates = ["openssl-src"]
+why = "for native builds: SQLCipher takes libtomcrypt in the browser"
+
+[[not_compiled]]
+crates = ["walkdir"]
+why = "a program to compare its speed with"
+
+# Rust's notices leave them out. They read debug information for a backtrace,
+# which there is none of in a browser, so the linker drops them.
+[[not_compiled]]
+crates = ["addr2line", "adler2", "miniz-oxide", "object"]
+why = "for backtraces, on other platforms"
