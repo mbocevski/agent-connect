@@ -535,7 +535,7 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 28] = [
+const KEYS_KEPT: [&str; 29] = [
     // A connection may go on after another return.
     "ended-by-word",
     // Looked at anew once the group is confirmed.
@@ -550,6 +550,7 @@ const KEYS_KEPT: [&str; 28] = [
     "group_creator",
     "group_roster",
     "introductions/agent_sent",
+    "last-heard",
     "leave_blocked",
     "leave_seen",
     "leaving",
@@ -733,7 +734,8 @@ async fn a_return_leaves_everything_else_as_it_was() {
          WHERE group_id = '{group}' AND identity != '{me}'"
     );
     assert_eq!(w.texts(&others), ["0", "0"]);
-    let anew = [REJOINED, "unconfirmed"];
+    // The last one is brought up to date: `who_was_heard_before_is_still_known`.
+    let anew = [REJOINED, "unconfirmed", "last-heard"];
     for key in KEYS_KEPT.iter().filter(|k| !anew.contains(k)) {
         let kept = w.texts(&format!("SELECT value FROM kv WHERE key = '{key}/{group}'"));
         assert_eq!(kept, ["7"], "{key}");

@@ -681,6 +681,14 @@ async fn a_welcome_waits_while_the_keystore_is_locked() {
         [[text("")]],
         "it waits no more"
     );
+    // From here on it is known who was last heard.
+    let heard = one(
+        &w.node,
+        "SELECT value FROM kv WHERE key LIKE 'last-heard/%'",
+    );
+    let epoch = inviter.group.epoch();
+    let begun = format!(r#"{{"since":{epoch},"missed_to":0,"heard":{{}}}}"#);
+    assert_eq!(heard, [[text(&begun)]]);
 }
 
 /// While the core's store fails a Welcome waits as long as that lasts,
@@ -2110,6 +2118,11 @@ async fn a_code_from_before_a_rejoin_is_refused() {
     let shows =
         |which: &str| crate::node::sas::tests::shows_a_code(&w.node, &id, &human, who, which);
     let run = shows("before");
+    let heard = format!("last-heard/{id}");
+    let before = r#"{"since": 0, "missed_to": 1, "heard": {"mb": {"at": 99}}}"#;
+    w.node
+        .tx(|tx| crate::store::kv::set(tx, &heard, before))
+        .unwrap();
     let invite = rejoins(&w, &dan);
     let known = [&dan, &ann].map(|i| i.client.instance().identity());
     let target = json!({"group_id": id, "created_by": known[1], "roster": known});
@@ -2125,6 +2138,10 @@ async fn a_code_from_before_a_rejoin_is_refused() {
     take(&w, &deliver(&dan.env("w-1", &wrapped)));
     let epoch = i64::try_from(dan.group.epoch()).unwrap();
     assert_eq!(status_of(&w, &id), ("active".to_owned(), 0, epoch));
+    // Who was heard before says nothing in the new membership.
+    let heard = w.node.tx(|tx| crate::store::kv::get(tx, &heard)).unwrap();
+    let heard: Value = serde_json::from_str(&heard.unwrap()).unwrap();
+    assert_eq!(heard, json!({"since": epoch, "missed_to": 0, "heard": {}}));
 
     let ann = who.identity();
     let same = |run: &str| {

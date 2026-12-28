@@ -298,8 +298,10 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
             Some(told.and_then(|()| MemberHost::epoch(host, group_id)))
         })?;
         self.t.node.outage.rejoins_changed();
-        self.t
-            .stored(|tx| super::outage::note_rejoin(tx, group_id, epoch))
+        self.t.stored(|tx| {
+            crate::last_heard::begin(tx, group_id, epoch)?;
+            super::outage::note_rejoin(tx, group_id, epoch)
+        })
     }
     fn tell_roles_held(&self, group_id: &str) -> Result<(), Failure> {
         self.groups(group_id, |host| {

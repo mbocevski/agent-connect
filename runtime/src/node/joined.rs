@@ -211,6 +211,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // After a return they are still the ones that the human knows.
             t.stored(|tx| store::kv::set(tx, &format!("{MEMBERS_UNTOLD}/{group_id}"), "1"))?;
         }
+        if super::way_back::heard_before_return(t, group_id).is_err() {
+            // The core can't say what it has of the group.
+            t.stored(|tx| crate::last_heard::forget(tx, group_id))?;
+        }
         let others = t.stored(|tx| welcome::other_rejoins(tx, group_id, invite_id))?;
         if !others.is_empty() {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;

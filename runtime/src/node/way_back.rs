@@ -410,6 +410,7 @@ pub(super) mod by_word;
 pub(super) mod confirm;
 pub(super) mod removal;
 mod welcome;
+pub(super) use welcome::heard_before_return;
 
 pub(super) use confirm::{heard, settle as settle_unconfirmed};
 

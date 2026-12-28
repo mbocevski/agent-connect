@@ -19,6 +19,7 @@ use crate::groups::PolicyHost as _;
 use crate::inbound::{Failure, Kind};
 use crate::journal;
 use crate::json_object;
+use crate::last_heard;
 use crate::node::groups::GroupsHost;
 use crate::node::inbound::stopped;
 use crate::node::joiner::{NodeJoinTx, NodeJoiner};
@@ -198,6 +199,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 outdate(tx, &others, epoch)
             })?;
             join.refresh(group_id)?;
+            heard_before_return(t, group_id)?;
             t.stored(|tx| {
                 if !is_named(tx, group_id, &me)? {
                     membership::set_display_name(tx, group_id, &me, &self.display_name)?;
@@ -227,6 +229,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             t.failpoints("welcome")
         })
     }
+}
+
+/// What this instance knows of who was last heard in `group_id`, now that it is
+/// in it once more and its members were read: after a return, what it heard up to
+/// the last confirmed epoch; if the core can't tell what that was, nothing.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(in crate::node) fn heard_before_return<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let host = GroupsHost::new(t);
+    let (epoch, returned) = host
+        .with_group(group_id, |g, c| Ok((g.epoch(), g.unconfirmed(c)?)))
+        .map_err(|e| host.failure(group_id, e))?;
+    t.stored(|tx| match returned {
+        Some(last) => last_heard::returned(tx, group_id, Some(last.epoch), last.returned_at),
+        None => last_heard::returned(tx, group_id, None, epoch),
+    })
 }
 
 /// Queue a commit of this instance's own, so that it needn't keep the key of

@@ -100,6 +100,7 @@ pub mod isolation;
 pub mod joins;
 pub mod journal;
 pub mod knocks;
+pub mod last_heard;
 pub mod ledger;
 #[cfg(feature = "native")]
 pub(crate) mod leftovers;

@@ -135,8 +135,13 @@ fn a_group_the_core_cant_read_is_recorded_empty() {
     let (_dir, node, _group) = node();
     let unknown = "bm90LWhlbGQtYnktdGhlLXN0b3Jl";
     let joined = (unknown.to_owned(), None);
+    let heard = format!("INSERT INTO kv VALUES ('last-heard/{unknown}', '{{}}')");
+    exec(&node, &heard, &[]);
     node.fail_message(&welcome("m-k"), &failure(), None, Some(&joined), true)
         .unwrap();
+    // Nobody is let back into it on what was heard before.
+    let heard = format!("SELECT value FROM kv WHERE key = 'last-heard/{unknown}'");
+    assert_eq!(query(&node, &heard), Vec::<Vec<SqlValue>>::new());
     assert_eq!(
         query(
             &node,
