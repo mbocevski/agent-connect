@@ -683,6 +683,12 @@ instance sends one at once, whether or not the policy sets `freshness`: somebody
 else who came back may be waiting for it. It is queued in the transaction that
 confirms the group, so a crash doesn't lose it.
 
+The others don't keep their old keys because of that. A key goes once `k` members
+sealed anything at all in an epoch after it, or committed: that shows that they
+have that epoch's keys, and a short code or an Update of an unconfirmed instance
+shows it as well as a beacon does. It says nothing about whether the group is the
+real one, so it confirms nothing.
+
 **What the silence costs others.** Only a group with `freshness` notices. There,
 whoever hears fewer than `k` others within 2`T` is stale, and what its agent sends
 waits, although it still receives. So with three people and `k` = 2, the other two

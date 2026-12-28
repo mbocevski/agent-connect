@@ -498,6 +498,20 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
 
 /// What the outbox sends: the `msg_id` of a message, the kind of the rest.
 pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
+    let name = |env: Value| {
+        let kind = env["kind"].as_str().unwrap();
+        let named = if kind == "application" {
+            "msg_id"
+        } else {
+            "kind"
+        };
+        env[named].as_str().unwrap().to_owned()
+    };
+    sends_all(w, peer).await.into_iter().map(name).collect()
+}
+
+/// The envelopes themselves.
+pub(super) async fn sends_all(w: &Trip, peer: &mut Peer) -> Vec<Value> {
     let mut worker = std::pin::pin!(w.node.outbox_worker());
     let mut sent = Vec::new();
     for _ in 0..200 {
@@ -510,8 +524,7 @@ pub(super) async fn sends(w: &Trip, peer: &mut Peer) -> Vec<String> {
         let env = &frame["env"];
         let msg_id = env["msg_id"].as_str().unwrap();
         say(peer, &json!({"t": "accepted", "msg_id": msg_id}));
-        let kind = env["kind"].as_str().unwrap();
-        sent.push(if kind == "application" { msg_id } else { kind }.to_owned());
+        sent.push(env.clone());
     }
     sent
 }

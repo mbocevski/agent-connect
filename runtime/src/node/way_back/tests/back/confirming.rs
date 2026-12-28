@@ -2,11 +2,13 @@
 //! members send into it. The rules by themselves are tested in
 //! [`crate::resync::confirm`].
 
-use super::unconfirmed::{answer_of, back_online, message, queues, sends};
+use super::unconfirmed::{answer_of, back_online, message, queues, sends, sends_all};
 use super::*;
 use crate::node::sas::tests::shows_a_code;
 use crate::pyjson::{dumps, loads};
 use crate::tokens::HumanDigest;
+use agentconnect_core::Event;
+use agentconnect_core::policy::InvitePermission;
 
 const WAITS: &str = "SELECT key FROM kv WHERE key LIKE 'unconfirmed/%'";
 
@@ -369,6 +371,41 @@ async fn each_return_is_confirmed_by_itself() {
     let from_dan = beacon(&mut dan, &w.group);
     w.hears(&from_dan).await;
     assert!(!w.is_confirmed(), "two others spoke for another group");
+}
+
+/// An instance whose group isn't confirmed sends no beacon, but the others needn't
+/// keep their old keys for it: whatever it seals in an epoch shows that it has that
+/// epoch's keys. Whether the group is the real one is another question.
+#[tokio::test]
+async fn the_others_hear_it_without_a_beacon() {
+    let mut w = trip();
+    let mut peer = back_online(&mut w).await;
+    let me = w.node.instance().instance_id();
+    let silent = |w: &Trip| {
+        let unseen = w.ann.group.changes_unseen(&w.ann.client).unwrap();
+        unseen.is_some_and(|u| u.not_heard.iter().any(|m| m.instance_id == me))
+    };
+    let from_cat = beacon(&mut w.cat, &w.group);
+    let ct = b64_decode(from_cat["ct"].as_str().unwrap(), "ct").unwrap();
+    w.ann.group.process(&w.ann.client, &ct).unwrap();
+    for after_a_change in [false, true] {
+        if after_a_change {
+            w.both_read(|policy| policy.invite = InvitePermission::Members);
+            assert!(silent(&w));
+        }
+        queues(&w, &[message(&w, "control.capabilities", "daemon")]);
+        let sent = sends_all(&w, &mut peer).await;
+        assert_eq!(sent.len(), 1);
+        let ct = b64_decode(sent[0]["ct"].as_str().unwrap(), "ct").unwrap();
+        let ann = &mut w.ann;
+        let Event::Application(said) = ann.group.process(&ann.client, &ct).unwrap() else {
+            panic!("a message");
+        };
+        let said: Value = serde_json::from_slice(&said.plaintext).unwrap();
+        assert_eq!(said["kind"], "control.capabilities");
+        assert!(!silent(&w));
+    }
+    assert!(!w.is_confirmed());
 }
 
 /// A member whose version knows no re-sync may join while the group isn't

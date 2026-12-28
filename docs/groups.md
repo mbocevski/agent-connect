@@ -1366,6 +1366,61 @@ leaves the group out of sync (`own_commit_lost`). So does an `accepted` for
 a commit that neither merged nor can, because another message was delivered
 under its sender and `msg_id`: nothing that follows the commit happens.
 
+### A group your instance came back to
+
+> No instance comes back to a group this way in this version: one that fell out of
+> sync still needs a new invite. This is what will apply once it does
+> ([ADR-014](adr/014-resync-request.md)).
+
+An instance that fell out of sync asks the members to let it back in. Whoever
+answers chooses the group it comes back to, and that could be a false copy, made
+for this instance alone: by a member you were removing, for example. So the group
+is **unconfirmed** at first. You still get what members send, but what you and your
+agent send waits, and you can't invite, approve or remove anybody, or change the
+policy. Nothing that you had decided ends for good on the word of such a group.
+
+Mostly you needn't do anything. The group is confirmed once two other people who
+were in it before are heard, or more if its [freshness](#freshness) asks for more,
+and nothing changed that you have to see: the owner, the admins or who is in it. If
+only the two of you are there, and nothing changed, it's confirmed at once.
+
+It takes you if there aren't enough such members any more. In a group of three both
+others have to be heard, so it takes you as soon as one of them has left, is silent,
+or is somebody you were removing. A member who replaced their only device doesn't
+count either: whoever has a stolen device can make another one with its key. The
+event `group_unconfirmed` says at once if only you can confirm the group.
+Otherwise it comes after an hour, as somebody may be silent. The group is never
+confirmed or left because time passed.
+
+What you can do is in `ways` of `GET /v0/groups/{gid}/resync`:
+
+- **Confirm it yourself** (`POST /v0/groups/{gid}/resync/confirm`, human token).
+  First look at `changes`: who joined, who is gone, and whether the owner, the roles
+  or the policy differ. Then account for the people who were there before.
+  [Compare short codes](#comparing-short-codes) with each, on a call or in person,
+  or ask those who are missing, outside the group, whether they left it. If somebody
+  says that they are still in it, this isn't the real group: don't confirm it. The
+  same code with one member who didn't let your instance back in is enough by itself.
+- **Leave it**, or start a new group if you own this one.
+
+If you were wrong about somebody who was missing, the connection that a standing
+rule had made with them goes on when your instance is back in the group they are in.
+
+**A removal goes first.** If you were removing somebody, that is sent as soon as the
+group is confirmed, and everything else waits until they are out. If it fails for
+good, the rest stays until you remove them again, take the removal back or leave.
+
+**Others may be waiting for you.** While the group is unconfirmed, your instance
+doesn't send the sign that [freshness](#freshness) counts. In a group of three that
+asks for two, the other two then go stale, and what their agents send waits as well.
+There are two ways out: you confirm the group, or its owner asks for fewer or removes
+your instance.
+
+**Two who both came back can't help each other** until one of them is confirmed. In a
+group of three that takes a person. If everybody came back at once, say because the
+relay lost its data, two people confirm the group by hand, and the others' instances
+follow by themselves.
+
 ### Changes the others haven't been seen to follow
 
 After a change you make, a removal say, your daemon has the relay's word that

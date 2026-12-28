@@ -524,3 +524,34 @@ fn the_ways_fit_the_group() {
     assert_eq!(c.view().unaccounted(&none, &ids(&["ann"])), none);
     assert_eq!(c.view().ways(&none, false).any_of, none);
 }
+
+/// Everybody came back at once, so nobody sends a beacon: only whose group is
+/// confirmed does. Two people confirm by hand, and the rest follow without
+/// theirs. In a group of three nobody does before the second person has.
+#[test]
+fn a_few_people_bring_everybody_back() {
+    let names = ["ann", "bob", "cat", "dan", "eve"];
+    for (people, by_hand, end) in [(5, 0, 0), (5, 1, 1), (5, 2, 5), (3, 1, 1), (3, 2, 3)] {
+        let group = &names[..people];
+        let views: Vec<Case> = group
+            .iter()
+            .map(|own| {
+                let mut before = vec!["me"];
+                before.extend(group.iter().filter(|other| *other != own));
+                back(&before)
+            })
+            .collect();
+        let mut confirmed: BTreeSet<&str> = group[..by_hand].iter().copied().collect();
+        loop {
+            let sending: Vec<&str> = confirmed.iter().copied().collect();
+            let hearing = group.iter().zip(&views);
+            let follow = hearing.filter(|(_, view)| view.after(&sending) == Verdict::Confirmed);
+            let before = confirmed.len();
+            confirmed.extend(follow.map(|(name, _)| *name));
+            if confirmed.len() == before {
+                break;
+            }
+        }
+        assert_eq!(confirmed.len(), end, "{by_hand} of {people}");
+    }
+}
