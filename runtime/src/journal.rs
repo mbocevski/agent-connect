@@ -170,12 +170,7 @@ const RETURN: &str = "resync";
 /// [`context`] of a Welcome that answered a re-sync request.
 #[must_use]
 pub fn return_context(env: &Value) -> Vec<u8> {
-    let context = context(env, true, None, None);
-    let Ok(Json::Object(mut fields)) =
-        crate::pyjson::loads(&context, crate::limits::MAX_PAYLOAD_DEPTH)
-    else {
-        return context;
-    };
+    let mut fields = context_fields(env, true);
     fields.push((RETURN.to_owned(), Json::Bool(true)));
     crate::send::canonical(&Json::Object(fields))
 }
@@ -378,6 +373,18 @@ pub fn context(
     invite_id: Option<&str>,
     knock_id: Option<&str>,
 ) -> Vec<u8> {
+    let mut ctx = context_fields(env, from_relay);
+    if let Some(invite_id) = invite_id {
+        ctx.push(("invite_id".to_owned(), Json::String(invite_id.to_owned())));
+    }
+    if let Some(knock_id) = knock_id {
+        ctx.push(("knock_id".to_owned(), Json::String(knock_id.to_owned())));
+    }
+    crate::send::canonical(&Json::Object(ctx))
+}
+
+/// What every context has.
+fn context_fields(env: &Value, from_relay: bool) -> Vec<(String, Json)> {
     let envelope = match env {
         Value::Object(map) => Json::Object(
             map.iter()
@@ -387,18 +394,11 @@ pub fn context(
         ),
         other => json_of(other),
     };
-    let mut ctx = vec![
+    vec![
         ("env".to_owned(), envelope),
         ("from_relay".to_owned(), Json::Bool(from_relay)),
         (SUMMARY_REPORTS_LEAVES.to_owned(), Json::Bool(true)),
-    ];
-    if let Some(invite_id) = invite_id {
-        ctx.push(("invite_id".to_owned(), Json::String(invite_id.to_owned())));
-    }
-    if let Some(knock_id) = knock_id {
-        ctx.push(("knock_id".to_owned(), Json::String(knock_id.to_owned())));
-    }
-    crate::send::canonical(&Json::Object(ctx))
+    ]
 }
 
 fn json_of(value: &Value) -> Json {

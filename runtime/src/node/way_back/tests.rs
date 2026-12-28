@@ -1,6 +1,7 @@
 //! A group that this instance fell out of is asked for a way back, over a
 //! relay that takes the request, and no more often than ADR-014 says.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use agentconnect_core::Rng;
@@ -22,6 +23,7 @@ struct World {
     /// The fixture's own group, whose leaf lists no re-sync.
     old: String,
     clock: Arc<FakeClock>,
+    timer: Arc<ManualTimer>,
     incoming: Incoming,
 }
 
@@ -32,7 +34,8 @@ fn world() -> World {
     let (transport, incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-    let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    let (dir, node, fixture) =
+        node_with(Arc::clone(&clock), Arc::clone(&timer), Arc::new(transport));
     let group = {
         let databases = node.databases().unwrap();
         let mut client = databases.client().lock().unwrap();
@@ -57,6 +60,7 @@ fn world() -> World {
         group,
         old: fixture,
         clock,
+        timer,
         incoming,
     }
 }
@@ -115,6 +119,16 @@ impl World {
     fn rows(&self) -> usize {
         query(&self.node, "SELECT 1 FROM resyncs").len()
     }
+}
+
+/// The events that this thread logs from now on, while the guard is held.
+fn logged() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<String>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&events);
+    let collector = crate::log::Collector::new(tracing::Level::INFO, move |r| {
+        kept.lock().unwrap().push(r.event);
+    });
+    (tracing::subscriber::set_default(collector), events)
 }
 
 fn accepted(msg_id: &str) -> Value {
@@ -267,10 +281,12 @@ async fn a_group_that_cant_answer_isnt_asked() {
         &format!("UPDATE groups SET group_id = '{}'", w.old),
     );
     let mut peer = w.connect(taken()).await;
+    let (_guard, events) = logged();
     assert_eq!(
         w.pass(&mut peer, true, accepted).await,
         (Some(24 * HOUR), None)
     );
+    assert_eq!(*events.lock().unwrap(), ["resync_not_possible"]);
     assert_eq!(w.rows(), 0);
 }
 
@@ -437,4 +453,91 @@ fn only_the_tests_switch_prepares_a_node_for_coming_back() {
         &format!("UPDATE groups SET status = 'active', group_id = '{made}'"),
     );
     node.enable_resync_for_tests().unwrap();
+}
+
+/// The live request goes, or another takes its place, while the relay is asked:
+/// what the relay says of the first isn't noted for the other.
+#[tokio::test]
+async fn an_answer_for_a_request_that_is_over_changes_nothing() {
+    let mut w = world();
+    let mut peer = w.connect(taken()).await;
+    let gone = |id: &str| {
+        write(&w.node, "DELETE FROM resyncs");
+        accepted(id)
+    };
+    let (due, _) = w.pass(&mut peer, true, gone).await;
+    assert_eq!(due, Some(0), "the next one goes out at once");
+    let replaced = |id: &str| {
+        write(&w.node, "DELETE FROM resyncs");
+        assert!(matches!(w.node.look(&w.group, false), Ok(Found::Send(_))));
+        accepted(id)
+    };
+    let (due, _) = w.pass(&mut peer, false, replaced).await;
+    assert_eq!(due, Some(0));
+    let kept = w.node.tx(|tx| resyncs::get(tx, &w.group)).unwrap();
+    assert_eq!(kept.unwrap().asked.sent_at, None);
+}
+
+/// The store fails: the worker tries again after a pause. It also wakes by
+/// itself when a request is due.
+#[tokio::test]
+async fn the_worker_goes_on_after_a_failure_and_when_a_request_is_due() {
+    for (broken, mended) in [
+        (
+            "groups RENAME TO groups_away",
+            "groups_away RENAME TO groups",
+        ),
+        (
+            "resyncs RENAME TO resyncs_away",
+            "resyncs_away RENAME TO resyncs",
+        ),
+    ] {
+        let mut w = world();
+        let mut peer = w.connect(taken()).await;
+        let held = json!({"kind": "commit", "routing": {"add": [w.node.mailbox()],
+            "remove": [w.node.mailbox()]}});
+        write(&w.node, &format!("ALTER TABLE {broken}"));
+        let (_guard, events) = logged();
+        w.node.note_replaced(&w.group, &held);
+        let mut worker = std::pin::pin!(w.node.ask_worker());
+        for _ in 0..50 {
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert!(peer.from_runtime.try_recv().is_err(), "{broken}");
+        let told = events.lock().unwrap().clone();
+        assert!(
+            told.iter().any(|e| e == "resync_request_failed"),
+            "{told:?}"
+        );
+        write(&w.node, &format!("ALTER TABLE {mended}"));
+        // The first, and the same again six hours later.
+        for wait in [Duration::from_mins(2), Duration::from_hours(6)] {
+            w.timer.advance(wait);
+            let frame = tokio::select! {
+                () = &mut worker => unreachable!("it runs on"),
+                frame = next(&mut peer) => frame,
+            };
+            assert_eq!(frame["env"]["kind"], "resync_request", "{broken}");
+            say(&peer, &accepted(frame["env"]["msg_id"].as_str().unwrap()));
+            for _ in 0..50 {
+                assert!(futures_util::poll!(&mut worker).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+/// A request that can't be answered any more isn't sent again: a new one is.
+#[tokio::test]
+async fn a_request_that_expired_is_made_anew() {
+    let mut w = world();
+    let mut peer = w.connect(taken()).await;
+    w.pass(&mut peer, true, accepted).await;
+    let first = w.live().unwrap();
+    write(&w.node, "UPDATE resyncs SET expires_at = 1");
+    w.clock.advance(Duration::from_hours(6));
+    let (_, sent) = w.pass(&mut peer, false, accepted).await;
+    assert!(sent.is_some());
+    assert_ne!(w.live().unwrap().digest, first.digest);
 }

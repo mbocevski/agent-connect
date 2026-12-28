@@ -426,3 +426,23 @@ fn a_stop_that_says_nothing_about_its_entry_is_never_counted() {
         "a transient stop stays counted"
     );
 }
+
+/// The context of a Welcome that answers a request is read back as that, and
+/// what is printed of the step names no envelope.
+#[test]
+fn a_return_is_read_back_from_its_context() {
+    let id = |label: &str| {
+        let id: [u8; 16] = agentconnect_core::Rng::for_test(label).array().unwrap();
+        agentconnect_core::encoding::b64(&id)
+    };
+    let (group, msg_id) = (id("return/group"), id("return/message"));
+    let env = serde_json::json!({"v": 0, "kind": "welcome_wrapped", "sender": id("return/ann"),
+        "msg_id": msg_id, "group_id": group, "epoch": 3});
+    let from = envelope::inbox_sender(&env);
+    let key = envelope::journal_key(&from, &msg_id);
+    let step = step(&key, &return_context(&env), true);
+    let printed = format!("{step:?}");
+    assert!(matches!(step, Step::Return { sender, .. } if sender == from));
+    assert!(printed.starts_with("Return"), "{printed}");
+    assert!(!printed.contains(&group), "{printed}");
+}

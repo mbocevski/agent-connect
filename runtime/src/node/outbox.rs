@@ -1602,6 +1602,45 @@ pub(super) mod tests {
         }
     }
 
+    /// The commit that overtakes a message puts the group out of sync, and a
+    /// request to come back can still be answered: the message waits.
+    #[tokio::test]
+    async fn a_message_overtaken_as_its_group_falls_out_waits_for_the_return() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let asked = store::resyncs::Resync {
+            live: Some(store::resyncs::Live {
+                epoch: 1,
+                ct: Vec::new(),
+                digest: [0; 32],
+                expires_at: i64::MAX,
+            }),
+            ..Default::default()
+        };
+        node.tx(|tx| store::resyncs::put(tx, &group, &asked))
+            .unwrap();
+        commit_after_each_epoch_read(&node, &group, 1);
+        let commit = lock(&node.outbox.epoch_read).take().unwrap();
+        let weak = Arc::downgrade(&node);
+        *lock(&node.outbox.epoch_read) = Some(Box::new(move || {
+            commit();
+            write(
+                &weak.upgrade().unwrap(),
+                "UPDATE groups SET out_of_sync = 1",
+            );
+        }));
+        {
+            let run = step(&node);
+            tokio::pin!(run);
+            tokio::select! {
+                () = &mut run => {}
+                frame = next(&mut peer) => panic!("sent {frame}"),
+            }
+        }
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));
+    }
+
     /// Commits that merge before every seal don't keep the run going for
     /// good: the message is put off after a while, not failed.
     #[tokio::test]

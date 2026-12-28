@@ -251,6 +251,11 @@ async fn an_answered_request_brings_the_node_back() {
         ))
     };
     let known = of("admissions", &w);
+    let me = w.node.me();
+    write(
+        &w.node,
+        &format!("UPDATE members SET display_name = 'Ida' WHERE identity = '{me}'"),
+    );
     w.node.on_welcome_env(&welcome).unwrap();
     w.is_back();
     // The agent's message goes out sealed anew, and says that it may have
@@ -264,6 +269,10 @@ async fn an_answered_request_brings_the_node_back() {
     assert_eq!(kept["msg_id"], "m-1");
     assert_eq!(kept.get("env"), None);
     assert_eq!(kept[crate::store::outbox::SENT_BEFORE], true);
+    let named = format!(
+        "SELECT display_name FROM members JOIN groups USING (group_id) WHERE identity = '{me}'"
+    );
+    assert_eq!(w.texts(&named), ["Ida"]);
     // Who let whom in before says whose word confirms the group.
     assert_eq!(known.len(), 3);
     assert_eq!(of("admissions_confirmed", &w), known);
@@ -288,6 +297,7 @@ async fn a_repeated_welcome_changes_nothing() {
 #[tokio::test]
 async fn a_return_cut_off_is_finished_from_the_journal() {
     for (point, recorded, pending) in [
+        ("welcome.before_core", false, 0),
         ("welcome.after_core", false, 1),
         ("welcome.in_tx", false, 1),
         ("welcome.after_tx", true, 1),
@@ -344,6 +354,13 @@ async fn a_welcome_that_is_no_answer_leaves_the_request() {
         assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["1"], "{what}");
         assert_eq!(w.asks(), asked, "{what}");
     }
+    // The core's store fails: the Welcome isn't refused, and comes again.
+    let fail = agentconnect_core::failpoint::Action::Error;
+    w.node
+        .arm_core_for_tests("join.before_commit", fail)
+        .unwrap();
+    assert!(w.node.welcome_back(&welcome, &right).is_err());
+    assert_eq!(w.asks(), asked);
     w.node.on_welcome_env(&welcome).unwrap();
     w.is_back();
 }
@@ -402,6 +419,14 @@ async fn a_commit_without_its_welcome_brings_another_request() {
 /// brings the node back.
 #[tokio::test]
 async fn an_answer_the_node_can_read_is_no_removal() {
+    for (known_out, cut_off) in [(true, false), (false, false), (true, true)] {
+        reads_its_answer(known_out, cut_off).await;
+    }
+}
+
+/// `known_out`: the group's row says that it is out of sync. `cut_off`: the
+/// node stops while it records the commit, so that the Welcome comes first.
+async fn reads_its_answer(known_out: bool, cut_off: bool) {
     let mut w = trip();
     // Nobody else saw this commit of the node's: the request names the epoch
     // before it.
@@ -425,15 +450,30 @@ async fn an_answer_the_node_can_read_is_no_removal() {
     let asked = w.asks();
     assert_eq!(asked.epoch, epoch - 1);
     let (commit, welcome) = w.answers(&asked);
-    w.node.route_env(&commit).await.unwrap();
+    if !known_out {
+        write(&w.node, "UPDATE groups SET out_of_sync = 0");
+    }
+    if cut_off {
+        let points = w.node.failpoints_for_tests();
+        points.arm("receive.in_tx", Action::Error, 1).unwrap();
+        w.node.route_env(&commit).await.unwrap_err();
+    } else {
+        w.node.route_env(&commit).await.unwrap();
+        assert_eq!(w.replaced_at(), Some(w.node.now_secs()));
+    }
     assert_eq!(
         w.texts("SELECT status, out_of_sync FROM groups"),
         ["active", "1"]
     );
-    assert_eq!(w.replaced_at(), Some(w.node.now_secs()));
     let removals = "SELECT COUNT(*) FROM events WHERE type = 'removed'";
     assert_eq!(w.texts(removals), ["0"]);
     w.node.on_welcome_env(&welcome).unwrap();
+    // What is left of the old membership ends nothing of the new one.
+    for entry in w.node.journal_pending().unwrap() {
+        let step = step(&entry.key, &entry.context, entry.welcome);
+        w.node.finish_entry(&entry, step).await.unwrap();
+    }
+    assert_eq!(w.texts(removals), ["0"]);
     let group = w.texts("SELECT status, out_of_sync FROM groups");
     assert_eq!(group, ["active", "0"]);
     w.talks();

@@ -53,9 +53,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         wrapped: &[u8],
     ) -> Result<Option<String>, Failure> {
         let group_id = env["group_id"].as_str().unwrap_or_default();
-        let Ok(gid) = b64_decode(group_id, "group_id") else {
-            return Ok(None);
-        };
+        // One that doesn't decode has no request either.
+        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
         if self.tx(|tx| resyncs::get(tx, group_id))?.is_none() {
             return Ok(None);
         }
@@ -85,15 +84,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         match back {
             Ok(()) => {}
             Err(CoreError::WelcomeAuth | CoreError::NotMember) => return Ok(None),
-            Err(e) if e.kind().as_str() == "transient" => {
-                return Err(failing(Kind::Transient, "AgentConnectError"));
-            }
             Err(e) => {
-                tracing::warn!(
-                    group = %crate::log::hid_str(Some(group_id)),
-                    error = e.kind().as_str(),
-                    "resync_welcome_refused"
-                );
+                let why = e.kind().as_str();
+                if why == "transient" {
+                    return Err(failing(Kind::Transient, "AgentConnectError"));
+                }
+                tracing::warn!(error = why, "resync_welcome_refused");
                 return Ok(None);
             }
         }

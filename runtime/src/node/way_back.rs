@@ -75,7 +75,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// has to list it: what a node does after an upgrade isn't done here.
     #[cfg(any(test, feature = "testing"))]
     pub fn enable_resync_for_tests(&self) -> Result<(), String> {
-        let said = |e: agentconnect_core::Error| e.kind().as_str().to_owned();
         let held = self.tx(|tx| groups::all(tx)).map_err(|e| e.reason)?;
         let databases = self.databases().ok_or("stopped")?;
         let mut client = databases
@@ -84,11 +83,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let me = client.instance().mailbox_id().clone();
         for row in held.iter().filter(|g| g.status == "active") {
-            let gid = b64_decode(&row.group_id, "group_id").map_err(said)?;
-            let Some(group) = client.load_group(&gid).map_err(said)? else {
-                continue;
-            };
-            let without = group.members_without_resync().map_err(said)?;
+            let listed = b64_decode(&row.group_id, "group_id")
+                .and_then(|gid| client.load_group(&gid))
+                .and_then(|group| group.map_or(Ok(Vec::new()), |g| g.members_without_resync()));
+            let without = listed.map_err(|e| e.to_string())?;
             if without.iter().any(|m| m.mailbox_id == me) {
                 return Err("a group was joined without re-sync".into());
             }
@@ -255,14 +253,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.tx(|tx| {
             let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
             // One that can't be answered any more isn't sent again.
-            let expired = kept.live.as_ref().is_none_or(|l| l.expires_at <= now);
-            let step = match resync::next(&kept.asked, now, connecting) {
-                Step::Send if expired => Step::Make { early: false },
-                step => step,
-            };
-            let early = match (step, &kept.live) {
+            let live = kept.live.clone().filter(|l| l.expires_at > now);
+            let early = match (resync::next(&kept.asked, now, connecting), live) {
                 (Step::Wait(at), _) => return Ok(Found::Wait(at)),
-                (Step::Send, Some(live)) => return Ok(Found::Send(live.clone())),
+                (Step::Send, Some(live)) => return Ok(Found::Send(live)),
                 (Step::Send, None) => false,
                 (Step::Make { early }, _) => early,
             };
@@ -322,8 +316,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let frame = json_object! {"t": "send", "env": env};
         match self.outbox_request(&frame, &msg_id).await {
             Ok(Err(refusal)) => !crate::outbox::retryable(&refusal.code),
-            Ok(Ok(())) | Err(Stop::Error(_)) => true,
-            Err(_) => false,
+            sent => matches!(sent, Ok(Ok(())) | Err(Stop::Error(_))),
         }
     }
 }
