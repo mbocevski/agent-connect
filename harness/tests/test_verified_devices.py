@@ -199,3 +199,53 @@ async def test_a_crash_around_the_commit_keeps_who_counts(cluster: Cluster, poin
     await converged([alice, phone], gid)
     assert seen(alice, gid, phone) == [False]
     assert len(alice.human_events(gid, "devices_unverified")) == 1
+
+
+def devices(node: Node, gid: str, identity: str) -> dict[str, dict[str, Any]]:
+    """What ``node``'s human sees of a member's devices, by their ids."""
+    answer = node.api_now("GET", f"/v0/groups/{gid}/members/{identity}/devices")
+    assert answer is not None
+    return {d["instance_id"]: d for d in answer["devices"]}
+
+
+async def confirm(node: Node, gid: str, route: str, device: dict[str, Any]) -> None:
+    shown = {k: device[k] for k in ("device_key", "joined_epoch")}
+    answer = await node.api("POST", f"/v0/groups/{gid}/{route}", shown)
+    assert answer == {"verified": True}
+
+
+async def test_further_devices_are_confirmed_by_hand(cluster: Cluster, group: GroupFixture) -> None:
+    """Somebody else let in Bob's phone, so it counts nowhere. Alice confirms
+    it right after she compared with Bob, who sees the same device on his
+    list, and Bob confirms it by the key that it shows itself. Only then does
+    the group open for the agents of the two."""
+    (carol, alice, bob), gid = await group(3)
+    for a, b in ((alice, carol), (bob, alice), (bob, carol)):
+        await verify(a, b, gid)
+    phone = await cluster.node("phone", identity_of=bob)
+    await cluster.invite(carol, phone, gid)
+    await gate(carol, [alice, bob, carol, phone], gid)
+    await say(carol, gid, "who is there?")
+    run = await verify(alice, bob, gid)
+    assert seen(alice, gid, bob, phone) == [True, False]
+    theirs, own = devices(alice, gid, bob.me), devices(bob, gid, bob.me)
+    assert set(theirs) == set(own) == {bob.instance_id, phone.instance_id}
+    mine = own[phone.instance_id]
+    assert (mine["self"], mine["added_here"], mine["verified"]) == (False, False, False)
+    assert mine["added_by"] == {"identity": carol.me, "instance_id": carol.instance_id}
+    assert own[bob.instance_id]["self"]
+    # The key is the one that the phone shows.
+    assert mine["device_key"] == theirs[phone.instance_id]["device_key"]
+    status = phone.api_now("GET", "/v0/status")
+    assert status is not None
+    assert mine["device_key"] == status["device_key"]
+
+    assert texts(alice, gid) == texts(bob, gid) == []
+    await confirm(alice, gid, f"sas/runs/{run['run']}/devices", theirs[phone.instance_id])
+    assert await alice.wait_texts(gid, 1) == ["who is there?"]
+    assert seen(alice, gid, bob, phone) == [True, True]
+    # It holds at Alice's device only.
+    assert seen(bob, gid, phone) == [False]
+    await confirm(bob, gid, "own-devices", mine)
+    assert await bob.wait_texts(gid, 1) == ["who is there?"]
+    assert seen(bob, gid, phone) == [True]

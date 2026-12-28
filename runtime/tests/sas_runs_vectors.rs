@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
@@ -299,6 +300,10 @@ impl Host for StandIn<'_> {
 
     fn now(&self) -> i64 {
         self.world["now"].as_i64().unwrap()
+    }
+
+    fn running(&self) -> Duration {
+        Duration::ZERO // no recorded case goes by it
     }
 
     fn me(&self) -> &str {

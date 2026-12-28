@@ -194,6 +194,10 @@ impl Host for RealHost<'_> {
         i64::try_from(self.side.client.clock().unix_millis() / 1000).unwrap()
     }
 
+    fn running(&self) -> Duration {
+        Duration::ZERO // the clock that is set decides here
+    }
+
     fn me(&self) -> &str {
         &self.me
     }

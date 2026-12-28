@@ -204,6 +204,34 @@ pub fn confirm(
     Ok(true)
 }
 
+/// Confirm the instance of `identity` at `mailbox` that is in the group since
+/// `since`: the one the human was shown. Whether it still is that one; an
+/// instance that left or came back meanwhile isn't.
+///
+/// # Errors
+///
+/// [`save`]'s.
+pub fn confirm_shown(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    (mailbox, since): (&str, i64),
+) -> Result<bool, StorageError> {
+    let mut known = load(tx, group_id)?;
+    let shown = |a: &&Admission| {
+        a.in_group
+            && a.instance.identity == identity
+            && a.instance.mailbox_id == mailbox
+            && a.since == since
+    };
+    let Some(instance) = known.all().iter().find(shown).map(|a| a.instance.clone()) else {
+        return Ok(false);
+    };
+    known.confirm(&instance);
+    save(tx, group_id, &known)?;
+    Ok(true)
+}
+
 /// Codes that differed, or a human who takes back what was confirmed: no
 /// instance of `identity` is any more. Whether it is a member.
 ///
@@ -220,7 +248,7 @@ pub fn mismatch(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<bool,
 }
 
 /// The human takes back what was confirmed of one instance of `identity`, in
-/// the group or gone, and with it all it ever let in. Whether the record
+/// the group or gone, and with it those of `identity` that it ever let in. Whether the record
 /// has one of that id other than this instance's own, at `mailbox`.
 ///
 /// # Errors

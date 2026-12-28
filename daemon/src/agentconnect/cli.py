@@ -1987,6 +1987,7 @@ def verify(
             _labels_differ(api, gid, info, view, as_json)
         body = {"verified": True, "run": view["run"]}
         api.request("POST", f"/v0/groups/{gid}/members/{peer['identity']}/verify", body)
+        more = _other_devices(api, gid, info, peer, view["run"], as_json)
         if as_json:
             emit_json(
                 {
@@ -1996,15 +1997,170 @@ def verify(
                     "run": view["run"],
                     "sas": sas.as_json(),
                     "labels": labels,
+                    "devices": more,
                 }
             )
         else:
             typer.echo(f"Marked {name}'s instance {labels['peer']} as verified.")
-            if len(peer["instances"]) > 1:
-                typer.echo(
-                    f"Only that one: {name} has {len(peer['instances'])}. `agentconnect groups "
-                    f"show {gid}` lists the others."
-                )
+
+
+def _devices(api: ApiClient, gid: str, identity: str) -> list[dict[str, Any]]:
+    return list(api.request("GET", f"/v0/groups/{gid}/members/{identity}/devices")["devices"])
+
+
+def _devices_shown(
+    api: ApiClient, gid: str, identity: str, whose: str, as_json: bool
+) -> list[dict[str, Any]]:
+    """Those devices, or none and why: a comparison that is recorded stands
+    without them."""
+    try:
+        return _devices(api, gid, identity)
+    except ApiClientError as e:
+        _say(f"{whose} other devices can't be shown: {clean(e.message)}", as_json=as_json)
+        return []
+
+
+def _let_in(device: dict[str, Any]) -> str:
+    if device["self"]:
+        return "this device"
+    if device["added_here"]:
+        return f"added by this device, in the group since epoch {device['joined_epoch']}"
+    by = device["added_by"]
+    if by is None:
+        return "NOT added by this device, as far as it knows"
+    return f"NOT added by this device, but by {clean(by['identity'])} ({clean(by['instance_id'])})"
+
+
+def _warn_alike(devices: list[dict[str, Any]], as_json: bool) -> None:
+    """Whoever holds a copy of an identity key picks its instance id."""
+    short = [d["instance_id"][:8] for d in devices]
+    if len(set(short)) < len(short):
+        _say(
+            "Two of these ids start with the same 8 characters: compare all 16, and be "
+            "suspicious. Somebody may want one to be taken for the other.",
+            as_json=as_json,
+        )
+
+
+def _other_devices(  # noqa: PLR0913, PLR0917
+    api: ApiClient,
+    gid: str,
+    info: dict[str, Any],
+    peer: dict[str, Any],
+    run: str,
+    as_json: bool,
+) -> list[str]:
+    """After "same code" (SPEC 11.5): this side's own devices, for the other
+    human to be told which are real, and then a question for each other device
+    of theirs. The ids confirmed."""
+    name = clean(peer["display_name"] or peer["identity"])
+    own = next((m for m in info["members"] if m["self"]), None)
+    if own is not None and len(own["instances"]) > 1:
+        mine = _devices_shown(api, gid, own["identity"], "Your", as_json)
+        if mine:
+            _say(
+                f"You have {len(mine)} devices in this group. Tell {name}'s human which are yours:",
+                as_json=as_json,
+            )
+        for d in mine:
+            _say(f"  {clean(d['instance_id'])}  {_let_in(d)}", as_json=as_json)
+        _warn_alike(mine, as_json)
+    theirs = _devices_shown(api, gid, peer["identity"], f"{name}'s", as_json)
+    waiting = [d for d in theirs if not d["verified"]]
+    if not waiting:
+        return []
+    _say(
+        f"{name} has {len(theirs)} devices in this group, {len(waiting)} of them not verified. "
+        "Their screen lists them too. Ask about each one whether it is theirs, and read out "
+        "all 16 characters.",
+        as_json=as_json,
+    )
+    _warn_alike(theirs, as_json)
+    confirmed: list[str] = []
+    for d in waiting:
+        question = (
+            f"Does {name}'s human say that {clean(d['instance_id'])} is theirs? (No, if they "
+            "don't know)"
+        )
+        try:
+            theirs_too = typer.confirm(question, default=False, err=as_json)
+        except typer.Abort:
+            break  # no answer: the comparison itself is recorded and stands
+        if not theirs_too:
+            continue
+        body = {"device_key": d["device_key"], "joined_epoch": d["joined_epoch"]}
+        try:
+            api.request("POST", f"/v0/groups/{gid}/sas/runs/{run}/devices", body)
+        except ApiClientError as e:
+            # The comparison itself stands, whatever became of this device.
+            _say(f"Not verified: {clean(e.message)}", as_json=as_json)
+            continue
+        confirmed.append(d["instance_id"])
+        _say(f"Marked {clean(d['instance_id'])} as verified.", as_json=as_json)
+    left = len(waiting) - len(confirmed)
+    if left:
+        _say(
+            f"{left} of {name}'s devices not verified. If nobody knows one, remove it: "
+            f"`agentconnect remove {gid} {clean(peer['identity'])} --instance <id>`.",
+            as_json=as_json,
+        )
+    return confirmed
+
+
+@app.command(
+    "confirm-device",
+    cls=IdArgsCommand,
+    help="Confirm another device of your own identity in a group: two devices of one identity "
+    f"can't compare short codes. It counts at this device only. {HUMAN_ONLY_HELP}",
+)
+def confirm_device(
+    group: str,
+    instance: Annotated[
+        str, typer.Argument(help="The device's id (16 hex characters, from `groups show`).")
+    ],
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    # Interactive on purpose, as `verify` is: a script can't look at the device.
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        info = api.request("GET", f"/v0/groups/{gid}")
+        own = next((m for m in info["members"] if m["self"]), None)
+        if own is None:
+            raise CliError("not_active", "you aren't in this group any more", EXIT_FAILED)
+        devices = _devices(api, gid, own["identity"])
+        device = next((d for d in devices if d["instance_id"] == instance), None)
+        if device is None:
+            msg = f"{instance!r} is not a device of your own identity in this group"
+            raise CliError("not_found", msg, EXIT_FAILED)
+        if not device["verified"]:
+            _ask_own(info, device, as_json)
+            body = {"device_key": device["device_key"], "joined_epoch": device["joined_epoch"]}
+            api.request("POST", f"/v0/groups/{gid}/own-devices", body)
+        if as_json:
+            emit_json({"group_id": gid, "instance": instance, "verified": True})
+        else:
+            typer.echo(f"Your device {clean(instance)} counts as verified here.")
+
+
+def _ask_own(info: dict[str, Any], device: dict[str, Any], as_json: bool) -> None:
+    for line in (
+        f"Your identity has another device in {clean(info['name'])}:",
+        f"{clean(device['instance_id'])}, {_let_in(device)}.",
+        "Run `agentconnect status` on that device. It has to show this key, to the last character:",
+        f"device key   {clean(device['device_key'])}",
+        "Its id isn't enough: whoever has a copy of your identity key can choose the id.",
+        "`agentconnect groups` on that device has to list this group too.",
+    ):
+        _say(line, as_json=as_json)
+    if not typer.confirm("Does that device show both?", default=False, err=as_json):
+        raise CliError(
+            "declined",
+            "not confirmed. If you don't know this device, somebody may have copied your "
+            "identity key: remove it with `agentconnect remove --instance`",
+            EXIT_REFUSED,
+        )
 
 
 @app.command(
@@ -2046,9 +2202,11 @@ def unverify(
                 {"group_id": gid, "identity": identity, "instance": instance, "verified": False}
             )
             return
-        what = "No instance" if instance is None else f"Instance {instance}"
-        rest = "is verified" if instance is None else "isn't verified"
-        typer.echo(f"{what} of {clean(identity)} {rest} any more, nor what it let in.")
+        if instance is None:
+            typer.echo(f"No instance of {clean(identity)} is verified any more.")
+            return
+        typer.echo(f"Instance {instance} of {clean(identity)} isn't verified any more,")
+        typer.echo("nor is any other of theirs that it let in.")
 
 
 #: SPEC 11.5: a SAS run on a member a standing rule connected changes its
@@ -2637,13 +2795,20 @@ def remove(  # noqa: PLR0913, PLR0917
         out = api.request("POST", f"/v0/groups/{gid}/members/{identity}/remove", body)
         if as_json:
             removed = {"group_id": gid, "identity": identity, "status": out["status"]}
-            emit_json({**removed, **_waiting(out), **(body or {})})
+            let_in = {"let_in": out.get("let_in", [])}
+            emit_json({**removed, **let_in, **_waiting(out), **(body or {})})
         else:
             event = "member_removed" if instance is None else "instance_removed"
             typer.echo(f"Removal queued. `agentconnect events` reports `{event}` once it lands,")
             typer.echo("or `commit_failed` if your role doesn't allow it.")
             if out.get("waiting"):
                 typer.echo(WAITING)
+            if out.get("let_in"):
+                typer.echo("It let these in: remove those that nobody knows. Its own other devices")
+                typer.echo("aren't verified any more once it is gone. The others keep the state")
+                typer.echo("they have.")
+                for d in out["let_in"]:
+                    typer.echo(f"  {clean(d['identity'])} instance {clean(d['instance_id'])}")
 
 
 @app.command(

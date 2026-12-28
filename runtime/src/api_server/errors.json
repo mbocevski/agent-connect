@@ -112,17 +112,22 @@
   {
     "status": 409,
     "code": "stale_epoch",
-    "meaning": "The SAS run's code can't be confirmed any more: more than 600 s passed since it was shown, or a newer run or a warning with the member came since. Compare again."
+    "meaning": "The SAS run's code can't be confirmed any more: more than 600 s passed since it was shown, or a newer run or a warning with the member came since. A comparison also stops counting for the member's further devices, 600 s after its answer. Compare again."
+  },
+  {
+    "status": 409,
+    "code": "device_changed",
+    "meaning": "The device to confirm isn't in the group any more, or it came back since it was shown. Look at the list again."
   },
   {
     "status": 409,
     "code": "not_done",
-    "meaning": "The SAS run has no code: it is still under way, or it ended without one."
+    "meaning": "The SAS run has no code: it is still under way, or it ended without one. Or it wasn't answered with the same code."
   },
   {
     "status": 409,
     "code": "conflict",
-    "meaning": "A SAS run with this member is already under way, here or on another instance of your identity."
+    "meaning": "A SAS run with this member is already under way, here or on another instance of your identity. For a member's devices: a change to the group is being applied, so try again."
   },
   {
     "status": 409,

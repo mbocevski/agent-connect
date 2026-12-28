@@ -393,6 +393,7 @@ SCHEMAS: dict[str, Any] = {
         "status": "str",
         "waiting?": "bool",
         "instances?": ["str"],
+        "let_in": [{"identity": "str", "instance_id": "str"}],
     },
     "audit": {
         "audit": [
@@ -442,6 +443,7 @@ SCHEMAS: dict[str, Any] = {
         "run": "str",
         "sas": SAS,
         "labels": {"self": "str", "peer": "str"},
+        "devices": ["str"],
     },
     "verify (mismatch)": {
         "outcome": "str",
@@ -455,6 +457,7 @@ SCHEMAS: dict[str, Any] = {
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
     "unverify": {"group_id": "str", "identity": "str", "instance": Opt("str"), "verified": "bool"},
+    "confirm-device": {"group_id": "str", "instance": "str", "verified": "bool"},
     "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "end-leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},
@@ -586,7 +589,10 @@ NOTES: dict[str, str] = {
         "`overrides` is what this group sets over the `[policy]` defaults."
     ),
     "remove": (
-        "`status` is `removing`: the commit is queued. `instances` is there with `--instance`."
+        "`status` is `removing`: the commit is queued. `instances` is there with `--instance`. "
+        "`let_in` lists the devices that those removed let in, directly or through others. Those "
+        "of the same identity, let in without anybody else in between, aren't verified any more "
+        "once the removal lands. The others keep the state they have."
     ),
     "audit": (
         "`decision` is `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, "
@@ -596,9 +602,11 @@ NOTES: dict[str, str] = {
     ),
     "verify (verified)": (
         "`outcome` is `verified`; `verified` lists the identity compared with, `run` the SAS "
-        "run whose code (`sas`) and instance labels (`labels`) both humans read. Only the "
-        "instance that `labels.peer` begins is marked."
+        "run whose code (`sas`) and instance labels (`labels`) both humans read. The "
+        "instance that `labels.peer` begins is marked, and of the member's others those in "
+        "`devices`, of which you said that their human knows them."
     ),
+    "confirm-device": "`verified` is `true`: the device counts as verified, at this one only.",
     "unverify": (
         "`verified` is `false`. `instance` is the one named with --instance, or null for "
         "every instance of the member."

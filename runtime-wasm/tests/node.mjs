@@ -175,7 +175,12 @@ try {
 
   // Every route of the human's, through both handles.
   const humans = routes.filter((r) => r.human);
-  for (const path of ["/v0/groups/{gid}/members/{identity}/verify", "/v0/approvals/{rid}/approve"]) {
+  for (const path of [
+    "/v0/groups/{gid}/members/{identity}/verify",
+    "/v0/approvals/{rid}/approve",
+    // Confirming one's own device by hand isn't offered in a browser.
+    "/v0/groups/{gid}/own-devices",
+  ]) {
     assert.ok(humans.some((r) => r.path === path), `${path} isn't the human's`);
   }
   for (const { method, path } of humans) {

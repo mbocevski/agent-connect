@@ -150,6 +150,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         self.t.now_secs()
     }
 
+    fn running(&self) -> Duration {
+        self.t.node.timer.running()
+    }
+
     fn me(&self) -> &str {
         &self.me
     }
@@ -633,7 +637,7 @@ pub(super) mod tests {
     use crate::node::test_support::{Native, node};
     use crate::node::tx::InTx;
     use crate::node::tx::step_tests::then_panic;
-    use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
+    use crate::platform::{ManualTimer, NativeTransport, SqlValue, Storage as _, TokioTimer};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
 
@@ -1038,7 +1042,7 @@ pub(super) mod tests {
     async fn the_timer_steps_the_runs_when_due() {
         use std::sync::Arc;
 
-        use crate::platform::{FakeClock, ManualTimer};
+        use crate::platform::FakeClock;
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
@@ -1124,7 +1128,10 @@ pub(super) mod tests {
 
     /// The `sas` meta and the inner body of the queued ceremony message of
     /// `kind`, the latest.
-    fn queued(node: &Native, kind: &str) -> (Value, Value) {
+    fn queued<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        kind: &str,
+    ) -> (Value, Value) {
         let rows = node
             .databases()
             .unwrap()
@@ -1153,8 +1160,8 @@ pub(super) mod tests {
     }
 
     /// A ceremony message from `(identity, instance, epoch)`.
-    fn receive_from(
-        node: &Native,
+    fn receive_from<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         group: &str,
         (sender, instance, epoch): (&str, &str, u64),
         kind: &str,
@@ -1970,8 +1977,8 @@ pub(super) mod tests {
     /// `method` on `target` through `router` with `token` and `body`: the
     /// answer's status and JSON; for a refusal before the route, its status
     /// and `null`.
-    async fn route_call(
-        router: &crate::api_server::router::Router<NativeTransport, TokioTimer>,
+    async fn route_call<M: Timer + 'static>(
+        router: &crate::api_server::router::Router<NativeTransport, M>,
         conn: &crate::api_server::Conn,
         token: &str,
         method: &str,
@@ -2005,16 +2012,27 @@ pub(super) mod tests {
 
     /// The routes of a node, as its human calls them.
     struct Humans {
-        node: std::sync::Arc<Native>,
-        router: crate::api_server::router::Router<NativeTransport, TokioTimer>,
+        node: std::sync::Arc<Node<NativeTransport, ManualTimer>>,
+        router: crate::api_server::router::Router<NativeTransport, ManualTimer>,
         token: String,
         group: String,
-        _dir: tempfile::TempDir,
+        /// Its clock can be set, and a sleep of the machine moves it alone.
+        clock: std::sync::Arc<crate::platform::FakeClock>,
+        /// Time that passes, on the clock too.
+        timer: std::sync::Arc<ManualTimer>,
+        dir: tempfile::TempDir,
     }
 
     impl Humans {
         fn new() -> Self {
-            let (dir, node, group) = node();
+            let clock = std::sync::Arc::new(crate::platform::FakeClock::new(Duration::from_hours(
+                482_136,
+            )));
+            let timer = std::sync::Arc::new(ManualTimer::new(std::sync::Arc::clone(&clock)));
+            let (dir, node, group) = crate::node::test_support::node_on(
+                std::sync::Arc::clone(&clock),
+                std::sync::Arc::clone(&timer),
+            );
             let token = std::fs::read_to_string(dir.path().join(crate::tokens::HUMAN_TOKEN_FILE))
                 .unwrap()
                 .trim()
@@ -2025,7 +2043,9 @@ pub(super) mod tests {
                 node,
                 token,
                 group,
-                _dir: dir,
+                clock,
+                timer,
+                dir,
             }
         }
 
@@ -2099,6 +2119,58 @@ pub(super) mod tests {
             let target = format!("/members/{them}/verify");
             let (status, marked) = self.call("POST", &target, &json!({"run": run})).await;
             assert_eq!((status, marked), (200, json!({"verified": true})));
+        }
+
+        /// Another device in the group since `epoch`, of an identity: its
+        /// instance and its device key.
+        fn device(
+            &self,
+            of: &str,
+            label: &str,
+            epoch: i64,
+        ) -> (crate::admissions::Instance, String) {
+            let key = agentconnect_core::rng::Rng::for_test(label)
+                .array::<32>()
+                .unwrap();
+            let new = crate::admissions::Instance {
+                identity: of.to_owned(),
+                instance_id: "00000000000000d1".to_owned(),
+                mailbox_id: agentconnect_core::identity::mailbox_id(&key),
+            };
+            crate::node::test_support::let_in(&self.node, &self.group, &new, false);
+            self.node
+                .databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| {
+                    let mut all = crate::store::admissions::load(tx, &self.group)?
+                        .all()
+                        .to_vec();
+                    let new = all.last_mut().unwrap();
+                    (new.since, new.confirmed) = (epoch, false);
+                    let known = crate::admissions::Admissions::new(all);
+                    crate::store::admissions::save(tx, &self.group, &known)
+                })
+                .unwrap();
+            (new, crate::device_key::device_key(&key))
+        }
+
+        fn confirmed(&self, instance: &crate::admissions::Instance) -> bool {
+            self.node
+                .tx(|tx| crate::store::admissions::load(tx, &self.group))
+                .unwrap()
+                .confirmed(instance)
+        }
+
+        /// The refusal's code, or `None` if the device was confirmed.
+        async fn confirm(&self, path: &str, key: &str, since: i64) -> Option<String> {
+            let body = json!({"device_key": key, "joined_epoch": since});
+            let (status, said) = self.call("POST", path, &body).await;
+            if status == 200 {
+                assert_eq!(said, json!({"verified": true}));
+                return None;
+            }
+            Some(said["code"].as_str().unwrap().to_owned())
         }
     }
 
@@ -2213,6 +2285,250 @@ pub(super) mod tests {
         }
     }
 
+    /// After "same code" the other human names their further devices: each is
+    /// confirmed alone, if it was there at the comparison. It isn't before
+    /// the answer, for one that came later or back, for a device of anybody
+    /// else, or once the comparison doesn't count any more.
+    #[tokio::test]
+    async fn further_devices_are_confirmed_after_a_comparison() {
+        let humans = Humans::new();
+        let (them, first, run) = humans.compared().await;
+        let path = format!("/sas/runs/{run}/devices");
+        let (other, key) = humans.device(&them, "a further device", 1);
+        let (own, own_key) = humans.device(&humans.node.me(), "an own device", 1);
+        let (late, late_key) = humans.device(&them, "a device that came later", 2);
+        let refused = |code: &str| Some(code.to_owned());
+        assert_eq!(humans.confirm(&path, &key, 1).await, refused("not_done"));
+        humans.same(&them, &run).await;
+        assert!(!humans.confirmed(&other), "only the one compared");
+        for (key, since, code) in [
+            (&late_key, 2, "stale_epoch"),
+            // As it was before it came back.
+            (&late_key, 1, "device_changed"),
+            (&key, 0, "device_changed"),
+            (&own_key, 1, "device_changed"),
+        ] {
+            assert_eq!(humans.confirm(&path, key, since).await, refused(code));
+        }
+        let unknown = humans.confirm("/sas/runs/none/devices", &key, 1).await;
+        assert_eq!(unknown, refused("not_found"));
+        assert_eq!(humans.confirm(&path, &key, 1).await, None);
+        assert!(humans.confirmed(&other));
+        assert!(!humans.confirmed(&own) && !humans.confirmed(&late));
+        // The comparison is taken back: it vouches for nobody any more.
+        let verify = format!("/members/{them}/verify");
+        for id in [&other.instance_id, &first] {
+            let back = json!({"verified": false, "instance": id});
+            assert_eq!(humans.call("POST", &verify, &back).await.0, 200);
+        }
+        assert_eq!(humans.confirm(&path, &key, 1).await, refused("stale_epoch"));
+        assert!(!humans.confirmed(&other));
+    }
+
+    /// The further devices have the time an answer has, and a newer
+    /// comparison with the member ends it.
+    #[tokio::test]
+    async fn a_comparison_vouches_for_further_devices_only_for_a_while() {
+        for newer in [false, true] {
+            let humans = Humans::new();
+            let (them, _, run) = humans.compared().await;
+            let (other, key) = humans.device(&them, "a further device", 1);
+            humans.same(&them, &run).await;
+            if newer {
+                start_with(&*humans.node, &humans.group, &them);
+            } else {
+                humans.clock.advance(Duration::from_secs(601));
+            }
+            let path = format!("/sas/runs/{run}/devices");
+            let refused = humans.confirm(&path, &key, 1).await;
+            assert_eq!(refused.as_deref(), Some("stale_epoch"), "newer: {newer}");
+            assert!(!humans.confirmed(&other));
+        }
+    }
+
+    /// The time for the further devices is 600 s from the answer, however late
+    /// after the code that came, and whether or not the timer ran meanwhile.
+    /// Neither a clock that is put back nor a sleep of the machine makes it
+    /// longer.
+    #[tokio::test]
+    async fn further_devices_have_600_seconds_from_the_answer() {
+        #[derive(Clone, Copy)]
+        enum Then {
+            Pass(u64),
+            Sleep(u64),
+            Back(u64),
+            Look,
+        }
+        use Then::{Back, Look, Pass, Sleep};
+        use agentconnect_core::clock::Clock as _;
+
+        for (shown, then, counts) in [
+            (590, &[Pass(20)][..], true),
+            (590, &[Pass(20), Look], true),
+            (590, &[Pass(600), Look], true),
+            (590, &[Pass(601)], false),
+            (590, &[Pass(601), Look], false),
+            (0, &[Pass(590), Look], true),
+            (0, &[Sleep(601)], false),
+            (0, &[Sleep(601), Look, Back(601)], false),
+            (0, &[Back(3600), Pass(590), Look], true),
+            (0, &[Back(3600), Pass(601)], false),
+            (0, &[Pass(590), Back(590), Pass(590), Back(590)], false),
+            (0, &[Pass(590), Back(590), Look, Pass(590), Look], false),
+        ] {
+            let humans = Humans::new();
+            let (them, _, run) = humans.compared().await;
+            let (_, key) = humans.device(&them, "a further device", 1);
+            humans.timer.advance(Duration::from_secs(shown));
+            humans.same(&them, &run).await;
+            for step in then {
+                match *step {
+                    Pass(secs) => humans.timer.advance(Duration::from_secs(secs)),
+                    Sleep(secs) => humans.clock.advance(Duration::from_secs(secs)),
+                    Back(secs) => humans
+                        .timer
+                        .set_clock(humans.clock.now() - Duration::from_secs(secs)),
+                    Look => {
+                        humans.node.sas_step().unwrap();
+                    }
+                }
+            }
+            let path = format!("/sas/runs/{run}/devices");
+            let refused = humans.confirm(&path, &key, 1).await;
+            let expected = (!counts).then_some("stale_epoch");
+            assert_eq!(refused.as_deref(), expected, "{shown} {}", then.len());
+        }
+    }
+
+    /// Only a look at the clock finds that it was set, so it is looked at every
+    /// minute while the further devices can be confirmed, and then no more.
+    #[tokio::test]
+    async fn the_clock_is_looked_at_while_further_devices_can_be_confirmed() {
+        let humans = Humans::new();
+        let (them, _, run) = humans.compared().await;
+        humans.timer.advance(Duration::from_secs(590));
+        humans.same(&them, &run).await;
+        let wait = || humans.node.sas_step().unwrap().unwrap() - humans.node.now_secs();
+        for _ in 0..10 {
+            assert_eq!(wait(), 60);
+            humans.timer.advance(Duration::from_secs(60));
+        }
+        humans.timer.advance(Duration::from_secs(1));
+        assert!(wait() > 60);
+    }
+
+    /// A device of one's own identity is confirmed by its key, by a route of
+    /// its own: another's isn't, nor one of the same id with another key, nor
+    /// one that came back since it was shown. `verify` never takes one.
+    #[tokio::test]
+    async fn an_own_device_is_confirmed_by_its_key() {
+        let humans = Humans::new();
+        let me = humans.node.me();
+        let (theirs, their_key) = humans.device(&peer(), "a device of a peer", 3);
+        let (own, key) = humans.device(&me, "an own device", 3);
+        let copy = agentconnect_core::rng::Rng::for_test("a copy with the same id")
+            .array::<32>()
+            .unwrap();
+        let copy = crate::device_key::device_key(&copy);
+        for (key, since) in [(&their_key, 3), (&copy, 3), (&key, 2)] {
+            let refused = humans.confirm("/own-devices", key, since).await;
+            assert_eq!(refused.as_deref(), Some("device_changed"));
+        }
+        // An instance id isn't a device key.
+        for body in [
+            json!({"device_key": own.instance_id, "joined_epoch": 3}),
+            json!({"device_key": key}),
+            json!({"joined_epoch": 3}),
+        ] {
+            let (status, said) = humans.call("POST", "/own-devices", &body).await;
+            assert_eq!((status, &said["code"]), (400, &json!("bad_request")));
+        }
+        let verify = format!("/members/{me}/verify");
+        for body in [
+            json!({"run": "none"}),
+            json!({"run": "none", "instance": own.instance_id}),
+            json!({"instance": own.instance_id, "device_key": key, "joined_epoch": 3}),
+        ] {
+            let (status, said) = humans.call("POST", &verify, &body).await;
+            assert!(status >= 400, "{body}: {said}");
+        }
+        assert!(!humans.confirmed(&own) && !humans.confirmed(&theirs));
+        assert_eq!(humans.confirm("/own-devices", &key, 3).await, None);
+        assert!(humans.confirmed(&own) && !humans.confirmed(&theirs));
+    }
+
+    /// The human sees each device's key and who let it in; the agent's token
+    /// opens none of these routes.
+    #[tokio::test]
+    async fn the_devices_are_listed_for_the_human_alone() {
+        let humans = Humans::new();
+        let (node, group) = (&*humans.node, &humans.group);
+        let gid = b64_decode(group, "group_id").unwrap();
+        let (them, id) = joined_member(node, &gid);
+        let leaf = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let g = client.load_group(&gid).unwrap().unwrap();
+            let members = g.members().unwrap();
+            members.into_iter().find(|m| m.identity == them).unwrap()
+        };
+        let new = crate::admissions::Instance {
+            identity: them.clone(),
+            instance_id: format!("{id:016x}"),
+            mailbox_id: leaf.mailbox_id,
+        };
+        crate::node::test_support::let_in(node, group, &new, false);
+        let path = format!("/members/{them}/devices");
+        let (status, said) = humans.call("GET", &path, &json!({})).await;
+        assert_eq!(status, 200, "{said}");
+        let key: [u8; 32] = leaf.signature_key.try_into().unwrap();
+        let mine = node.instance.cert().instance_id_hex();
+        assert_eq!(
+            said["devices"],
+            json!([{
+                "instance_id": new.instance_id,
+                "device_key": crate::device_key::device_key(&key),
+                "joined_epoch": 0,
+                "verified": false,
+                "self": false,
+                "added_by": {"identity": node.me(), "instance_id": mine},
+                "added_here": true,
+            }])
+        );
+        let (_, said) = humans
+            .call(
+                "GET",
+                &format!("/members/{}/devices", node.me()),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(said["devices"][0]["self"], json!(true), "{said}");
+        assert_eq!(said["devices"][0]["added_here"], json!(false), "{said}");
+        assert_eq!(
+            humans
+                .call("GET", "/members/nobody/devices", &json!({}))
+                .await
+                .0,
+            404
+        );
+        // One that the core's group doesn't have yet, or any more.
+        humans.device(&them, "a device without a leaf", 0);
+        assert_eq!(humans.call("GET", &path, &json!({})).await.0, 409);
+
+        let api = std::fs::read_to_string(humans.dir.path().join(crate::tokens::API_TOKEN_FILE));
+        let agent = Humans {
+            token: api.unwrap().trim().to_owned(),
+            ..humans
+        };
+        for (method, path) in [
+            ("GET", path.as_str()),
+            ("POST", "/own-devices"),
+            ("POST", "/sas/runs/none/devices"),
+        ] {
+            assert_eq!(agent.call(method, path, &json!({})).await.0, 403, "{path}");
+        }
+    }
+
     /// A store that fails under the runs: recovery fails as the store's,
     /// and an event the host can't record fails the call that raised it,
     /// the first failure kept.
@@ -2251,7 +2567,7 @@ pub(super) mod tests {
     async fn the_timer_logs_a_failed_pass_and_tries_again_later_and_later() {
         use std::sync::{Arc, Mutex};
 
-        use crate::platform::{FakeClock, ManualTimer};
+        use crate::platform::FakeClock;
         let records = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&records);
         let collector =

@@ -48,6 +48,11 @@ HUMAN = {
     # SPEC 7.3: answering the owner's close is the human's.
     "POST /v0/groups/{gid}/stay",
     "POST /v0/groups/{gid}/members/{identity}/verify",
+    "GET /v0/groups/{gid}/members/{identity}/devices",
+    # A route of its own: a browser's human handle allows whole routes, and
+    # SPEC 11.8 keeps confirming one's own device by hand out of it.
+    "POST /v0/groups/{gid}/own-devices",
+    "POST /v0/groups/{gid}/sas/runs/{run}/devices",
     "POST /v0/groups/{gid}/members/{identity}/sas",
     "GET /v0/groups/{gid}/sas/runs/{run}",
     "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",

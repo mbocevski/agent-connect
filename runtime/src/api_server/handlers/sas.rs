@@ -8,9 +8,11 @@
 //! with their messages.
 
 use super::{Request, Served, human_only, ready, refuse};
+use crate::device_key;
 use crate::errors::ApiError;
 use crate::node::Node;
 use crate::node::api::Caller;
+use crate::node::api::devices::Shown;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::tokens::Human;
@@ -24,12 +26,18 @@ pub(super) const NAMES: &[&str] = &[
     "_sas_labels",
     "_sas_mismatch",
     "_verify",
+    "_devices",
+    "_confirm_compared",
+    "_confirm_own",
 ];
 
 /// The files in testdata that record the Python's answers for this group's
 /// routes.
 #[cfg(test)]
-pub(super) const VECTORS: &[&str] = &["runtime-api-routes-sas.json"];
+pub(super) const VECTORS: &[&str] = &[
+    "runtime-api-routes-sas.json",
+    "runtime-api-routes-sas-devices.json",
+];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
@@ -46,6 +54,9 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_sas_labels" => labels(node, req),
         "_sas_mismatch" => mismatch(node, req),
         "_verify" => verify(node, req),
+        "_devices" => devices(node, req),
+        "_confirm_compared" => confirm_compared(node, req),
+        "_confirm_own" => confirm_own(node, req),
         _ => return None,
     })
 }
@@ -213,4 +224,58 @@ pub(super) fn verify<'a, T: Transport + 'static, M: Timer + 'static>(
         verified,
         (run, instance),
     ))
+}
+
+/// `GET /v0/groups/{gid}/members/{identity}/devices`.
+fn devices<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Some(human) = human(req) else {
+        return ready(Err(human_only()));
+    };
+    ready(node.devices(human, req.params.path("gid"), req.params.path("identity")))
+}
+
+/// The device a body names as it was shown: its `device_key`, and the
+/// `joined_epoch` it is in the group since.
+fn device(b: &Json) -> Result<Shown, ApiError> {
+    let key = match b.get("device_key") {
+        Some(Json::String(s)) => device_key::parse(s),
+        _ => None,
+    };
+    let since = match b.get("joined_epoch") {
+        Some(Json::Number(n)) => n.as_i64(),
+        _ => None,
+    };
+    match (key, since) {
+        (Some(key), Some(since)) => Ok(Shown { key, since }),
+        (None, _) => Err(bad(
+            "device_key must be a device key (device:v0: and 43 characters)",
+        )),
+        (_, None) => Err(bad("joined_epoch must be the device's, as it was shown")),
+    }
+}
+
+/// `POST /v0/groups/{gid}/sas/runs/{run}/devices`.
+fn confirm_compared<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Some(human) = human(req) else {
+        return ready(Err(human_only()));
+    };
+    let (gid, run) = (req.params.path("gid"), req.params.path("run"));
+    ready(device(&req.body).and_then(|d| node.confirm_compared(human, gid, run, &d)))
+}
+
+/// `POST /v0/groups/{gid}/own-devices`.
+fn confirm_own<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Some(human) = human(req) else {
+        return ready(Err(human_only()));
+    };
+    ready(device(&req.body).and_then(|d| node.confirm_own_device(human, req.params.path("gid"), &d)))
 }
