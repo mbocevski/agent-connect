@@ -9,7 +9,7 @@ use crate::pyjson;
 use agentconnect_core::policy::RemovePermission;
 
 /// `who` answers what the node asked, in the group as `who` has it.
-fn answer_of(who: &mut Member, w: &Trip, asked: &Live) -> Value {
+pub(super) fn answer_of(who: &mut Member, w: &Trip, asked: &Live) -> Value {
     let epoch = u64::try_from(asked.epoch).unwrap();
     let opened = who
         .group
@@ -45,7 +45,7 @@ fn takes_out(who: &mut Member, identity: &str) {
 
 impl Trip {
     /// Dan joins too, and the node reads it.
-    fn dan_joins(&mut self) -> Member {
+    pub(super) fn dan_joins(&mut self) -> Member {
         let client = member(&self.clock, "dan");
         let (group, commit) = let_in(&self.ann.client, &mut self.ann.group, &client);
         self.cat_reads(&commit);
