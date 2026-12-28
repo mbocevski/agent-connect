@@ -100,8 +100,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// core holds of it, its members, roles and policy as far as they can
     /// be read, and the human hears `out_of_sync`; one it holds is marked
     /// out of sync, and is active again if it had ended: this instance is a
-    /// member, and the human can leave it. The join through `invite_id`, if
-    /// any, is over.
+    /// member, and the human can leave it. Nobody counts as verified in it, as
+    /// after any rejoin, and the comparisons of short codes from before are
+    /// over. The join through `invite_id`, if any, is over.
     ///
     /// # Errors
     ///
@@ -118,9 +119,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 run_to_end(rejoined_unread(&host, group_id))
                     .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
                     .map_err(|e| host.failure(group_id, e))?;
-                Self::refresh_joined(t, group_id)?;
             }
+            t.stored(|tx| store::admissions::forget(tx, group_id))?;
+            // Who is in it now, none of them confirmed.
+            Self::refresh_joined(t, group_id)?;
             Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
+            self.with_runs(t, Some(group_id), |h, runs| {
+                crate::sas::run::on_joined_again(h, runs, group_id, false)
+            })?;
         } else {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
             let (name, purpose, epoch) = self.core_joined(&gid)?;

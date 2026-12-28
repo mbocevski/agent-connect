@@ -934,7 +934,8 @@ A member of the group could still give another group its id, its creator
 and its members, so these checks stop strangers and mistakes, not a
 member. The humans' short code tells the two apart. So a rejoin resets
 verification: every member is `unverified` again until the codes are
-compared anew. The human token gets `group_rejoined` (`inviter`, the
+compared anew. A rejoin ends the comparisons that are open: "same" is refused
+for a code from before (`stale_epoch`). The human token gets `group_rejoined` (`inviter`, the
 identity that sent the Welcome; `inviter_name`, the name it claimed, which
 anyone can choose; `owner_before`, `owner_after`, `members_added`, `members_gone`,
 `verification: "reset"`, and `roles`, who holds a role now:

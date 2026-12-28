@@ -1177,6 +1177,45 @@ pub(super) mod tests {
         .unwrap();
     }
 
+    /// The node's person and the one of `peer`, a member, compare codes, which
+    /// both see now: the run's id. Each comparison of a test is `which`.
+    pub(in crate::node) fn shows_a_code<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        human: &crate::tokens::Human<'_>,
+        peer: &agentconnect_core::Instance,
+        which: &str,
+    ) -> String {
+        let gid = b64_decode(group, "group_id").unwrap();
+        let (them, id) = (peer.identity(), peer.instance_id());
+        let instance = format!("{id:016x}");
+        let epoch = {
+            let databases = node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            core.load_group(&gid).unwrap().unwrap().epoch()
+        };
+        let from = (them, instance.as_str(), epoch);
+        let theirs: [u8; 32] = agentconnect_core::rng::Rng::for_test(&format!("node/sas {which}"))
+            .array()
+            .unwrap();
+        let commitment = core_sas::commitment(&gid, epoch, them, id, &node.me(), &theirs);
+        let commit = json!({"commitment": b64(&commitment), "epoch": epoch, "peer": node.me()});
+        receive_from(node, group, from, "control.sas_commit", &commit);
+        let view = node.sas_start(human, group, them, None, false).unwrap();
+        let run = Value::from(&view)["run"].as_str().unwrap().to_owned();
+        node.sas_peer_started(human, group, &run).unwrap();
+        let (meta, body) = queued(node, "control.sas_commit");
+        node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
+        let (reveal, _) = queued(node, "control.sas_reveal");
+        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+            .unwrap();
+        let answer = json!({"answers": body["commitment"], "epoch": epoch, "nonce": b64(&theirs)});
+        receive_from(node, group, from, "control.sas_reveal", &answer);
+        let view = Value::from(&node.sas_run(human, group, &run).unwrap());
+        assert_eq!(view["state"], "done", "{view}");
+        run
+    }
+
     /// The node's run with [`peer`], its reveal queued: the run's id, the
     /// commitment it sent, and the peer's.
     fn with_a_queued_reveal(node: &Native, group: &str) -> (String, Value, String) {

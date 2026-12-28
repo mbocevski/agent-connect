@@ -2204,6 +2204,41 @@ pub fn on_epoch_changed(
     Ok(())
 }
 
+/// This instance joined `group_id` again: every comparison from before is over.
+/// A code that was shown isn't confirmed any more and vouches for no other
+/// device. A run under way ends. If the group is `in_sync`, one that ended
+/// before its reveal starts again.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn on_joined_again(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    group_id: &str,
+    in_sync: bool,
+) -> Result<(), Error> {
+    runs.epoch_due.remove(group_id);
+    store::sas::forget_group(h.tx(), group_id)?;
+    let mut under_way = Vec::new();
+    for run in runs.all.iter_mut().filter(|r| r.group_id == group_id) {
+        if run.state == "done" {
+            run.same_closed = true;
+        } else if run.under_way() && run.state != "starting" {
+            under_way.push(run.id.clone()); // one starting begins in the new epoch
+        }
+    }
+    for id in under_way {
+        let Some(i) = runs.find(&id) else { continue };
+        abort(h, runs, i, "epoch_changed", None)?;
+        if in_sync && !runs.all[i].revealed {
+            restart(h, runs, i)?;
+        }
+    }
+    h.wake();
+    Ok(())
+}
+
 /// One run's timers (`_step_run`); returns when it next needs a look.
 fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec<i64>, Error> {
     if runs.all[i].state == "starting" {
