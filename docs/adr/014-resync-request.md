@@ -800,6 +800,7 @@ neither among those that are kept nor among those that are dropped.
 | The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
 | | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
 | | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or a change, an automatic one included, has had no final answer from the relay for that long and messages of the group wait for it |
+| | `messages_waiting` | Messages or changes wait because the group isn't confirmed yet: with the first one, once for each return |
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |

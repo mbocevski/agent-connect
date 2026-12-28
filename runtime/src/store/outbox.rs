@@ -247,6 +247,27 @@ pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError
         .collect())
 }
 
+/// Whether something the agent or the human wants in the group waits for it to
+/// be confirmed ([`crate::resync::goes_unconfirmed`]). A row that can't be read
+/// is left out: it fails when its turn comes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn waits_for_confirming(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT seq, kind, group_id, payload, state FROM outbox \
+         WHERE state = 'queued' AND group_id = ? ORDER BY seq",
+        &[t(group_id)],
+    )?;
+    Ok(found.iter().filter_map(|r| row(r).ok()).any(|row| {
+        let own = row.payload.get("intent").and_then(|i| i.get("type")).is_some_and(
+            |kind| matches!(kind, Json::String(k) if crate::commit::OWN_INTENTS.contains(&k.as_str())),
+        );
+        !own && !crate::resync::goes_unconfirmed(&row)
+    }))
+}
+
 /// Whether a leave of the group waits, or a change that isn't one the runtime
 /// makes by itself. A row that can't be read counts. Not one that waits for the
 /// group to be confirmed: nothing may wait for that one in turn.

@@ -1918,6 +1918,13 @@ def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
     assert "in order" in lines[2]
 
 
+def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
+    data = {"reason": "group_unconfirmed", "since": 0}
+    lines, _ = shown_event(fake, "messages_waiting", data)
+    assert "have not been sent" in lines[1]
+    assert "Until other members confirm that it is the real group" in lines[2]
+
+
 def test_events_say_what_wasnt_done_and_that_it_may_have_landed(fake: Fake) -> None:
     data = {"code": "attempts_exhausted", "outcome": "unknown"}
     lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "policy"})

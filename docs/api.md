@@ -202,6 +202,8 @@ list leaves out what only the human is told:
   `roles_held` (who holds a role, for a new instance of the owner), `removal_failed` (whom a
   failed removal was for), `change_waiting` (a change that neither landed nor failed for 10
   minutes, and how many messages wait for it, [groups.md](groups.md#membership-events)),
+  `messages_waiting` (messages held back after this instance came back to a group,
+  [groups.md](groups.md#membership-events)),
   `changes_unseen` (the others haven't been seen to follow many of your changes,
   [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)) and
   `member_silent` (an instance you added has sent nothing for a day,
