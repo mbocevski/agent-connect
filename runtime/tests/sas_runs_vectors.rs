@@ -567,6 +567,31 @@ fn unsaid(calls: Vec<Value>, at: &str) -> Vec<Value> {
     calls.into_iter().map(strip).collect()
 }
 
+/// `result` and `calls` as the Python gave them: a stop named the members
+/// whose commits ended the comparisons in its text alone. Here a stopped
+/// run's view and the notice of the stop have them as identities too, and
+/// nothing else does.
+fn unnamed(mut result: Value, calls: Vec<Value>, at: &str) -> (Value, Vec<Value>) {
+    if let Some(ok) = result.get_mut("ok").and_then(Value::as_object_mut) {
+        let named = ok.remove("committers").is_some_and(|c| c.is_array());
+        let stopped = ok.get("stopped") == Some(&json!(true));
+        assert_eq!(named, stopped, "{at}: {ok:?}");
+    }
+    let strip = |mut c: Value| {
+        if c[0] == "tell" && c[2] == "sas_stopped" {
+            let mut data = pyjson::loads(c[3].as_str().unwrap().as_bytes(), 64).unwrap();
+            assert!(matches!(member(&mut data, "committers"), Json::Array(_)));
+            let Json::Object(members) = &mut data else {
+                panic!("{at}")
+            };
+            members.retain(|(k, _)| k != "committers");
+            c[3] = pyjson::dumps(&data).into();
+        }
+        c
+    };
+    (result, calls.into_iter().map(strip).collect())
+}
+
 fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Value, Error> {
     match got {
         Ok(v) => Ok(json!({ "ok": ok(v) })),
@@ -780,6 +805,7 @@ fn replay<'v>(
                 Ok((result, calls, tables(host.tx)))
             })
             .unwrap();
+        let (result, calls) = unnamed(result, calls, &at);
         assert_eq!(result, answered(n, i, &st["result"]), "{at}: result");
         assert_eq!(unsaid(calls, &at), expected_calls, "{at}: calls");
         assert_eq!(rows, expected, "{at}: tables");

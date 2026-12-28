@@ -577,6 +577,10 @@ takes the human token, and no operation that an agent can call does it.
   `sas_aborted`, `sas_unpaired`, `sas_stopped`, `verifications_reset`) are
   the human's. The agent never sees them, and no event it sees carries a
   code.
+- After two comparisons with a member that ended with a warning, a run's view
+  and the `sas_stopped` notice have `committers`: the identities of the
+  members whose commits ended them, each once. The list is empty if no commit
+  did. The text beside it says the same with the names these members chose.
 - The first start of this version resets every verified flag once and says
   why (`verifications_reset`): those flags rested on a group-wide code that
   an attacker in the middle could choose.

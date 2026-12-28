@@ -33,7 +33,7 @@
 //! a run passes it exactly the epoch, identities, instance and nonces it
 //! names, and shows its answer unchanged ([`Host`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use agentconnect_core::encoding::b64;
@@ -629,6 +629,13 @@ fn name(h: &mut dyn Host, group_id: &str, identity: &str) -> Result<String, Erro
         .unwrap_or_else(|| identity.to_owned()))
 }
 
+/// The members whose commits ended the comparisons of a stop, as identities:
+/// each once, in order.
+fn stopped_by(committers: &[String]) -> Json {
+    let each: BTreeSet<&String> = committers.iter().collect();
+    Json::Array(each.into_iter().map(|c| text(c)).collect())
+}
+
 fn stop_text(
     h: &mut dyn Host,
     group_id: &str,
@@ -794,7 +801,10 @@ fn warn(h: &mut dyn Host, runs: &mut Runs, i: usize, committer: Option<&str>) ->
             runs,
             i,
             "sas_stopped",
-            vec![("text".into(), text(&text_))],
+            vec![
+                ("committers".into(), stopped_by(&committers)),
+                ("text".into(), text(&text_)),
+            ],
         )?;
     }
     Ok(())
@@ -1303,6 +1313,7 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
     }
     if stopped {
         let t = stop_text(h, &group_id, &peer, &committers)?;
+        out.push(("committers".to_owned(), stopped_by(&committers)));
         out.push(("stop_text".to_owned(), text(&t)));
     }
     let reason = run.reason.as_deref();

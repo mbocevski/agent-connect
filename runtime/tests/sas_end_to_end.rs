@@ -1101,6 +1101,85 @@ fn a_stop_names_committers_only_if_there_were_any() {
     }
 }
 
+/// The second comparison that ends with a warning names the members whose
+/// commits ended the two, as identities: in the run's view and in the
+/// notice, each once and in order, and none for a warning with another
+/// cause. The first warning names nobody this way yet.
+#[test]
+fn a_stop_gives_the_committers_as_identities() {
+    // Whose commits ended earlier comparisons, whether a commit ends this
+    // one, and how many are named.
+    for (earlier, by_a_commit, named) in [
+        (None, true, None),
+        (Some(vec![]), false, Some(0)),
+        (Some(vec![]), true, Some(1)),
+        (Some(vec![0]), false, Some(1)),
+        (Some(vec![0]), true, Some(2)),
+        (Some(vec![1]), true, Some(1)),
+        (Some(vec![1, 0, 1]), true, Some(2)),
+    ] {
+        let (mut a, mut b, clock) = pair_of_sides();
+        let (sa, sb) = (open(), open());
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (group_id, peer, me) = (a.group_id(), b.identity(), a.identity());
+        let (c, d) = (client("c", &clock), client("d", &clock));
+        let members = [&c, &d].map(|m| m.instance().identity().to_owned());
+        if let Some(earlier) = &earlier {
+            let committers: Vec<String> = earlier.iter().map(|i| members[*i].clone()).collect();
+            act(&sa.1, &mut a, |h| {
+                agentconnect_runtime::store::sas::set_warnings(
+                    h.tx(),
+                    &group_id,
+                    &peer,
+                    1,
+                    &committers,
+                )
+                .unwrap();
+            });
+        }
+        let run_id = start(&sa.1, &human, &mut a, &peer);
+        start(&sb.1, &human, &mut b, &me);
+        // B's reveal is held back, or isn't the one it committed to.
+        deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
+        if by_a_commit {
+            b.queued.retain(|q| q.inner["kind"] != "control.sas_reveal");
+        }
+        deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::Nonce);
+        if by_a_commit {
+            assert!(revealed(&a).is_some());
+            let before = view(&sa.1, &human, &mut a, &run_id);
+            assert_eq!(before.get("committers"), None, "{before}");
+        }
+        deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
+        if by_a_commit {
+            join(&a.client, &mut a.group, &c);
+            on_runs(&sa.1, &mut a, |h, runs| {
+                run::on_epoch_changed(h, runs, &group_id, Some(&members[1])).unwrap();
+            });
+        } else {
+            deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::Nonce);
+        }
+        assert!(a.errors.is_empty());
+        let got = view(&sa.1, &human, &mut a, &run_id);
+        assert_eq!(got["warning"], true, "{got}");
+        let notice = a.told.iter().find(|(kind, _)| kind == "sas_stopped");
+        assert_eq!(got["stopped"], named.is_some(), "{got}");
+        let Some(named) = named else {
+            assert_eq!(got.get("committers"), None, "{got}");
+            assert!(notice.is_none());
+            continue;
+        };
+        let mut expected: Vec<&String> = earlier.iter().flatten().map(|i| &members[*i]).collect();
+        expected.extend(by_a_commit.then_some(&members[1]));
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(expected.len(), named);
+        assert_eq!(got["committers"], json!(expected), "{got}");
+        assert_eq!(notice.expect("a notice").1["committers"], json!(expected));
+    }
+}
+
 /// The human reporting a mismatch while the comparison is still under way
 /// ends the run as a mismatch.
 #[test]
