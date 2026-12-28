@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::trust::{self as store, AutoConnection};
-use crate::store::{open_times, running};
+use crate::store::{admissions, knocks, membership, open_times, running};
 use crate::trust::{INTRODUCTION_ANCHOR, OWNER_DOMAIN, PINNED, identity_fingerprint, lifetime};
 
 /// A member of a group, as the runtime's store keeps it.
@@ -387,16 +387,38 @@ fn instances(
     }
     let owns = owns(h, tx, c)?;
     let members = h.members(tx, &c.group_id)?;
-    let member = members.iter().find(|m| m.identity == c.identity);
-    let (Some(owns), Some(member)) = (owns, member) else {
+    let Some(owns) = owns else {
         return Ok(Vec::new());
     };
-    Ok(member
-        .instances
+    let mut there: Vec<Instance> = members
+        .into_iter()
+        .filter(|m| m.identity == c.identity)
+        .flat_map(|m| m.instances)
+        .collect();
+    if membership::is_unconfirmed(tx, &c.group_id)? {
+        // Whoever is missing from a false copy is still in the real group.
+        for known in last_confirmed(tx, c)? {
+            if !there.contains(&known) {
+                there.push(known);
+            }
+        }
+    }
+    let held = there.into_iter().filter(|i| owns.holds(i));
+    Ok(held.map(|i| i.instance_id).collect())
+}
+
+/// The instances that the peer of `c` had when the group was last confirmed.
+fn last_confirmed(tx: &dyn Tx, c: &AutoConnection) -> Result<Vec<Instance>, StorageError> {
+    let admitted = admissions::confirmed(tx, &c.group_id)?;
+    let theirs = admitted
+        .all()
         .iter()
-        .filter(|i| owns.holds(i))
-        .map(|i| i.instance_id.clone())
-        .collect())
+        .filter(|a| a.in_group && a.instance.identity == c.identity)
+        .map(|a| Instance {
+            instance_id: a.instance.instance_id.clone(),
+            mailbox_id: Some(a.instance.mailbox_id.clone()),
+        });
+    Ok(theirs.collect())
 }
 
 /// Stop a connection's delivery both ways, in the caller's transaction, and
@@ -661,6 +683,10 @@ pub fn approved(
         .collect())
 }
 
+/// The reason of a connection whose peer, or the instance it brought in, is no
+/// longer in the group.
+const LEFT: &str = "left";
+
 /// End a live connection a rule made, and tell the human why
 /// (`auto_connection_ended`, `connection_ended`). Nothing, if it had ended
 /// already. In the caller's transaction; returns the event to notify.
@@ -675,6 +701,10 @@ pub fn connection_ended(
     identity: &str,
     reason: &str,
 ) -> Result<Vec<Json>, StorageError> {
+    if reason == LEFT && membership::is_unconfirmed(tx, group_id)? {
+        // Whoever made a false copy chose who is missing from it.
+        return Ok(Vec::new());
+    }
     let Some(auto) = store::autos(tx, group_id)?.remove(identity) else {
         return Ok(Vec::new());
     };
@@ -735,36 +765,90 @@ pub fn instances_gone(
             .iter()
             .any(|l| l.identity == identity && owns.holds(&l.instance));
         if mine && !member.instances.iter().any(|i| owns.holds(i)) {
-            if !member.instances.is_empty()
-                && connection.ending.is_some()
-                && auto_instances(connection)?.is_none()
-            {
-                // It holds every instance, and others are there. The human
-                // hears so, unless their removal is on its way.
-                if !removes_all(h, tx, group_id, identity)? {
-                    let revoke = format!("agentconnect trust revoke {group_id} {identity}");
-                    let hint = format!(
-                        "The device that the rule connected has left. The member's other \
-                         devices are still in the group and held, and nothing is sent to the \
-                         group. To remove the member: `{revoke} --all-instances`. To let \
-                         them go on as an ordinary member: `{revoke} --abandon`."
-                    );
-                    end_failed(h, tx, connection, "no_instance", Some(&hint))?;
-                }
-                continue;
-            }
-            events.extend(connection_ended(h, tx, group_id, identity, "left")?);
+            events.extend(own_left(h, tx, connection, member)?);
         }
     }
     Ok(events)
 }
 
-/// This instance came back into the group by re-sync, and its members are read
-/// again: the instances that an ending connection brought in are to be removed
-/// still, as far as they are there. That can't have been done while this
-/// instance was out of the group. The removal of a whole identity waits
-/// itself, or else the human was told that it failed. In the caller's
-/// transaction.
+/// No instance that `connection` brought in is in the group any more, but
+/// `member` is: it has ended, unless it holds every instance and others are
+/// there. The human hears that then, with what they can do, unless the removal
+/// of the member is on its way.
+fn own_left(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    connection: &AutoConnection,
+    member: &Member,
+) -> Result<Vec<Json>, StorageError> {
+    let (group_id, identity) = (&connection.group_id, &connection.identity);
+    if member.instances.is_empty()
+        || connection.ending.is_none()
+        || auto_instances(connection)?.is_some()
+    {
+        return connection_ended(h, tx, group_id, identity, LEFT);
+    }
+    if !membership::is_unconfirmed(tx, group_id)? && !removes_all(h, tx, group_id, identity)? {
+        let revoke = format!("agentconnect trust revoke {group_id} {identity}");
+        let hint = format!(
+            "The device that the rule connected has left. The member's other devices are still \
+             in the group and held, and nothing is sent to the group. To remove the member: \
+             `{revoke} --all-instances`. To let them go on as an ordinary member: \
+             `{revoke} --abandon`."
+        );
+        end_failed(h, tx, connection, "no_instance", Some(&hint))?;
+    }
+    Ok(Vec::new())
+}
+
+/// Whether the approval that made a connection is still being carried out: its
+/// peer isn't in the group yet, rather than gone.
+fn under_way(
+    h: &dyn ConnectionsHost,
+    tx: &dyn Tx,
+    c: &AutoConnection,
+) -> Result<bool, StorageError> {
+    let status = if c.via == "join" {
+        h.approval(tx, &c.request_id)?.map(|a| a.status)
+    } else {
+        knocks::get(tx, &c.request_id)?.map(|k| k.status)
+    };
+    Ok(status.is_some_and(|s| ["pending", "auto", "approving"].contains(&s.as_str())))
+}
+
+/// End the connections whose peer, or the instance they brought in, isn't in
+/// the group as it was confirmed. Nothing told of that while it wasn't.
+fn end_those_gone(
+    h: &dyn ConnectionsHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let members = h.members(tx, group_id)?;
+    let mut events = Vec::new();
+    for (identity, c) in store::autos(tx, group_id)? {
+        if c.ended_at.is_some() || under_way(h, tx, &c)? {
+            continue;
+        }
+        let Some(member) = members.iter().find(|m| m.identity == identity) else {
+            events.extend(connection_ended(h, tx, group_id, &identity, LEFT)?);
+            continue;
+        };
+        if let Some(owns) = owns(h, tx, &c)?
+            && !member.instances.iter().any(|i| owns.holds(i))
+        {
+            events.extend(own_left(h, tx, &c, member)?);
+        }
+    }
+    h.notify_soon(events);
+    Ok(())
+}
+
+/// This instance came back into the group by re-sync, and the group is
+/// confirmed. A connection whose peer is gone has ended, and the instances that
+/// an ending one brought in are to be removed still, as far as they are there.
+/// The removal of a whole identity waits itself, or else the human was told
+/// that it failed. Does nothing before the group is confirmed: whoever made a
+/// false copy chose who is in it. In the caller's transaction.
 ///
 /// # Errors
 ///
@@ -774,6 +858,10 @@ pub fn end_after_return(
     tx: &mut dyn Tx,
     group_id: &str,
 ) -> Result<(), StorageError> {
+    if membership::is_unconfirmed(tx, group_id)? {
+        return Ok(());
+    }
+    end_those_gone(h, tx, group_id)?;
     let members = h.members(tx, group_id)?;
     for (identity, mut c) in store::autos(tx, group_id)? {
         if c.ended_at.is_some() || c.ending.is_none() {
@@ -790,7 +878,7 @@ pub fn end_after_return(
             .map(|i| i.instance_id.clone())
             .collect();
         if still.is_empty() {
-            let events = connection_ended(h, tx, group_id, &identity, "left")?;
+            let events = connection_ended(h, tx, group_id, &identity, LEFT)?;
             h.notify_soon(events);
             continue;
         }
@@ -948,9 +1036,10 @@ pub fn end_if_due(h: &dyn ConnectionsHost, c: &AutoConnection) -> Result<(), Sto
         return Ok(()); // one ending already has its removal queued
     }
     let member = in_tx(h, |tx| {
-        Ok(h.members(tx, &c.group_id)?
-            .iter()
-            .any(|m| m.identity == c.identity))
+        let there = h.members(tx, &c.group_id)?;
+        Ok(there.iter().any(|m| m.identity == c.identity)
+            // Missing from a false copy, rather than not added yet.
+            || membership::is_unconfirmed(tx, &c.group_id)? && !under_way(h, tx, c)?)
     })?;
     if member {
         h.transaction(&mut |tx| end_now(h, tx, c, "lifetime", false))

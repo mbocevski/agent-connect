@@ -181,6 +181,22 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         }
     }
 
+    /// The group that this instance came back to by the answer to `request` is
+    /// confirmed: what waited for that is done now, in this transaction.
+    // Nothing confirms a group yet.
+    #[cfg(test)]
+    pub(super) fn confirm(&self, group_id: &str, request: &[u8; 32]) -> Result<(), GroupError> {
+        self.in_core_mut(group_id, |g, client| g.confirm_resync(client, request))
+            .map_err(|e| Self::core(&e))?;
+        self.stored(|tx| {
+            crate::store::admissions::drop_confirmed(tx, group_id)?;
+            membership::clear_unconfirmed(tx, group_id)
+        })?;
+        // What waited goes now.
+        self.t.wake_outbox();
+        crate::groups::rejoin::confirmed(self, group_id)
+    }
+
     /// The groups' error for where a service of the node's stopped: a seam
     /// it hit is this host's.
     fn stopped(&self, stop: super::succession::Stop) -> GroupError {

@@ -180,7 +180,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 for (sender, id) in &replaced {
                     inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
                 }
-                admissions::keep_confirmed(tx, group_id)
+                admissions::keep_confirmed(tx, group_id)?;
+                membership::set_unconfirmed(tx, group_id, now)
             })?;
             join.returned(group_id, &meta)?;
             t.stored(|tx| {
