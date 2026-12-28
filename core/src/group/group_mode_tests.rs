@@ -2635,7 +2635,7 @@ fn no_commit_is_refused_for_a_browser() {
 
     let label = "succ-browser";
     let mut m = succession_group(label, &clock);
-    m.cs[3].capabilities = capabilities_in_a_browser();
+    m.cs[3].move_to_a_browser_for_testing();
     update(&mut m, 3);
     assert!(only_in_browsers(&m, 3));
     succeed(&mut m, label);
