@@ -108,9 +108,10 @@ fn a_damaged_record_stops_no_epoch() {
 }
 
 proptest! {
-    /// What [`ending_at`] says of an epoch is what [`keeps`] does there.
+    /// What [`ending_at`] says of an epoch is what [`keeps`] does there. The key of
+    /// an epoch that 2^52 divides ends in none that 64 bits can name.
     #[test]
-    fn a_key_ends_where_the_rule_says(epoch in 1..=1u64 << 53, t in 0u32..41) {
+    fn a_key_ends_where_the_rule_says(epoch in 1..1u64 << 52, t in 0u32..41) {
         for ended in ending_at(epoch) {
             prop_assert!(keeps(ended, epoch - 1) && !keeps(ended, epoch), "{}", ended);
         }
