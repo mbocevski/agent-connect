@@ -61,14 +61,18 @@ impl Trip {
 /// with a time limit still has it.
 #[tokio::test]
 async fn a_false_copy_ends_no_connection() {
-    for (by_owner, revoked) in [(true, true), (true, false), (false, true), (false, false)] {
-        let what = format!("by the owner: {by_owner}, revoked: {revoked}");
+    for case in 0..8 {
+        let (by_owner, revoked, joined) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("by the owner: {by_owner}, revoked: {revoked}, a join: {joined}");
         let mut w = trip();
         let mut dan = w.dan_joins();
         let me = w.node.me();
         let commit = w.both_read(|policy| policy.admins.push(me));
         dan.group.process(&dan.client, &commit).unwrap();
         let cat = w.ruled_cat();
+        if joined {
+            w.by_a_join(&cat);
+        }
         if revoked {
             w.revokes(&cat, false);
         }
@@ -115,13 +119,18 @@ async fn a_false_copy_ends_no_connection() {
 /// back, and in the real group she is held and her removal is queued.
 #[tokio::test]
 async fn a_decision_about_somebody_missing_holds() {
-    for how in ["revoked", "revoked with every device", "her time is up"] {
+    let ways = ["revoked", "revoked with every device", "her time is up"];
+    for (how, joined) in ways.into_iter().flat_map(|how| [(how, false), (how, true)]) {
+        let what = format!("{how}, a join: {joined}");
         let mut w = trip();
         let mut dan = w.dan_joins();
         let me = w.node.me();
         let commit = w.both_read(|policy| policy.admins.push(me));
         dan.group.process(&dan.client, &commit).unwrap();
         let cat = w.ruled_cat();
+        if joined {
+            w.by_a_join(&cat);
+        }
         let mailbox = w.cat.client.instance().mailbox_id();
         let commit = w.missed();
         dan.group.process(&dan.client, &commit).unwrap();
@@ -144,8 +153,8 @@ async fn a_decision_about_somebody_missing_holds() {
                 crate::knocks::owner::KnockOwnerHost::end_due(&host).unwrap();
             }
         }
-        assert!(w.held(), "in the copy, {how}");
-        assert_eq!(w.texts(TOLD), Vec::<String>::new(), "in the copy, {how}");
+        assert!(w.held(), "in the copy, {what}");
+        assert_eq!(w.texts(TOLD), Vec::<String>::new(), "in the copy, {what}");
         let noted = {
             let gid = b64_decode(&w.group, "group_id").unwrap();
             let databases = w.node.databases().unwrap();
@@ -158,7 +167,7 @@ async fn a_decision_about_somebody_missing_holds() {
             noted
                 .iter()
                 .any(|n| n.identity == cat && n.mailbox == (!whole).then(|| mailbox.clone())),
-            "{how}: {noted:?}"
+            "{what}: {noted:?}"
         );
 
         w.clock.advance(Duration::from_hours(25));
@@ -167,11 +176,11 @@ async fn a_decision_about_somebody_missing_holds() {
             .unwrap();
         w.returns();
         w.confirmed();
-        assert!(w.held(), "back, {how}");
+        assert!(w.held(), "back, {what}");
         let removals = w.texts(QUEUED);
-        assert_eq!(removals.len(), 1, "back, {how}: {removals:?}");
-        assert_eq!(removals[0].contains("remove_instances"), !whole, "{how}");
-        assert!(removals[0].contains(&cat), "{how}: {removals:?}");
+        assert_eq!(removals.len(), 1, "back, {what}: {removals:?}");
+        assert_eq!(removals[0].contains("remove_instances"), !whole, "{what}");
+        assert!(removals[0].contains(&cat), "{what}: {removals:?}");
     }
 }
 
@@ -227,6 +236,23 @@ impl Trip {
             .node
             .trust_revoke(&human, &self.group, Some(cat), false, true);
         done.map(drop).map_err(|e| e.code)
+    }
+
+    /// The rule let `cat` in by an invite, not by a knock.
+    fn by_a_join(&self, cat: &str) {
+        let (group, device) = (&self.group, self.cat.client.instance());
+        let (mailbox, instance) = (device.mailbox_id(), device.instance_id());
+        write(
+            &self.node,
+            &format!(
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at, status, instance_id) VALUES ('kn-1', \
+                 'i-1', '{group}', '', '{cat}', 'cat', '{mailbox}', 0, 'approved', \
+                 '{instance:016x}')"
+            ),
+        );
+        let joined = "UPDATE auto_connections SET via = 'join', mailbox_id = NULL";
+        write(&self.node, joined);
     }
 
     /// The human blocks `cat`, whose approved join isn't known to be in yet.
