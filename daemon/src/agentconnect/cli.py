@@ -2373,8 +2373,8 @@ def _echo_unseen(unseen: dict[str, Any] | None, group: str) -> None:
         typer.echo(f"  `agentconnect groups show {group} --human` names who hasn't been heard.")
     elif unseen["not_heard"]:
         typer.echo("  Not heard since then:")
-    for silent in unseen["not_heard"]:
-        typer.echo(f"    {silent['identity']} instance {silent['instance_id']}")
+        for silent in unseen["not_heard"]:
+            typer.echo(f"    {silent['identity']} instance {silent['instance_id']}")
 
 
 def _mismatch_leave(leave: dict[str, Any]) -> str:

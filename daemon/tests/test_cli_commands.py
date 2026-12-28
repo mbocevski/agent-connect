@@ -155,7 +155,11 @@ class Fake:
         monkeypatch.setattr(cli_support, "pause", self.pauses.append)
 
     def run(self, *args: str, input: str | None = None) -> Any:
-        return runner.invoke(cli.app, list(args), input=input)
+        """The command's result. A crash is the test's failure, not an exit code."""
+        result = runner.invoke(cli.app, list(args), input=input)
+        if result.exception is not None and not isinstance(result.exception, SystemExit):
+            raise result.exception
+        return result
 
     def json(self, *args: str, input: str | None = None) -> Any:
         result = self.run(*args, "--json", input=input)
@@ -1859,8 +1863,11 @@ def test_groups_show_names_the_silent_only_to_the_human(fake: Fake) -> None:
     # What the daemon answers with the agent's token.
     unseen = {"changes": 2, "since": 1_800_000_000}
     fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
-    text = " ".join(fake.run("groups", "show", GID).stdout.split())
+    result = fake.run("groups", "show", GID)
+    assert result.exit_code == 0
+    text = " ".join(result.stdout.split())
     assert "Unseen 2 change(s)" in text
+    assert "Pending approvals" in text  # and what comes after it
     assert "Not heard" not in text
     assert f"`agentconnect groups show {GID} --human` names who hasn't been heard" in text
     assert conforms(fake.json("groups", "show", GID)[1], SCHEMAS["groups show"])
