@@ -61,6 +61,10 @@ class RelayProxy:
         self.client_filters: list[Filter] = []
         self.server_filters: list[Filter] = []
         self.delivered: list[Frame] = []  # every deliver frame passed to the daemon
+        #: The ids of the application messages the daemon sent, in order and
+        #: before any filter, and of the messages it acknowledged.
+        self.sent_application: list[str] = []
+        self.acked: set[str] = set()
         self.forked: list[Frame] = []  # the daemon's commits withheld by fork_own_commits
         self._forged: list[Frame] = []  # replies forged to the daemon
         self._sessions: set[_Session] = set()
@@ -363,6 +367,17 @@ class RelayProxy:
             frames = [out for fr in frames for out in f(fr)]
         return frames
 
+    def _note(self, frame: Frame) -> None:
+        env = frame.get("env") or {}
+        if frame.get("t") == "ack":
+            self.acked.add(frame["msg_id"])
+        elif (
+            frame.get("t") == "send"
+            and env.get("kind") == "application"
+            and env["msg_id"] not in self.sent_application  # a retry has the same id
+        ):
+            self.sent_application.append(env["msg_id"])
+
     async def _handle(self, client: ServerConnection) -> None:
         if self.partitioned:
             await client.close()
@@ -379,7 +394,9 @@ class RelayProxy:
 
                 async def c2s() -> None:
                     async for raw in client:
-                        for fr in self._apply(self.client_filters, json.loads(raw)):
+                        frame = json.loads(raw)
+                        self._note(frame)
+                        for fr in self._apply(self.client_filters, frame):
                             await upstream.send(json.dumps(fr))
                         while self._forged:
                             await session.to_client(self._forged.pop(0))
