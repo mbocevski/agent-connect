@@ -172,3 +172,75 @@ fn a_join_that_failed_answers_nobody_on_a_guess() {
     assert_eq!(w.answer_to(&w.cat.client, epoch - 2), Answer::Never);
     assert_eq!(w.answer_to(&w.cat.client, epoch - 1), Answer::InTurn);
 }
+
+/// A message that the store can't take in fails for good once its tries ran
+/// out. It was still sent: the sender isn't let back in as if it had been
+/// silent. The same if not even that failure can be recorded in full.
+#[tokio::test]
+async fn a_message_given_up_for_good_was_still_sent() {
+    for bare in [false, true] {
+        let mut w = trip();
+        w.begins();
+        let epoch = w.ann.group.epoch();
+        assert!(w.ann_commits().await);
+        let cat = &mut w.cat;
+        let from = cat.client.instance().mailbox_id();
+        let said = saying(cat.client.instance());
+        let ct = cat.group.seal(&cat.client, &said).unwrap();
+        write(
+            &w.node,
+            "CREATE TRIGGER nope BEFORE INSERT ON inbox WHEN NEW.state = 'pending' \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        );
+        assert!(!w.delivers("application", &from, epoch + 1, &ct).await);
+        assert_eq!(w.answer_to(&w.cat.client, epoch), Answer::InTurn);
+        let entries = w.node.journal_pending().unwrap();
+        assert_eq!(entries.len(), 1);
+        if bare {
+            assert!(crate::journal::fail_entry_bare(&w.node, &entries[0]).await);
+        } else {
+            let failure = Failure {
+                kind: crate::inbound::Kind::Fails,
+                group_id: None,
+                reason: crate::inbound::RETRIES_EXHAUSTED.into(),
+            };
+            assert!(Node::fail_entry(&w.node, &entries[0], &failure));
+        }
+        let failed = "SELECT COUNT(*) FROM inbox WHERE state = 'failed'";
+        assert_eq!(w.texts(failed), ["1"]);
+        assert_eq!(w.answer_to(&w.cat.client, epoch), Answer::Never, "{bare}");
+        // The record goes on, from the group's epoch at the latest.
+        assert!(w.ann_commits().await);
+        assert_eq!(w.answer_to(&w.cat.client, epoch), Answer::Never, "{bare}");
+        assert_eq!(
+            w.answer_to(&w.cat.client, epoch + 1),
+            Answer::InTurn,
+            "{bare}"
+        );
+    }
+}
+
+/// An envelope that the core never opened says nothing: whoever forges one can't
+/// make this instance forget whom it heard.
+#[tokio::test]
+async fn an_unchecked_message_forgets_nobody() {
+    let mut w = trip();
+    w.begins();
+    let epoch = w.ann.group.epoch();
+    assert!(w.ann_commits().await);
+    let from = w.ann.client.instance().mailbox_id();
+    let env = json!({"v": 0, "kind": "application", "msg_id": "m-forged",
+        "group_id": w.group, "epoch": epoch, "sender": from, "ct": "AAAA"});
+    assert!(crate::settle::fail_bare(&w.node, &env).await);
+    let failure = Failure {
+        kind: crate::inbound::Kind::Fails,
+        group_id: None,
+        reason: "x".into(),
+    };
+    let mut other = env.clone();
+    other["msg_id"] = "m-other".into();
+    w.node
+        .fail_message(&other, &failure, None, None, false)
+        .unwrap();
+    assert_eq!(w.answer_to(&w.ann.client, epoch), Answer::InTurn);
+}

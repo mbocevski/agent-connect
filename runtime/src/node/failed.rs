@@ -315,6 +315,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // A joined Welcome's group recorded out of sync (`_joined_out_of_sync`).
             self.joined_out_of_sync(t, group_id, invite_id.as_deref())?;
         } else if let Some(group) = group.as_ref().filter(|_| active) {
+            if checked {
+                t.stored(|tx| crate::last_heard::failed(tx, &group.group_id, event))?;
+            }
             let who = (msg_id, who.identity.as_str());
             self.follow_failed(t, group, labels, event, merged || behind, who)?;
         }

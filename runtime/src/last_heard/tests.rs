@@ -225,7 +225,9 @@ fn a_return_keeps_what_was_shared() {
     w.tx(|tx| returned(tx, G, Some(7), 20));
     assert_eq!(w.answer("ann", 5, 30), Answer::Never);
     assert_eq!(w.answer("ann", 6, 30), Answer::Last);
-    assert!(!w.row().unwrap().contains("mb-gone"));
+    let row: Value = serde_json::from_str(&w.row().unwrap()).unwrap();
+    let kept = ["ann", "gone"].map(|n| row["heard"].get(mailbox(n)).is_some());
+    assert_eq!(kept, [true, false]);
 }
 
 /// A record that began in a fork, one that isn't there, and a return of which
@@ -275,4 +277,91 @@ fn only_a_group_in_step_begins_at_a_start() {
         w.tx(begin_missing);
         assert_eq!(w.row(), None, "{set}");
     }
+}
+
+/// Two returns without a confirmation in between: the second begins with what
+/// the first did, whatever was heard and whoever was removed or missing in the
+/// group that nobody confirmed. Once it is confirmed, what was heard there counts.
+#[test]
+fn a_second_return_begins_with_what_the_first_did() {
+    for what in ["silent", "heard", "removed", "missing"] {
+        let w = World::new(5, &["ann", "bob"]);
+        w.tx(|tx| begin(tx, G, 5));
+        w.hears("ann", 6);
+        if what == "missing" {
+            w.removes_member("ann");
+        }
+        w.tx(|tx| returned(tx, G, Some(7), 20));
+        match what {
+            "heard" => w.hears("ann", 20),
+            "removed" => {
+                w.commit(21, "bob", &[], &["ann"]);
+                w.removes_member("ann");
+            }
+            _ => {}
+        }
+        if ["missing", "removed"].contains(&what) {
+            w.adds_member("ann");
+        }
+        w.tx(|tx| returned(tx, G, Some(7), 40));
+        for (last_sent, want) in [
+            (5, Answer::Never),
+            (6, Answer::Last),
+            (38, Answer::Last),
+            (39, Answer::InTurn),
+        ] {
+            assert_eq!(w.answer("ann", last_sent, 50), want, "{what} {last_sent}");
+        }
+    }
+    let w = World::new(5, &["ann"]);
+    w.tx(|tx| begin(tx, G, 5));
+    w.tx(|tx| returned(tx, G, Some(7), 20));
+    w.hears("ann", 20);
+    w.tx(|tx| returned(tx, G, Some(21), 40));
+    assert_eq!(w.answer("ann", 19, 50), Answer::Never);
+    assert_eq!(w.answer("ann", 20, 50), Answer::Last);
+}
+
+/// What failed for good was still sent. If nobody can say by whom or when, the
+/// record begins again, and answers only what it can vouch for.
+#[test]
+fn what_failed_counts_as_heard() {
+    let ann = json!({"mailbox_id": mailbox("ann")});
+    for (event, before, after) in [
+        (
+            json!({"type": "application", "epoch": 7, "sender": ann}),
+            6,
+            7,
+        ),
+        (json!({"type": "leave_proposed", "member": ann}), 7, 8),
+        (
+            json!({"type": "commit", "epoch": 8, "committer": ann}),
+            6,
+            7,
+        ),
+    ] {
+        let w = World::new(8, &["ann"]);
+        w.tx(|tx| begin(tx, G, 5));
+        w.tx(|tx| failed(tx, G, Some(&event)));
+        assert_eq!(w.answer("ann", before, 10), Answer::Never, "{event}");
+        assert_eq!(w.answer("ann", after, 10), Answer::InTurn, "{event}");
+    }
+    for event in [
+        None,
+        Some(json!({"type": "application", "sender": ann})),
+        Some(json!({"type": "commit", "committer": ann})),
+    ] {
+        let w = World::new(8, &["ann", "bob"]);
+        w.tx(|tx| begin(tx, G, 5));
+        w.tx(|tx| failed(tx, G, event.as_ref()));
+        assert_eq!(w.answer("ann", 9, 10), Answer::Never, "{event:?}");
+        w.hears("bob", 8);
+        assert_eq!(w.answer("ann", 7, 10), Answer::Never, "{event:?}");
+        assert_eq!(w.answer("ann", 8, 10), Answer::InTurn, "{event:?}");
+    }
+    let w = World::new(8, &["ann"]);
+    w.tx(|tx| begin(tx, G, 5));
+    let before = w.row();
+    w.tx(|tx| failed(tx, G, Some(&json!({"type": "removed"}))));
+    assert_eq!(w.row(), before);
 }

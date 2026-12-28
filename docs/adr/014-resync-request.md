@@ -546,7 +546,12 @@ An instance that itself came back by re-sync missed some epochs. It keeps what i
 heard up to its last confirmed epoch, and drops what came after: that may be from
 a fork. For a `last_sent` before the end of the gap it answers last, and not
 never: if everybody in a group has come back once, nobody else could let the next
-one in.
+one in. If the group it came back to is never confirmed, the next return begins
+with the same record again.
+
+The record holds only what reached this instance. If the relay withholds a device's
+messages from it, an old copy of that device can look current here. What protects
+then is that the copy needs a key of the leaf that the group holds now.
 
 **Who goes first.** Among the instances online, the one with the lowest leaf
 index commits at once if it may, and each other one after a random 30 to 120

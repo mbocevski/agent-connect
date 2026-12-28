@@ -17,6 +17,9 @@
 //!   another member stays. What came after that may be from a fork, whose
 //!   numbers can be higher than any of the real group, and goes.
 //!
+//! It holds only what reached this instance. A message that the relay withholds,
+//! or that is given up before the core has opened it, isn't known here.
+//!
 //! The state is one `kv` row per group, written in the transaction of the
 //! message or commit that changes it: at most once for each instance and
 //! epoch. A row that doesn't read is dropped, with a log line, and the record
@@ -51,6 +54,18 @@ struct Record {
     #[serde(default)]
     missed_to: u64,
     /// By mailbox id.
+    heard: BTreeMap<String, Heard>,
+    /// What a return began with. It can lead into a group that is never
+    /// confirmed, and then the next return begins with this again, whatever
+    /// was heard and who was removed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Shared>,
+}
+
+/// What was heard up to an epoch that this instance shared with others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Shared {
+    epoch: u64,
     heard: BTreeMap<String, Heard>,
 }
 
@@ -142,12 +157,25 @@ pub fn returned(
         ..Record::default()
     });
     // Nothing is shared for sure if it isn't known up to where.
-    let real = |e: &u64| shared.is_some_and(|shared| *e <= shared);
+    let known = match record.before.take() {
+        Some(before) if shared == Some(before.epoch) => before.heard,
+        _ => {
+            let real = |e: &u64| shared.is_some_and(|shared| *e <= shared);
+            let mut heard = std::mem::take(&mut record.heard);
+            heard.retain(|_, heard| {
+                heard.at = heard.at.filter(real);
+                heard.added = heard.added.filter(real);
+                heard.at.is_some() || heard.added.is_some()
+            });
+            heard
+        }
+    };
+    record.heard.clone_from(&known);
     let there = mailboxes(tx, group_id)?;
-    record.heard.retain(|mailbox, heard| {
-        heard.at = heard.at.filter(real);
-        heard.added = heard.added.filter(real);
-        there.contains(mailbox) && (heard.at.is_some() || heard.added.is_some())
+    record.heard.retain(|mailbox, _| there.contains(mailbox));
+    record.before = shared.map(|epoch| Shared {
+        epoch,
+        heard: known,
     });
     record.missed_to = missed_to;
     record.since = record.since.min(shared.unwrap_or(missed_to));
@@ -245,6 +273,30 @@ pub fn heard(
 pub fn proposed(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), StorageError> {
     let epoch = epoch_of(tx, group_id)?;
     heard(tx, group_id, mailbox, epoch)
+}
+
+/// The message that the core made `event` of failed for good, and what followed
+/// from it was rolled back. That it was sent still counts. Without the event
+/// nobody knows by whom or when, so the record begins again.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn failed(tx: &mut dyn Tx, group_id: &str, event: Option<&Value>) -> Result<(), StorageError> {
+    let Some(event) = event else {
+        return forget(tx, group_id);
+    };
+    let who = |field: &str| event.get(field).map_or("", |m| text(m, "mailbox_id"));
+    match (
+        text(event, "type"),
+        event.get("epoch").and_then(Value::as_u64),
+    ) {
+        ("application", Some(epoch)) => heard(tx, group_id, who("sender"), epoch),
+        ("leave_proposed", _) => proposed(tx, group_id, who("member")),
+        ("commit", Some(_)) => after_commit(tx, group_id, event),
+        ("application" | "commit", None) => forget(tx, group_id),
+        _ => Ok(()),
+    }
 }
 
 /// The mailboxes of the group's members.
