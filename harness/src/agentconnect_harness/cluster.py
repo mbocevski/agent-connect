@@ -554,6 +554,7 @@ class Cluster:
         drive_api_clock: bool = False,
         identity_of: Node | None = None,
         separate_user: bool = False,
+        asks_for_a_way_back: bool = False,
         **settings: Any,
     ) -> Node:
         """A started node with no host around it. ``separate_user``: in the separate-OS-user
@@ -610,6 +611,7 @@ class Cluster:
             api_tcp_port=api_tcp_port,
             drive_api_clock=drive_api_clock,
             separate_user=separate_user,
+            asks_for_a_way_back=asks_for_a_way_back,
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,

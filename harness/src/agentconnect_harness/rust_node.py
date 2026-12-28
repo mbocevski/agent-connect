@@ -279,6 +279,9 @@ class RustNode:
     #: agents under a UID that isn't this process's, in its own group, and a
     #: config file the host vouches is root's, as standing rules need.
     separate_user: bool = False
+    #: Have it ask a group it fell behind in for a way back, as no release
+    #: does yet (ADR-014). It joins no group before that.
+    asks_for_a_way_back: bool = False
 
     def __post_init__(self) -> None:
         if self.python_adapter:
@@ -333,6 +336,8 @@ class RustNode:
             now_secs=self.clock.now().timestamp() + self.ahead,
             relay_rest_url=self.rest_url,
         )
+        if self.asks_for_a_way_back:
+            self.native._enable_resync_for_testing()
         if self.drive_api_clock:
             self.native._set_api_clock_for_testing(SystemClock().now().timestamp())
             self.api_clock = ApiClock(self.native)
