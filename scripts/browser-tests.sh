@@ -7,16 +7,17 @@
 # side, each engine's tests one after the other.
 #
 # Needs the wasm32-unknown-unknown target, wasm-bindgen (the same version as
-# the crate in Cargo.lock) and the `browser` dependency group (uv installs
-# it). Playwright downloads the browser build its pinned version names from
-# its own CDN over HTTPS into its cache (~/.cache/ms-playwright), not into
-# the repository.
+# the crate in Cargo.lock), wasm-opt (binaryen), Node and npm, and the
+# `browser` dependency group (uv installs it). Playwright downloads the browser
+# build its pinned version names from its own CDN over HTTPS into its cache
+# (~/.cache/ms-playwright), not into the repository.
 set -eu
 
 target=wasm32-unknown-unknown
 out="${CARGO_TARGET_DIR:-target}"
 web="$out/runtime-wasm/web-testing"
 shipped="$out/runtime-wasm/web-shipped"
+page="$out/runtime-wasm/packaged-page"
 
 cargo build --locked -p agentconnect-runtime-wasm --target "$target"
 rm -rf "$shipped"
@@ -24,9 +25,14 @@ wasm-bindgen --target web --out-dir "$shipped" "$out/$target/debug/agentconnect_
 cargo build --locked -p agentconnect-runtime-wasm --target "$target" --features testing
 rm -rf "$web"
 wasm-bindgen --target web --out-dir "$web" "$out/$target/debug/agentconnect_runtime_wasm.wasm"
+# The example page over the browser package, which is optimised and packed as a
+# release has it, built by a bundler (test_example.py).
+scripts/web.sh
+scripts/packaged-page.sh sdk/web/example "$page"
 uv run --frozen --all-packages --group browser playwright install chromium firefox webkit
 # The browsers' profiles, and with them the members' databases, are in RAM: a
 # first opening flushes often, which takes many seconds on a busy disk.
-AC_WASM_WEB="$(realpath "$web")" AC_WASM_SHIPPED="$(realpath "$shipped")" scripts/ram-tmp.sh \
+AC_WASM_WEB="$(realpath "$web")" AC_WASM_SHIPPED="$(realpath "$shipped")" \
+	AC_PACKAGED_PAGE="$(realpath "$page/dist")" scripts/ram-tmp.sh \
 	uv run --frozen --all-packages --group browser \
 	pytest -q -n 3 --dist loadgroup harness/browser/tests "$@"
