@@ -515,6 +515,12 @@ def test_the_dry_run_packs_and_never_publishes() -> None:
     assert "if: needs.version" not in dist  # runs on the dry run too
 
 
+def test_only_scripts_the_guard_reads_run_the_web_package() -> None:
+    """test_wheel_build_guard.py reads what `build` and `check` run, not the other tests."""
+    web = (REPO / "scripts" / "web.sh").read_text(encoding="utf-8")
+    assert re.findall(r"^npm run (?:--silent )?(\S+)$", web, re.MULTILINE) == ["build", "check"]
+
+
 def test_what_is_packed_was_built_in_the_same_job() -> None:
     steps = _job("npm-dist").split("\n      - ")
     plan = next(i for i, s in enumerate(steps) if "npm-dist --plan" in s)

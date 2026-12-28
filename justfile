@@ -358,6 +358,7 @@ wasm: build-relay-dev
 web:
     rustup target add wasm32-unknown-unknown
     scripts/web.sh
+    npm --prefix sdk/web test
 
 # The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm in
 # headless Chromium against the harness relay (scripts/browser-tests.sh; needs

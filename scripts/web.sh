@@ -24,4 +24,4 @@ wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sig
 cd sdk/web
 npm ci --ignore-scripts --no-audit --no-fund
 npm run --silent build
-npm run --silent test
+npm run --silent check

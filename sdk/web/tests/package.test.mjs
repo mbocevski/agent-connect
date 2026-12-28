@@ -50,8 +50,21 @@ test("an application can import the package and its worker, nothing else", () =>
   // member's keys.
   assert.deepEqual(Object.keys(manifest.exports), [".", "./worker"]);
   assert.ok(!JSON.stringify(manifest.exports).includes("wasm"));
-  assert.ok(!/["'][^"']*\/wasm\//.test(text("dist/index.js")), "index.js loads the bindings");
-  assert.ok(!/["'][^"']*\/wasm\//.test(text("dist/index.d.ts")), "index.d.ts shows the bindings");
+});
+
+// The names that an application gets from each of the two.
+const NAMES = { "dist/index.js": [], "dist/worker.js": [] };
+
+for (const [file, names] of Object.entries(NAMES)) {
+  test(`${file} exports the listed names and no others`, async () => {
+    assert.deepEqual(Object.keys(await import(`${root}/${file}`)).sort(), names);
+  });
+}
+
+test("the types that an application sees show nothing of the bindings", () => {
+  for (const file of ["dist/index.d.ts", "dist/worker.d.ts"]) {
+    assert.doesNotMatch(text(file), /["'][^"']*\/wasm\//, file);
+  }
 });
 
 test("it is private and depends on nothing at run time", () => {
