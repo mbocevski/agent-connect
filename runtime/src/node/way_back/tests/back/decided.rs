@@ -454,9 +454,10 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 22] = [
+const KEYS_KEPT: [&str; 23] = [
     "before-return",
     "card_held",
+    "changes-unseen",
     "close_pending",
     "departed_roles",
     "group_creator",
