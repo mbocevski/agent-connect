@@ -101,6 +101,7 @@ HELD: dict[str, Any] = {
     "created_at": "int",
     "expires_at": "int",
     "clock_unsure?": "bool",
+    "group_ended?": "bool",
     "reason?": "str",
 }
 # The runtime's listing (`GET /v0/listing`, `listing status`).

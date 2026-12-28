@@ -1719,13 +1719,13 @@ mod tests {
         }
     }
 
-    /// A removal ends the group on the node (`gone`), and its held items
-    /// go in the removal's transaction (`_drop_group_holds`): each is
-    /// audited `dropped`, and the agent's own held send fails with
-    /// `group_gone`. Another group's held items stay held. A removal that
-    /// rolls back drops none of them.
+    /// A removal ends the group on the node (`gone`), and the agent's own
+    /// held send fails with `group_gone` in the removal's transaction
+    /// (`_drop_group_holds`), audited `dropped`. A received message stays
+    /// held, for the human to decide, and so do another group's held items. A
+    /// removal that rolls back drops nothing.
     #[tokio::test]
-    async fn a_removal_drops_the_groups_held_items_in_its_transaction() {
+    async fn a_removal_drops_the_groups_own_held_sends_in_its_transaction() {
         const OTHER: &str = "b3RoZXIgZ3JvdXAgaWQ";
         let (_dir, node, group) = node();
         let delivery = Json::from(&json!({
@@ -1797,7 +1797,7 @@ mod tests {
         assert_eq!(dropped(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
         assert_eq!(gone(&node), Vec::<Vec<SqlValue>>::new(), "rolled back");
         remove("m-2", false).unwrap();
-        assert_eq!(dropped(&node), [[text("m-in")], [text("m-out")]]);
+        assert_eq!(dropped(&node), [[text("m-out")]]);
         assert_eq!(gone(&node), [[text("m-out"), text("group_gone")]]);
         assert_eq!(
             query(&node, "SELECT status FROM groups"),
@@ -1805,8 +1805,14 @@ mod tests {
         );
         assert_eq!(
             query(&node, "SELECT group_id, msg_id, status FROM held"),
-            [[text(OTHER), text("m-elsewhere"), text("pending")]],
-            "another group's hold stays held"
+            [
+                [text(&group), text("m-in"), text("pending")],
+                [text(OTHER), text("m-elsewhere"), text("pending")]
+            ],
+        );
+        assert_eq!(
+            query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-in'"),
+            [[text("held")]]
         );
     }
 

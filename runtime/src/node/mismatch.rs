@@ -175,7 +175,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// `409 mismatch_in_progress` while another is under way for the group;
-    /// `404 not_found` for a group that isn't active; `501 not_ported` for
+    /// `404 not_found` for a group this node doesn't know, or left by this
+    /// action before; `501 not_ported` for
     /// a seam; `500 internal` for a failure, with nothing changed. Once the
     /// mismatch is recorded the action answers `"left"`.
     pub(super) async fn mismatch_action(
@@ -198,6 +199,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     crate::sas::run::mismatch(human, h, runs, group_id, run)
                 })
                 .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
+                let over = t
+                    .stored(|tx| crate::store::groups::get(tx, group_id))
+                    .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?
+                    .is_some_and(|g| {
+                        g.status != "active"
+                            && g.out_of_sync_reason.as_deref() != Some("sas_mismatch")
+                    });
+                if over {
+                    // There is nothing to leave, but messages from it may
+                    // still wait. After a mismatch that was reported, none do.
+                    groups::MismatchHost::drop_waiting(&host, group_id)?;
+                    return Ok(None);
+                }
                 ended(run_to_end(groups::record_mismatch(
                     human, &host, group_id, run,
                 )))

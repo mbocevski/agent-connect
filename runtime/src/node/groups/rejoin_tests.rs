@@ -164,8 +164,8 @@ fn an_introduction_from_before_a_rejoin_no_longer_counts() {
     assert_eq!(found(), 0, "and not after");
 }
 
-/// What was held for the old membership is dropped with it, and the human is
-/// told: deleting the rows alone would drop it unseen.
+/// The agent's own send held in the old membership is dropped with it, and
+/// that is told: deleting the row alone would drop it unseen.
 #[test]
 fn a_rejoin_tells_what_it_drops_from_the_held() {
     let (_dir, node, group) = node();
@@ -186,6 +186,37 @@ fn a_rejoin_tells_what_it_drops_from_the_held() {
         &[],
     );
     assert_eq!(told, [json!([1])]);
+}
+
+/// A received message that the human still has to decide on stays held over a
+/// rejoin, with its content.
+#[test]
+fn a_rejoin_keeps_what_the_human_has_to_decide() {
+    let (_dir, node, group) = node();
+    set_up(
+        &node,
+        &json!([
+            [
+                "INSERT INTO inbox (sender, msg_id, group_id, delivery, state, received_at) \
+                 VALUES ('mb-before', 'm-in', ?, '{}', 'held', 0)",
+                [group]
+            ],
+            [
+                "INSERT INTO held (hold_id, group_id, direction, sender, msg_id, kind, size, \
+                 inbox_seq, created_at, expires_at) \
+                 SELECT 'held-in', ?, 'in', 'ac:v0:peer-before', 'm-in', 'a2a.message', 1, \
+                 seq, 0, 9999999999 FROM inbox WHERE msg_id = 'm-in'",
+                [group]
+            ]
+        ]),
+    );
+    rejoin(&node, &group, "Again", "", "");
+    let kept = rows(
+        &node,
+        "SELECT h.status, i.state, i.delivery FROM held h JOIN inbox i ON i.seq = h.inbox_seq",
+        &[],
+    );
+    assert_eq!(kept, [json!(["pending", "held", "{}"])]);
 }
 
 /// A succession commit queued in the old membership fails with it, and the

@@ -324,10 +324,11 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
     Ok(())
 }
 
-/// Forget a group's members, cards, safety settings, held messages,
+/// Forget a group's members, cards, safety settings, held messages but for
+/// the received ones that wait for the human or that they approved,
 /// succession votes, join approvals, ended invites ([`ENDED_INVITES`]) with
 /// their join requests, this instance's finished joins of it and per-group
-/// keys ([`GROUP_KEYS`]); its held inbox rows are dropped
+/// keys ([`GROUP_KEYS`]); its other held inbox rows are dropped
 /// (`delete_group_data`). An open or revoking invite stays until it is
 /// revoked at the relay, which forgets its secret
 /// ([`forget_ended_invite`]). Audit rows, transcript entries and the ended
@@ -353,10 +354,16 @@ pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> 
         }
         tx.execute(
             "UPDATE inbox SET state = 'dropped', delivery = NULL \
-         WHERE group_id = ? AND state = 'held'",
+         WHERE group_id = ?1 AND state = 'held' AND seq NOT IN \
+         (SELECT inbox_seq FROM held WHERE group_id = ?1 AND direction = 'in' \
+         AND status = 'pending' AND inbox_seq IS NOT NULL)",
             &[t(group_id)],
         )?;
-        tx.execute("DELETE FROM held WHERE group_id = ?", &[t(group_id)])?;
+        tx.execute(
+            "DELETE FROM held WHERE group_id = ? AND NOT (direction = 'in' \
+         AND status IN ('pending', 'approved') AND inbox_seq IS NOT NULL)",
+            &[t(group_id)],
+        )?;
         tx.execute(
             "DELETE FROM approvals WHERE group_id = ? \
          AND request_id NOT IN (SELECT request_id FROM auto_connections)",
@@ -426,6 +433,13 @@ pub fn forget_ended_invite(tx: &mut dyn Tx, invite_id: &str) -> Result<(), Stora
 pub fn delete(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         delete_data(tx, group_id)?;
+        // With no row of the group, nothing says what its messages were.
+        tx.execute(
+            "UPDATE inbox SET state = 'dropped', delivery = NULL \
+         WHERE group_id = ? AND state = 'held'",
+            &[t(group_id)],
+        )?;
+        tx.execute("DELETE FROM held WHERE group_id = ?", &[t(group_id)])?;
         delete_keys(tx, group_id, &REJOIN_KEYS)?;
         tx.execute("DELETE FROM groups WHERE group_id = ?", &[t(group_id)])
             .map(drop)

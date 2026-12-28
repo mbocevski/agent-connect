@@ -776,9 +776,10 @@ A decided or expired hold is kept 7 days, then deleted; the audit log
 keeps its record for `policy.audit_retention_days`. So are decided join
 requests once their invite is no longer open, unless a connection a rule
 made still names one, and the record of this daemon's own sends. When the
-daemon leaves a group or is removed from it, the group's held messages and
-join requests go at once. Nothing waiting for you is ever deleted this
-way.
+daemon leaves a group or is removed from it, the group's join requests go at
+once, and so do your agent's own held sends to it. Received messages held for
+you stay ([When the group ends](#when-the-group-ends)). Nothing waiting for you
+is ever deleted this way.
 
 ### Messages of a device that is gone
 
@@ -807,6 +808,38 @@ from the messages that wait for `require_approval` and take no place from them.
 Control messages and Agent Cards of such a device are dropped without asking you.
 More are dropped, and `held_dropped` (`count`, `reason`) says how many.
 
+### When the group ends
+
+When the daemon leaves a group or is removed from it, you still decide on the
+messages that wait for you, whoever ended it.
+
+- **A message that is held** stays held, until the time it had.
+- **A message that waited for the group to be verified** (`require_verified`)
+  becomes a held message, with a `message_held` event and
+  `approval_ttl_secs` from then on. The limits and the `reason` are those for a
+  device that is gone.
+- **Your list** marks both: `group_ended: true` in the API, and a line in
+  `agentconnect approvals`.
+- **If you approve one,** your agent gets it, marked as from a sender that isn't
+  verified. It can't answer in the group.
+- **An approval is refused** if you block the sender (`blocked`), or if a
+  standing rule's connection that the message came over was ended
+  (`connection_ended`). The message stays until you reject it or its time is
+  over. What came over a connection that was still being ended is dropped with
+  the group.
+- **If you join the group again,** the messages stay held, and the group's rules
+  as they are then decide what your agent gets.
+
+After you report that short codes differ, before the end or after it, nothing
+from the group can be approved: its held messages are dropped, and so is what
+your agent hasn't taken yet
+([groups.md](groups.md#after-a-short-code-mismatch)).
+
+In a group that asked for neither, a message that your agent hasn't taken yet
+goes to it as before.
+
+### How long a message is held
+
 A held message waits `approval_ttl_secs` (default one hour; for a clock that was
 wrong, see [When the clock jumps](#when-the-clock-jumps)). After that it
 is dropped without telling the sender, and the daemon raises
@@ -824,8 +857,8 @@ reading, approving or rejecting it answers `409 set_aside`. Any other failure,
 a bug included, never sets a hold aside: the hold stays pending and is tried
 again on the next pass. Each hold is decided once, however many
 callers race to expire, approve or reject it. When the group ends (you
-leave or are removed), its held messages are dropped, and each of your
-agent's held sends fails with `send_failed` code `group_gone`.
+leave or are removed), each of your agent's held sends fails with `send_failed`
+code `group_gone`.
 
 **A peer's task is decided on its first update.** A task's status and
 artifact updates from a peer aren't held one by one. The first update of
