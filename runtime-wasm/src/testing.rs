@@ -283,6 +283,15 @@ impl agentconnect_core::VfsFiles for Kept {
     }
 }
 
+/// The settings a test may give: the shipped module's, and what the harness
+/// sets for its relay behind a proxy and to shorten a scenario's waits.
+const HARNESS: crate::node::Settable = &[
+    ("relay", Some(&["url", "host"])),
+    ("daemon", Some(&["display_name", "event_retention_days"])),
+    ("policy", None),
+    ("groups", None),
+];
+
 /// A member of a test: its node, opened by a host of its own on Node's
 /// memory VFS, and the handles that came with it, each to be taken once.
 #[wasm_bindgen]
@@ -347,9 +356,13 @@ impl TestMember {
     /// Why the host doesn't open its node, asking for the human's handle, a
     /// second time.
     pub async fn again(&self) -> Result<String, JsError> {
+        // Settings it would take: they are looked at first.
+        let settings = r#"{"relay": {"url": "ws://127.0.0.1:1"}}"#;
+        let settings: Map<String, Value> =
+            serde_json::from_str(settings).map_err(|e| JsError::new(&e.to_string()))?;
         match self
             .host
-            .open_node(crate::storage::MEMORY_VFS, &Empty, &Map::new(), true)
+            .open_node(crate::storage::MEMORY_VFS, &Empty, &settings, true)
             .await
         {
             Ok(_) => Err(JsError::new("opened twice")),
@@ -500,7 +513,7 @@ impl TestMember {
             ..Options::default()
         };
         let opened = host
-            .open_node_with(vfs, files, &settings, human, options)
+            .open_node_with(vfs, files, (&settings, HARNESS), human, options)
             .await?;
         let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
         Ok(Self {
@@ -1034,7 +1047,9 @@ pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String,
         })
         .await?
     } else {
-        let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+        let opfs = crate::storage::OpfsStorage::install(TESTS)
+            .await
+            .map_err(js)?;
         let files = &opfs.files;
         let out = with_broken_randomness(async {
             host.data_dir(crate::storage::OPFS_VFS, files).await.err()
@@ -1054,6 +1069,10 @@ fn step(export: &str, what: &str) {
     web_sys::console::log_1(&format!("{export}: {what} (at {now} ms)").into());
 }
 
+/// The directory and the lock of the tests' files on OPFS: every test member
+/// has the same.
+const TESTS: &str = "tests";
+
 /// The marker written into both databases, as text and in a group's name.
 const MARKER: &str = "PLAINTEXT-MARKER-browser-storage";
 
@@ -1069,7 +1088,9 @@ pub async fn opfs_member(name: String) -> Result<String, JsError> {
     use crate::storage::OPFS_VFS;
 
     step("opfsMember", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     step("opfsMember", "the SAH pool is installed");
     let (keys, instance) = member_keys(&name, false).await?;
@@ -1113,7 +1134,9 @@ pub async fn opfs_reopen(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
     step("opfsReopen", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     step("opfsReopen", "the SAH pool is installed");
     let (keys, _) = member_keys(&name, false).await?;
@@ -1154,7 +1177,9 @@ fn snapshot(
 #[wasm_bindgen(js_name = opfsWrongKey)]
 pub async fn opfs_wrong_key(other: String) -> Result<String, JsError> {
     step("opfsWrongKey", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     step("opfsWrongKey", "the SAH pool is installed");
     let (keys, _) = member_keys(&other, false).await?;
@@ -1188,7 +1213,9 @@ pub async fn opfs_newer(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
     step("opfsNewer", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     step("opfsNewer", "the SAH pool is installed");
     let (keys, _) = member_keys(&name, false).await?;
@@ -1239,7 +1266,9 @@ pub async fn opfs_fixture(
     use crate::storage::{DAEMON_DB, MLS_DB};
 
     step("opfsFixture", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     step("opfsFixture", "the SAH pool is installed");
     for (file, bytes) in [(DAEMON_DB, &daemon), (MLS_DB, &mls)] {
@@ -1292,7 +1321,9 @@ pub fn mls_store_migrates() -> Result<String, JsError> {
 pub async fn opfs_journal_left(name: String) -> Result<String, JsError> {
     use sqlite_wasm_rs::vfs::transfer::DbTransfer as _;
 
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let host = BrowserHost::new(keys);
@@ -1333,7 +1364,9 @@ pub async fn opfs_lost(name: String, other: String) -> Result<String, JsError> {
     use crate::storage::{DAEMON_DB, OPFS_VFS};
 
     step("opfsLost", "installing the SAH pool");
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let host = BrowserHost::new(Arc::clone(&keys));
@@ -1382,7 +1415,9 @@ pub async fn opfs_lost(name: String, other: String) -> Result<String, JsError> {
 pub async fn opfs_trap(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::Storage as _;
 
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let dir = BrowserHost::new(keys)
@@ -1420,7 +1455,9 @@ pub async fn opfs_trap(name: String) -> Result<String, JsError> {
 pub async fn opfs_check(name: String) -> Result<String, JsError> {
     use agentconnect_runtime::platform::{SqlValue, Storage as _};
 
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let dir = BrowserHost::new(keys)
@@ -1460,7 +1497,9 @@ pub async fn opfs_check(name: String) -> Result<String, JsError> {
 /// since the pool won't export a database with a hot journal beside it.
 #[wasm_bindgen(js_name = opfsOtherKey)]
 pub async fn opfs_other_key(other: String) -> Result<String, JsError> {
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&other, false).await?;
     // A database key of its own: without one, the files are lost state.
@@ -1486,7 +1525,9 @@ pub async fn opfs_other_key(other: String) -> Result<String, JsError> {
 /// it: the call never returns. `opfsHold: holding` is logged once it holds.
 #[wasm_bindgen(js_name = opfsHold)]
 pub async fn opfs_hold(name: String) -> Result<String, JsError> {
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let (keys, _) = member_keys(&name, false).await?;
     let dir = BrowserHost::new(keys)
         .data_dir(crate::storage::OPFS_VFS, &opfs.files)
@@ -1563,7 +1604,9 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
 
     use crate::storage::OPFS_VFS;
 
-    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let opfs = crate::storage::OpfsStorage::install(TESTS)
+        .await
+        .map_err(js)?;
     let files = &opfs.files;
     let (keys, _) = member_keys(&name, false).await?;
     let host = BrowserHost::new(keys);

@@ -1,6 +1,7 @@
 """The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm
 in headless Chromium, Firefox and WebKit, against the harness relay. `just test-browser` builds
-the module for the web (`AC_WASM_WEB` names the directory) and installs the
+the module for the web (`AC_WASM_WEB` names the directory, and
+`AC_WASM_SHIPPED` that of the module without the test exports) and installs the
 browser; it needs the `browser` dependency group, so `just test` never
 collects these (they are outside its test paths).
 
@@ -312,9 +313,30 @@ const overflow = (inTask) => {
 };
 // The person's function is served on the person's port, and nowhere else.
 const { memberHuman, ...rest } = wasm;
-wasm.moduleOnEnd(serve({ ...rest, overflow }, globalThis, { memberHuman }));
+wasm.onEnd(serve({ ...rest, overflow }, globalThis, { memberHuman }));
 """
 )
+
+
+# A worker as an application has it: the shipped module and scripts alone.
+SHIPPED = """
+import init, * as wasm from "./agentconnect_runtime_wasm.js";
+import { run } from "./calls.js";
+await init();
+run(wasm);
+"""
+
+# The shipped module in another kind of worker: what it says to `openMember`.
+ELSEWHERE = """
+import init, { openMember } from "./agentconnect_runtime_wasm.js";
+const said = async () => {
+  await init();
+  const opening = openMember("main", "{}", false);
+  return opening.then(() => "opened", (e) => [e.message, e.why]);
+};
+self.onconnect = async ({ ports: [port] }) => port.postMessage(await said());
+self.onmessage = async ({ ports: [port] }) => port.postMessage(await said());
+"""
 
 
 class _Quiet(SimpleHTTPRequestHandler):
@@ -330,9 +352,9 @@ class _Quiet(SimpleHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """The page and the module, served from 127.0.0.1."""
-    bindings = os.environ.get("AC_WASM_WEB")
-    if not bindings:
-        pytest.fail("AC_WASM_WEB is unset: run these through `just test-browser`")
+    bindings, shipped = os.environ.get("AC_WASM_WEB"), os.environ.get("AC_WASM_SHIPPED")
+    if not bindings or not shipped:
+        pytest.fail("AC_WASM_WEB or AC_WASM_SHIPPED is unset: run `just test-browser`")
     root = tmp_path_factory.mktemp("site")
     shutil.copytree(bindings, root, dirs_exist_ok=True)
     (root / "index.html").write_text(PAGE)
@@ -340,6 +362,11 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     (root / "member.js").write_text(MEMBER)
     for script in ("supervisor.js", "worker.js"):
         shutil.copy(REPO / "runtime-wasm" / "js" / script, root)
+    shutil.copytree(shipped, root / "shipped")
+    (root / "shipped" / "member.js").write_text(SHIPPED)
+    (root / "shipped" / "elsewhere.js").write_text(ELSEWHERE)
+    for script in ("calls.js", "worker.js"):
+        shutil.copy(REPO / "runtime-wasm" / "js" / script, root / "shipped")
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -445,12 +472,6 @@ async def reload(page: Page) -> None:
 
 async def call(page: Page, name: str, *args: object) -> Any:
     return await page.evaluate("([name, args]) => window.call(name, ...args)", [name, list(args)])
-
-
-async def test_a_member_creates_a_group_in_the_browser(page: Page) -> None:
-    group = await call(page, "createGroup", "Smoke", "the browser build")
-    assert (group["epoch"], group["members"]) == (0, 1)
-    assert group["owner"].startswith("ac:v0:")
 
 
 async def test_the_relay_link_runs_over_the_browsers_websocket(
@@ -1148,6 +1169,268 @@ async def texts(member: Member, count: int) -> list[str]:
     return got
 
 
+# -- the shipped module ---------------------------------------------------------
+
+STORED = """async () => {
+  const files = [];
+  for await (const [name] of (await navigator.storage.getDirectory()).entries()) files.push(name);
+  return [(await indexedDB.databases()).map((d) => d.name).sort(), files.sort()];
+}"""
+
+
+class Shipped:
+    """A member of the shipped module, in the shipped supervisor's worker, as an
+    application runs it: by the names of its calls, with the person's handle."""
+
+    def __init__(self, page: Page, relay: RelayProcess, name: str) -> None:
+        self.page, self.name, self.starts = page, name, 0
+        self.settings = {"relay": {"url": relay.ws_url}, "daemon": {"display_name": name}}
+
+    async def open(self) -> None:
+        await self.begin()
+        await self.running()
+
+    async def begin(self) -> None:
+        await self.page.evaluate(
+            """async ([name, settings]) => {
+              const { Supervisor } = await import("./supervisor.js");
+              const it = { told: [], people: [], identities: [] };
+              (window.shipped ??= {})[name] = it;
+              it.member = new Supervisor({
+                start: () => new Worker("./shipped/member.js", { type: "module" }),
+                open: async (call) => it.identities.push(await call("open", name, settings, true)),
+                human: (handle) => it.people.push(handle),
+                tell: (state) => it.told.push(state),
+              });
+            }""",
+            [self.name, self.settings],
+        )
+
+    async def waits(self, line: int = 1) -> None:
+        """Until ``line`` workers wait for the lock that another one or the page has."""
+        async with asyncio.timeout(30):
+            while line != await self.page.evaluate(  # noqa: ASYNC110 - the browser tells nobody
+                """async (name) => (await navigator.locks.query()).pending
+                  .filter((l) => l.name === `agentconnect-storage-${name}`).length""",
+                self.name,
+            ):
+                await asyncio.sleep(0.01)
+
+    async def running(self) -> None:
+        self.starts += 1
+        await self.page.wait_for_function(
+            """([name, n]) =>
+              window.shipped[name].told.filter((t) => t.state === "running").length === n""",
+            arg=[self.name, self.starts],
+        )
+        await self.until("status", (), lambda s: s["relay"]["connected"])
+
+    async def ask(self, call: str, *args: object, person: bool = False) -> tuple[int, Any]:
+        said = await self.page.evaluate(
+            """([name, person, call, args]) => {
+              const it = window.shipped[name];
+              return (person ? it.people.at(-1) : it.member).call(call, ...args);
+            }""",
+            [self.name, person, call, list(args)],
+        )
+        return said["status"], said["body"]
+
+    async def until(self, call: str, args: tuple[object, ...], found: Callable[[Any], Any]) -> Any:
+        async with asyncio.timeout(30):
+            while True:
+                status, said = await self.ask(call, *args)
+                assert status == 200, said
+                if it := found(said):
+                    return it
+                await asyncio.sleep(0.05)
+
+    async def text(self) -> str:
+        """The text of the next message, acknowledged."""
+        batch = await self.until("deliveries", (1,), lambda b: b["deliveries"] and b)
+        ids = [d["delivery_id"] for d in batch["deliveries"]]
+        assert (await self.ask("acknowledge", batch["lease"], ids))[0] == 200
+        return " ".join(re.findall(r"text \d+", json.dumps(batch["deliveries"])))
+
+
+@pytest.mark.timeout(240)
+async def test_the_shipped_module_runs_a_member(page: Page, listed_relay: RelayProcess) -> None:
+    """It joins, sends, receives, goes on in a new worker and stops, asked by the
+    shipped scripts. The person's calls go through the person's port only."""
+    other, main = Member(page, listed_relay, "other"), Shipped(page, listed_relay, "main")
+    await other.open()
+    group = (await other.done("POST", "/v0/groups", {"name": "Kept"}))["group_id"]
+    messages = f"/v0/groups/{group}/messages"
+    url = (await other.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await main.open()
+    assert (await main.ask("accept", url))[0] < 300
+    await other.done("POST", f"/v0/approvals/{await join_request(other)}/approve", {})
+    await main.until(
+        "groups", (), lambda got: [g for g in got["groups"] if g["status"] == "active"]
+    )
+
+    await other.done("POST", messages, {"text": "text 1"})
+    assert await main.text() == "text 1"
+    assert (await main.ask("send", group, "text 2"))[0] < 300
+    assert await texts(other, 1) == ["text 2"]
+
+    # What the person is told, and nothing of the person's for the agent.
+    assert (await main.ask("events", 0, person=True))[0] == 200
+    said = await page.evaluate(
+        "(group) => window.shipped.main.member.call('stay', group).catch((e) => e.message)", group
+    )
+    assert said == "no such call"
+
+    # Another worker opens the same member, with what it had.
+    await other.done("POST", messages, {"text": "text 3"})
+    await main.until("deliveries", (1,), lambda b: b["deliveries"])
+    await page.evaluate("() => window.shipped.main.member.restart()")
+    await main.running()
+    first, second = await page.evaluate("() => window.shipped.main.identities")
+    assert first == second
+    assert await main.text() == "text 3"
+
+    # Another member of the same origin, at the same time.
+    more = Shipped(page, listed_relay, "more")
+    await more.open()
+    assert await page.evaluate("() => window.shipped.more.identities[0]") != first
+    assert (await more.ask("groups"))[1]["groups"] == []
+
+    # Stopped tidily, its files are free at once: nobody has its lock.
+    held = "async () => (await navigator.locks.query()).held.map((l) => l.name).sort()"
+    names = ["agentconnect-storage-main", "agentconnect-storage-more"]
+    assert await page.evaluate(held) == names
+    await page.evaluate("() => window.shipped.main.member.call('stop')")
+    assert await page.evaluate(held) == names[1:]
+    assert await main.ask("groups") == (
+        503,
+        {"code": "not_running", "message": "the member isn't open"},
+    )
+
+
+async def another_tab(page: Page) -> Page:
+    tab = await page.context.new_page()
+    await tab.goto(page.url)
+    await tab.wait_for_function("() => window.ready")
+    return tab
+
+
+@pytest.mark.timeout(120)
+async def test_a_tab_in_line_at_the_first_start_keeps_the_members_identity(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """Two tabs start a new member at once. The one that waits reads the keys
+    once the storage is its own: it finds the identity that the first made, and
+    doesn't tell the person that the member's data is lost."""
+    first = Shipped(page, listed_relay, "main")
+    second = Shipped(await another_tab(page), listed_relay, "main")
+    await page.evaluate(
+        """() => new Promise((held) => navigator.locks.request("agentconnect-storage-main",
+          () => new Promise((free) => { window.free = free; held(); })))"""
+    )
+    await first.begin()
+    await first.waits()
+    await second.begin()
+    await second.waits(2)
+    await page.evaluate("() => window.free()")
+    await page.wait_for_function("() => window.shipped.main.told.at(-1)?.state === 'running'")
+    await page.evaluate("() => window.shipped.main.member.call('stop')")
+    ended = "() => ['running', 'gave_up'].includes(window.shipped.main.told.at(-1)?.state)"
+    await second.page.wait_for_function(ended)
+    assert await second.page.evaluate("() => window.shipped.main.told.at(-1)") == {
+        "state": "running"
+    }
+    made = "() => window.shipped.main.identities"
+    assert await second.page.evaluate(made) == await page.evaluate(made)
+
+
+@pytest.mark.timeout(120)
+async def test_a_tab_in_line_gets_into_the_group_that_the_first_asked_to_join(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """What the first tab stores while the second waits isn't missing there."""
+    other, first = Member(page, listed_relay, "other"), Shipped(page, listed_relay, "main")
+    await other.open()
+    group = (await other.done("POST", "/v0/groups", {"name": "Kept"}))["group_id"]
+    url = (await other.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await first.open()
+    second = Shipped(await another_tab(page), listed_relay, "main")
+    await second.begin()
+    await second.waits()
+    assert (await first.ask("accept", url))[0] < 300
+    await page.evaluate("() => window.shipped.main.member.call('stop')")
+    await second.running()
+    await other.done("POST", f"/v0/approvals/{await join_request(other)}/approve", {})
+    await second.until(
+        "groups", (), lambda got: [g for g in got["groups"] if g["status"] == "active"]
+    )
+
+
+async def test_the_shipped_module_opens_only_in_a_dedicated_worker(page: Page) -> None:
+    """In a page, a shared worker or a service worker it refuses, and so it does
+    for a name or settings that no member has. Nothing is stored then, no key
+    either."""
+    assert await page.evaluate(
+        """async () => Object.keys(await import("./shipped/agentconnect_runtime_wasm.js")).sort()"""
+    ) == ["AgentHandle", "HumanHandle", "Opened", "default", "initSync", "onEnd", "openMember"]
+    refused = ["a member opens only in a dedicated worker", "settings"]
+    asked = {
+        "page": """async () => {
+          const wasm = await import("./shipped/agentconnect_runtime_wasm.js");
+          await wasm.default();
+          const opening = wasm.openMember("main", "{}", false);
+          return opening.then(() => "opened", (e) => [e.message, e.why]);
+        }""",
+        "shared worker": """() => new Promise((done, fail) => {
+          const worker = new SharedWorker("./shipped/elsewhere.js", { type: "module" });
+          worker.onerror = (e) => fail(new Error(e.message ?? "it didn't load"));
+          worker.port.onmessage = ({ data }) => done(data);
+        })""",
+        "service worker": """async () => {
+          const script = "./shipped/elsewhere.js";
+          const it = await navigator.serviceWorker.register(script, { type: "module" });
+          const worker = it.installing ?? it.waiting ?? it.active;
+          while (worker.state !== "activated") {
+            await new Promise((go) => worker.addEventListener("statechange", go, { once: true }));
+          }
+          const { port1, port2 } = new MessageChannel();
+          const said = new Promise((done) => (port1.onmessage = ({ data }) => done(data)));
+          worker.postMessage("open", [port2]);
+          try { return await said; } finally { await it.unregister(); }
+        }""",
+    }
+    for where, script in asked.items():
+        assert await page.evaluate(script) == refused, where
+    assert await page.evaluate(STORED) == [[], []]
+
+    relay = {"relay": {"url": "ws://127.0.0.1:9"}}
+    for name, settings in [
+        ("", relay),
+        ("Main", relay),
+        ("../main", relay),
+        ("m" * 65, relay),
+        ("main", {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.example.org"}}),
+        ("main", {**relay, "groups": {}}),
+        ("main", {**relay, "daemon": {"event_retention_days": 1}}),
+        ("main", {**relay, "policy": {"auto_approve": True}}),
+        ("main", {}),
+        ("main", []),
+    ]:
+        why = await page.evaluate(
+            """([name, settings]) => new Promise((done) => {
+              const worker = new Worker("./shipped/member.js", { type: "module" });
+              worker.onmessage = ({ data }) => {
+                const open = [1, "open", [name, settings, false]];
+                if (data[0] === "ready") return worker.postMessage(open);
+                worker.terminate();
+                done(data);
+              };
+            })""",
+            [name, settings],
+        )
+        assert (why[1], why[3]) == (False, "settings"), (name, settings, why)
+    assert await page.evaluate(STORED) == [[], []]
+
+
 # -- the person compares codes -------------------------------------------------
 
 
@@ -1606,7 +1889,7 @@ def webkit_workers() -> set[int]:
 async def lock_holders(page: Page) -> list[str]:
     """Who has the lock on the member's databases."""
     return await page.evaluate("""async () => (await navigator.locks.query()).held
-      .filter((l) => l.name === "agentconnect-storage").map((l) => l.clientId)""")
+      .filter((l) => l.name === "agentconnect-storage-tests").map((l) => l.clientId)""")
 
 
 async def wait_gone(thread_of: set[int], left: int) -> set[int]:

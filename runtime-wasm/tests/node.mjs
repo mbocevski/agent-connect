@@ -1,8 +1,9 @@
 // The node in the browser host, in Node (ADR-011 phase 4): it opens on the
 // browser's keystore and SQLite's memory VFS, runs against the relay's own
 // server, and exchanges messages with another. Its agent's handle does
-// nothing of the human's, its human's handle compares short codes and does
-// nothing else, and it owns no group. The shipped module opens no node yet: only these test exports do.
+// nothing of the human's, each handle opens what is on its list and nothing
+// else, and it owns no group. These are the test exports; the shipped module
+// opens a member in a browser's worker only (harness/browser).
 //
 // Each member has a module instance of its own, as two browsers would.
 //
@@ -11,7 +12,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -30,6 +31,8 @@ function instance() {
   return require(bindings);
 }
 
+// What each handle opens (testdata/runtime-browser-routes.json).
+const LISTS = JSON.parse(readFileSync(new URL("../../testdata/runtime-browser-routes.json", import.meta.url), "utf8"));
 const before = new Set(Reflect.ownKeys(globalThis));
 const { routes, human_events: humanEvents, browser_events: browserEvents } = JSON.parse(instance().nodeSurface());
 const seen = []; // every event the agents' streams gave
@@ -157,7 +160,8 @@ try {
   assert.equal(bob.made.takeHuman(), undefined);
   assert.match(await bob.made.again(), /has opened its node already/);
   // Nothing on the agent's handle but its call (and the bindings' own
-  // memory handling), and nothing left on globalThis.
+  // memory handling, and this build's call past the list: exports.mjs checks
+  // the shipped module), and nothing left on globalThis.
   const keys = new Set();
   for (let o = bob.agentHandle; o !== Object.prototype; o = Object.getPrototypeOf(o)) {
     for (const key of Reflect.ownKeys(o)) {
@@ -187,24 +191,17 @@ try {
     const target = path.replaceAll(/[{}]/g, "");
     assert.equal((await bob.agent(method, target)).code, "human_only", `agent: ${method} ${path}`);
   }
-  const open = [];
-  for (const { method, path } of routes) {
-    const said = await bob.human(method, path.replaceAll(/[{}]/g, ""));
-    if (said.code !== "human_only") open.push(`${method} ${path}`);
-    else assert.equal(said.http, 403, `human: ${method} ${path}`);
+  // Each handle opens its list, and no other route there is.
+  for (const [who, closed] of [["agent", ["human_only", "not_permitted"]], ["human", ["human_only"]]]) {
+    const open = [];
+    for (const { method, path } of routes) {
+      const said = await bob[who](method, path.replaceAll(/[{}]/g, ""));
+      if (!closed.includes(said.code)) open.push(`${method} ${path}`);
+      else assert.equal(said.http, 403, `${who}: ${method} ${path}`);
+    }
+    assert.deepEqual(open.sort(), [...LISTS[who === "human" ? "person" : who]].sort(), who);
   }
-  assert.deepEqual(open.sort(), [
-    "GET /v0/events", // by a list, below
-    "GET /v0/groups/{gid}/sas/runs/{run}",
-    "POST /v0/groups/{gid}/leave",
-    "POST /v0/groups/{gid}/members/{identity}/sas",
-    "POST /v0/groups/{gid}/members/{identity}/verify",
-    "POST /v0/groups/{gid}/sas/mismatch",
-    "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
-    "POST /v0/groups/{gid}/sas/runs/{run}/labels",
-    "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",
-    "POST /v0/groups/{gid}/stay",
-  ]);
+  assert.equal((await bob.agent("GET", "/v0/nowhere")).code, "not_permitted");
   // No other method or spelling of a path gets round the list.
   for (const [method, target] of [
     ["POST", "/v0/groups/g/sas/runs/r"],
@@ -252,8 +249,8 @@ try {
   );
   const uninvited = await bob.agent("POST", `/v0/groups/${group}/invites`, {});
   assert.deepEqual([uninvited.http, uninvited.code], [403, "not_permitted"]);
-  assert.match(uninvited.message, /member outside a browser/);
-  await done(alice.agent("POST", `/v0/groups/${group}/invites`, {}));
+  assert.match(uninvited.message, /use a native AgentConnect/);
+  await done(alice.tester("POST", `/v0/groups/${group}/invites`, {}));
 
   // -- a browser member is made nobody's owner -------------------------------
   // Bob's node says in its leaf that it runs in a browser, so alice's refuses.
@@ -353,7 +350,7 @@ try {
   await bob.made.stop();
   assert.ok((await bob.agent("GET", "/v0/groups")).http >= 500);
   console.log(
-    `node: two browser members exchanged messages through the relay; only ${open.length} of ${routes.length} routes are open on the human's handle`,
+    `node: two browser members exchanged messages through the relay; of ${routes.length} routes the agent's handle opens ${LISTS.agent.length} and the human's ${LISTS.person.length}`,
   );
 } finally {
   relay.removeAllListeners("exit");

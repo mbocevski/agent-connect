@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build runtime-wasm for the browser (ADR-011, phase 4), as spike B measured
 # it: the `wasm` profile, wasm-bindgen, then `wasm-opt -Oz`. Then load it in
-# Node, create a group, and fail if its brotli size passes the budget. Then
+# Node, and fail if it gives out a name that runtime-wasm/exports.json doesn't
+# list or its brotli size passes the budget. Then
 # run the browser transport's tests in Node against the relay, and the harness's
 # scenarios that a browser member runs.
 #
@@ -10,9 +11,10 @@
 # binaries (`just build-relay-dev`).
 set -eu
 
-# Spike B's whole module, the core and SQLite, was about 0.97 MB brotli.
-# The browser storage brings SQLite in; until then the module is smaller.
-BUDGET=1000000
+# The whole member: the core (MLS with its post-quantum suite), SQLite with its
+# cipher, and the runtime with its local API. It measured 2.30 MB brotli when this
+# limit was set. Before raising it, look for what a browser doesn't need.
+BUDGET=2400000
 
 target=wasm32-unknown-unknown
 # A warning on this target fails the build, as clippy's does for the native one
@@ -30,9 +32,12 @@ fi
 cargo build --locked -p agentconnect-runtime-wasm --target "$target" --profile wasm
 rm -rf "$bindings"
 wasm-bindgen --target nodejs --out-dir "$bindings" "$out/$target/wasm/agentconnect_runtime_wasm.wasm"
-wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-	--enable-reference-types --enable-multivalue \
-	-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
+# Twice: the second pass still finds about 11 KB brotli.
+for _ in 1 2; do
+	wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+		--enable-reference-types --enable-multivalue \
+		-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
+done
 node runtime-wasm/tests/smoke.mjs "$bindings" "$BUDGET"
 
 # The browser transport against the relay's own server and against servers
@@ -47,6 +52,7 @@ node runtime-wasm/tests/keystore.mjs "$testing"
 node runtime-wasm/tests/storage.mjs "$testing"
 node runtime-wasm/tests/node.mjs "$testing" "$out/debug/agentconnect-relay"
 node runtime-wasm/tests/supervisor.mjs
+node runtime-wasm/tests/calls.mjs
 
 # The harness's scenarios that the browser member runs (harness/CONTRACT.md).
 AC_WASM_TEST_BINDINGS="$testing" scripts/ram-tmp.sh uv run --all-packages --frozen \

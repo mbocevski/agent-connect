@@ -13,7 +13,7 @@ import { typeOf } from "../scripts/routes.mjs";
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const script = here("../scripts/routes.mjs");
 const table = here("../../../runtime/src/api_server/routes.json");
-const mine = here("../browser-routes.json");
+const mine = here("../../../testdata/runtime-browser-routes.json");
 
 // What the build would write for a table that `change` altered.
 function written(t, change) {

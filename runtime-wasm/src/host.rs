@@ -34,6 +34,12 @@ pub enum HostError {
     /// This host opened its node already: it opens one, once.
     #[error("this host has opened its node already")]
     Opened,
+    /// Not in a dedicated worker, the only place a member runs.
+    #[error("a member opens only in a dedicated worker")]
+    NotAWorker,
+    /// A name that no member can have.
+    #[error("a member's name has 1 to 64 characters: a to z, 0 to 9 and -")]
+    Name,
     /// A setting that a browser member doesn't have.
     #[error("`{0}` isn't a setting of a browser member: remove it")]
     Setting(String),

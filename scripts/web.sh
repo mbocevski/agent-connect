@@ -17,9 +17,11 @@ bindings=sdk/web/src/wasm
 cargo build --locked -p agentconnect-runtime-wasm --target "$target" --profile wasm
 rm -rf "$bindings" sdk/web/dist
 wasm-bindgen --target web --out-dir "$bindings" "$out/$target/wasm/agentconnect_runtime_wasm.wasm"
-wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-	--enable-reference-types --enable-multivalue \
-	-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
+for _ in 1 2; do
+	wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+		--enable-reference-types --enable-multivalue \
+		-o "$bindings/agentconnect_runtime_wasm_bg.wasm" "$bindings/agentconnect_runtime_wasm_bg.wasm"
+done
 
 cd sdk/web
 npm ci --ignore-scripts --no-audit --no-fund

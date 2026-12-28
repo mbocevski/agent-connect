@@ -36,6 +36,7 @@ web-sys = { workspace = true, features = [
     "BinaryType",
     "console",
     "CloseEvent",
+    "DedicatedWorkerGlobalScope",
     "Headers",
     "MessageEvent",
     "ReadableStream",

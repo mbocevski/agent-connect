@@ -13,6 +13,37 @@ use crate::tokens::{Presented, Tokens};
 use crate::vfs_data_dir::VfsDataDir;
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Whether [`Node::open_on`] takes `config`: to ask before the host makes
+    /// or opens anything.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::NativeOnly`] for a config that asks for what only a native
+    /// host has, [`NodeError::NoRelay`] for one without a relay.
+    pub fn opens_on(config: &Config) -> Result<(), NodeError> {
+        // Refused, not ignored: each is a protection its user counts on.
+        if config.isolation {
+            return Err(NodeError::NativeOnly("isolation.enabled"));
+        }
+        if config.a2a_card_keys_file.is_some() {
+            return Err(NodeError::NativeOnly("a2a.card_keys_file"));
+        }
+        // Nor may a setting stand in for the human who isn't there.
+        if config.auto_approve {
+            return Err(NodeError::NativeOnly("policy.auto_approve"));
+        }
+        // Nor hold a message for them: it would be dropped in the end, and
+        // only the human's events would say so.
+        let approval = config.policy_knobs.get("require_approval");
+        if approval.and_then(serde_json::Value::as_str) != Some("off") {
+            return Err(NodeError::NativeOnly("policy.require_approval"));
+        }
+        if config.relay_ws().is_none() || config.relay_http().is_none() {
+            return Err(NodeError::NoRelay);
+        }
+        Ok(())
+    }
+
     /// Open the node on `databases`, its keys in `keys`. A caller that
     /// presents `agent` is the agent, and one that presents `human` the
     /// human: every route is open to that token, so its host decides what it
@@ -34,23 +65,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         databases: VfsDataDir,
         (agent, human): (&Presented, Option<&Presented>),
     ) -> Result<Self, NodeError> {
-        // Refused, not ignored: each is a protection its user counts on.
-        if config.isolation {
-            return Err(NodeError::NativeOnly("isolation.enabled"));
-        }
-        if config.a2a_card_keys_file.is_some() {
-            return Err(NodeError::NativeOnly("a2a.card_keys_file"));
-        }
-        // Nor may a setting stand in for the human who isn't there.
-        if config.auto_approve {
-            return Err(NodeError::NativeOnly("policy.auto_approve"));
-        }
-        // Nor hold a message for them: it would be dropped in the end, and
-        // only the human's events would say so.
-        let approval = config.policy_knobs.get("require_approval");
-        if approval.and_then(serde_json::Value::as_str) != Some("off") {
-            return Err(NodeError::NativeOnly("policy.require_approval"));
-        }
+        Self::opens_on(config)?;
         let relay = (
             config.relay_ws().ok_or(NodeError::NoRelay)?,
             config.relay_http().ok_or(NodeError::NoRelay)?,
