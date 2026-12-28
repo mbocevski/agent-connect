@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The largest HTTP body a transport reads (4 MiB). Every host's transport
 /// stops there.
@@ -252,7 +252,7 @@ struct Moved {
     received: AtomicU64,
     written: AtomicU64,
     pings: AtomicU64,
-    answered: AtomicU64,
+    answered: watch::Sender<u64>,
     whole_frames: bool,
 }
 
@@ -311,15 +311,26 @@ impl Traffic {
     /// order, so whatever was sent before that ping has arrived.
     #[must_use]
     pub fn answered(&self) -> u64 {
-        self.0.answered.load(Ordering::Relaxed)
+        *self.0.answered.borrow()
     }
 
     /// Ping `number` was answered, and with it every earlier one. One that
     /// wasn't sent counts for nothing.
     pub fn answered_up_to(&self, number: u64) {
         if number <= self.pings() {
-            self.0.answered.fetch_max(number, Ordering::Relaxed);
+            self.0.answered.send_if_modified(|last| {
+                let later = number > *last;
+                *last = number.max(*last);
+                later
+            });
         }
+    }
+
+    /// Resolves once a ping later than `number` is answered.
+    pub async fn answered_after(&self, number: u64) {
+        let mut answered = self.0.answered.subscribe();
+        // The sender is `self`'s, so it is there.
+        let _ = answered.wait_for(|last| *last > number).await;
     }
 }
 

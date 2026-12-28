@@ -61,7 +61,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// milliseconds, gets no longer than [`REQUEST_TIMEOUT`].
 const ON_ITS_WAY: Duration = Duration::from_secs(REQUEST_TIMEOUT.as_secs() - 1);
 /// How often a request that waits longer than usual looks whether it still
-/// has a reason to.
+/// has a reason to, besides at the answer to its ping.
 const LOOK_FOR_ARRIVAL: Duration = Duration::from_secs(1);
 /// The slowest upload a relay accepts by default, in bytes a second. What was
 /// handed to a connection has arrived in the time it takes at this rate, or
@@ -589,6 +589,15 @@ async fn after<M: Timer>(timer: &M, clock: &dyn Clock, by: Duration) {
 /// ping never looks.
 async fn next_look<M: Timer>(timer: &M) {
     timer.guard_until(timer.now() + LOOK_EVERY).await;
+}
+
+/// Resolves once a ping sent after the first `asked` ones is answered; never
+/// where there is none to wait for.
+async fn ping_answered(asked: Option<(u64, Traffic)>) {
+    match asked {
+        Some((pings, traffic)) => traffic.answered_after(pings).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Resolves once the link is stopped (the guard `wait_for` returns is
@@ -1636,21 +1645,29 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             on_sent();
             answer.await.unwrap_or_else(|_| Err(down()))
         });
-        // One deadline for the write and the answer together, and then a look
-        // now and then for as long as the frame may be on its way.
+        // One deadline for the write and the answer together. After it, the
+        // answer to the ping or a look now and then decides how long the frame
+        // may still be on its way.
         let mut wait = REQUEST_TIMEOUT;
+        let mut asked = None;
         let mut arrived = false;
         let result = loop {
             tokio::select! {
                 biased; // an answer that is there counts
                 got = &mut exchange => break got,
-                () = after(self.timer.as_ref(), self.clock.as_ref(), wait) => {
-                    if !self.on_its_way(pings.get().copied(), until, &mut arrived) {
-                        break Err(RelayError::NotConnected("no reply from relay".into()));
-                    }
-                    wait = if arrived { Duration::ZERO } else { LOOK_FOR_ARRIVAL };
-                }
+                () = ping_answered(asked.take()) => {}
+                () = after(self.timer.as_ref(), self.clock.as_ref(), wait) => {}
             }
+            let pings = pings.get().copied();
+            if !self.on_its_way(pings, until, &mut arrived) {
+                break Err(RelayError::NotConnected("no reply from relay".into()));
+            }
+            wait = if arrived {
+                Duration::ZERO
+            } else {
+                LOOK_FOR_ARRIVAL
+            };
+            asked = pings.filter(|_| !arrived).zip(self.link().traffic.clone());
         };
         drop(registered);
         let reply = result?;

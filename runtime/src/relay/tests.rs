@@ -2599,30 +2599,16 @@ async fn a_relay_that_has_the_message_and_doesnt_answer_is_given_up() {
         link.wait_connected().await;
         let large = requested(&link, "large", LARGE);
         settle().await;
-        w.timer
-            .advance(REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(1)));
-        settle().await;
-        while peer.pings.try_recv().is_ok() {
-            answers_ping(&peer, page);
-        }
+        w.timer.advance(REQUEST_TIMEOUT);
         settle().await;
         assert!(!large.is_finished());
-        let mut waited = 0;
-        while !large.is_finished() {
-            w.timer.advance(Duration::from_secs(1));
-            settle().await;
-            waited += 1;
-            assert!(waited < 100, "never given up");
-            while peer.pings.try_recv().is_ok() {
-                answers_ping(&peer, page);
-            }
-            settle().await;
-        }
+        assert!(peer.pings.try_recv().is_ok(), "never asked");
+        // From here on no time passes: the answer itself ends it.
+        answers_ping(&peer, page);
         assert_eq!(
             large.await.unwrap(),
             Err(RelayError::NotConnected(NO_REPLY.into()))
         );
-        assert!(waited <= 3, "{waited} s longer than usual");
         assert!(link.connected());
     }
 }
