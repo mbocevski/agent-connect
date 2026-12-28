@@ -2,10 +2,10 @@
 # browser host): runtime-wasm in headless Chromium, Firefox and WebKit against
 # the harness relay (just test-browser). Called from nightly.yml; also runs on
 # a pull request that changes the set itself or runtime-wasm, and on demand.
-# A change in runtime/ or core/ doesn't start it: nearly every pull request has
-# one, and this takes half an hour. One that can affect a browser member is
-# checked by starting it by hand (TESTING.md). Non-gating, and not part of the PR
-# pipeline's required checks.
+# A change in runtime/ or core/ doesn't start it on the pull request: nearly
+# every one has one, and this takes half an hour. `just merge-train --batch`
+# starts it on the train branch instead (TESTING.md). Non-gating for a pull
+# request, and not part of the PR pipeline's required checks.
 #
 # Playwright comes from the `browser` dependency group, its version locked
 # (and its wheel hash-checked) in uv.lock; it downloads the browser builds
