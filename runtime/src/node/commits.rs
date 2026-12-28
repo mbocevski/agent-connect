@@ -942,7 +942,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let now = self.node.now_secs();
         let queued = self.stored(|tx| {
             fail_add(tx, &approval.request_id)?;
-            store::trust::end_auto(tx, &group.group_id, identity, now)?;
+            store::trust::end_auto_of(tx, &group.group_id, identity, &approval.request_id, now)?;
             let Some(instance) = instance.filter(|i| !i.is_empty()) else {
                 return Ok(false);
             };
@@ -1250,6 +1250,8 @@ mod policy_tests;
 mod removal_tests;
 #[cfg(test)]
 pub(super) mod renewal_tests;
+#[cfg(test)]
+mod taken_back_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1311,7 +1313,7 @@ mod tests {
 
     /// Run row `seq` once, the relay answering each send with `answer`
     /// (given the frame); the frames sent.
-    async fn run_once(
+    pub(super) async fn run_once(
         node: &Memory,
         peer: &mut Peer,
         seq: i64,
@@ -2097,7 +2099,7 @@ mod tests {
     }
 
     /// The relay's queue is read.
-    fn queue_read(node: &Memory) {
+    pub(super) fn queue_read(node: &Memory) {
         receive::Dispatching::caught_up(node, node.link.connections());
     }
 
@@ -2120,7 +2122,7 @@ mod tests {
 
     /// The commit in `env` merges from its own copy, as the inbound worker
     /// has it.
-    async fn own_copy(node: &Memory, group: &str, env: &Value) {
+    pub(super) async fn own_copy(node: &Memory, group: &str, env: &Value) {
         let msg_id = env["msg_id"].as_str().unwrap();
         let key = crate::envelope::journal_key(&node.mailbox(), msg_id);
         let summary = Committer::new(node)

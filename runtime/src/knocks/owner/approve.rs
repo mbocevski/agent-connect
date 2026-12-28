@@ -268,7 +268,7 @@ fn undo_add<H: KnockOwnerHost + ?Sized>(
         (None, [only]) if !unread && !invites::any_of(tx, group_id)? => only.clone(),
         (None, _) => return unknown(true),
     };
-    trust_store::end_auto(tx, group_id, &knocker, now)?;
+    trust_store::end_auto_of(tx, group_id, &knocker, request_id, now)?;
     if !others.contains(&knocker) {
         return unknown(unread);
     }
@@ -363,7 +363,7 @@ fn fail<H: KnockOwnerHost + ?Sized>(
     let mut code = code;
     let mut gone = None;
     if let Some(g) = &group {
-        trust_store::end_auto(tx, &g.group_id, &req.identity, now)?;
+        trust_store::end_auto_of(tx, &g.group_id, &req.identity, request_id, now)?;
         if g.status == "active" {
             if added {
                 if !remove(host, tx, &g.group_id, &req.identity, now)? {
