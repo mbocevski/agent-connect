@@ -67,7 +67,7 @@ just test       # fast tier, < 60 s: unit, property, contract, in-process multi-
 just contract   # testdata/MANIFEST.json vs. the Rust and Python suites
 just build-relay-dev  # debug relay and directory binaries for the harness (test-py runs it)
 just wasm       # the runtime for the browser: wasm32 build, size budget, Node smoke test
-just web        # the browser package sdk/web: build, types against the routes, files it would publish
+just web        # the browser package sdk/web: build with types from the routes, files it would publish
 just test-int   # docker compose integration + demos
 just test-nightly # mutants, long property runs, quarantined tests
 just mutants-diff # mutants of the branch's own changes in core/: run it before a PR that touches core/

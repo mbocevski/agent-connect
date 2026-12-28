@@ -3,21 +3,17 @@
 // (runtime/src/api_server/routes.json). The package's code uses these types, so
 // a field that changes in the runtime fails the build here.
 //
-// usage: node scripts/routes.mjs [--check] [<routes.json> <browser-routes.json>]
-// --check writes nothing and fails if the file isn't what it would write.
+// usage: node scripts/routes.mjs [<routes.json> <browser-routes.json> <file to write>]
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
-const args = process.argv.slice(2);
-const check = args[0] === "--check";
-if (check) args.shift();
 const [
   table = here("../../../runtime/src/api_server/routes.json"),
   mine = here("../browser-routes.json"),
-] = args;
-const out = here("../src/routes.gen.ts");
+  out = here("../src/routes.gen.ts"),
+] = process.argv.slice(2);
 
 const SIMPLE = { str: "string", int: "number", bool: "boolean", object: "Record<string, unknown>" };
 
@@ -66,19 +62,10 @@ function generated() {
     return `/** ${what} */\nexport interface ${name} {\n${members.join("\n")}\n}\n`;
   });
   return (
-    "// Written by scripts/routes.mjs from the runtime's table of routes. Don't edit:\n" +
-    "// `npm run routes` writes it anew.\n\n" +
+    "// Written by scripts/routes.mjs from the runtime's table of routes.\n" +
+    "// Don't edit: each build writes it anew.\n\n" +
     parts.join("\n")
   );
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const text = generated();
-  if (!check) writeFileSync(out, text);
-  else if (readFileSync(out, "utf8") !== text) {
-    console.error(
-      "sdk/web: src/routes.gen.ts isn't what the runtime's routes give. Run `npm --prefix sdk/web run routes`, commit the file, then look at what changed for the package's code.",
-    );
-    process.exit(1);
-  }
-}
+if (process.argv[1] === fileURLToPath(import.meta.url)) writeFileSync(out, generated());

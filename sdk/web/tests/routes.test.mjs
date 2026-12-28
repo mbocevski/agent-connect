@@ -15,36 +15,36 @@ const script = here("../scripts/routes.mjs");
 const table = here("../../../runtime/src/api_server/routes.json");
 const mine = here("../browser-routes.json");
 
-// `--check` against a table that `change` altered.
-function checked(t, change) {
+// What the build would write for a table that `change` altered.
+function written(t, change) {
   const routes = JSON.parse(readFileSync(table, "utf8"));
   change((name) => routes.find((r) => `${r.method} ${r.path}` === name));
   const dir = mkdtempSync(join(tmpdir(), "ac-routes-"));
   t.after(() => rmSync(dir, { recursive: true }));
-  const altered = join(dir, "routes.json");
+  const [altered, out] = [join(dir, "routes.json"), join(dir, "routes.gen.ts")];
   writeFileSync(altered, JSON.stringify(routes));
-  return spawnSync(process.execPath, [script, "--check", altered, mine], { encoding: "utf8" });
+  const { status, stderr } = spawnSync(process.execPath, [script, altered, mine, out], { encoding: "utf8" });
+  assert.equal(status, 0, stderr);
+  return readFileSync(out, "utf8");
 }
 
-test("the types are the ones of the runtime's table", (t) => {
-  assert.equal(checked(t, () => {}).status, 0);
+const built = readFileSync(here("../src/routes.gen.ts"), "utf8");
+
+test("the package was built with the types of the runtime's table", (t) => {
+  assert.equal(written(t, () => {}), built);
 });
 
-test("a field that changes in the runtime fails the build", (t) => {
+test("a field that changes in the runtime changes the types", (t) => {
   const changes = [
     (route) => delete route("GET /v0/groups").response.groups[0].epoch,
     (route) => (route("POST /v0/invites/accept").response.status = "int"),
     (route) => (route("POST /v0/groups/{gid}/messages").request["new?"] = "str"),
   ];
-  for (const change of changes) {
-    const { status, stderr } = checked(t, change);
-    assert.equal(status, 1);
-    assert.match(stderr, /routes\.gen\.ts isn't what the runtime's routes give/);
-  }
+  for (const change of changes) assert.notEqual(written(t, change), built);
 });
 
 test("a change to a route that no browser member has doesn't", (t) => {
-  assert.equal(checked(t, (route) => (route("POST /v0/groups").response.more = "str")).status, 0);
+  assert.equal(written(t, (route) => (route("POST /v0/groups").response.more = "str")), built);
 });
 
 test("each kind of shape has its type, and an unknown one is refused", () => {
