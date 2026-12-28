@@ -359,3 +359,51 @@ fn the_person_looks_at_what_changed() {
     c.policies(|p| p.require_verified = true);
     assert_eq!(c.after(&[]), Verdict::Human, "a pair too");
 }
+
+/// Whom the person still has to account for, by whom they compared codes with
+/// and who told them that they left. Ann is who answered.
+#[test]
+fn the_person_accounts_for_everybody_who_was_there() {
+    let gone = |c: &mut Case, who: &str| {
+        let of = member(who).identity;
+        c.members.retain(|m| m.identity != of);
+    };
+    let ids = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|d| member(d).identity).collect() };
+    let cases: [[&[&str]; 5]; 11] = [
+        // compared, said to be out, barred, not here; whom to account for
+        [&[], &[], &[], &[], &["ann", "bob", "cat"]],
+        [&["ann"], &[], &[], &[], &["bob", "cat"]],
+        [&["bob"], &[], &[], &[], &[]],
+        // Ann left Bob and Cat out: her codes match all the same.
+        [&["ann"], &[], &[], &["bob", "cat"], &["bob", "cat"]],
+        [&["ann"], &["bob"], &[], &["bob", "cat"], &["cat"]],
+        [&["ann"], &["bob", "cat"], &[], &["bob", "cat"], &[]],
+        [&[], &["bob", "cat"], &[], &["bob", "cat"], &["ann"]],
+        // Nobody is out who is here, and nobody new counts.
+        [&["ann"], &["bob", "cat"], &[], &["cat"], &["bob"]],
+        [&["eve"], &[], &[], &[], &["ann", "bob", "cat"]],
+        // Who is to be removed is accounted for, and vouches for nobody else;
+        // not if it is only one of their devices.
+        [&["ann"], &[], &["cat", "bob", "bob-2"], &[], &[]],
+        [&["bob"], &[], &["bob"], &[], &["ann", "cat"]],
+    ];
+    for [compared, out, barred, absent, open] in cases {
+        let mut c = back(&["me", "me-2", "ann", "bob", "bob-2", "cat"]);
+        for who in barred {
+            c.bars(who);
+        }
+        for who in absent {
+            gone(&mut c, who);
+        }
+        let got = c.view().unaccounted(&ids(compared), &ids(out));
+        let what = format!("{compared:?}, out {out:?}, barred {barred:?}, gone {absent:?}");
+        assert_eq!(got, ids(open), "{what}");
+    }
+    let mut c = back(&["me", "ann", "bob", "bob-2"]);
+    c.bars("bob");
+    let open = c.view().unaccounted(&ids(&["ann"]), &ids(&[]));
+    assert_eq!(open, ids(&["bob"]), "one of Bob's devices stays");
+    // In a group of two, the one who answered is enough.
+    let c = back(&["me", "ann"]);
+    assert!(c.view().unaccounted(&ids(&["ann"]), &ids(&[])).is_empty());
+}

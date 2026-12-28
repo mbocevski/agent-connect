@@ -170,6 +170,47 @@ impl Return<'_> {
             || in_charge(self.policy) != in_charge(&self.last.policy)
             || in_charge(self.policy) != in_charge(&self.last.own_policy)
     }
+
+    /// Whom the human still has to account for before they may confirm the group
+    /// themselves; nobody: they may. It goes by who was there before, never by
+    /// who is in the group now, since whoever let this instance back in chose
+    /// that. `compared`: the identities whose short codes matched since this
+    /// return. `out`: those of whom the human says that they told them, outside
+    /// the group, that they left it; that isn't taken for somebody who is here.
+    /// A member with every device to be removed is accounted for by that.
+    #[must_use]
+    pub fn unaccounted(
+        &self,
+        compared: &BTreeSet<String>,
+        out: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut open: BTreeSet<String> = BTreeSet::new();
+        for known in &self.last.roster {
+            let identity = &known.member.identity;
+            if *identity == self.me {
+                continue;
+            }
+            let theirs = || {
+                let roster = self.last.roster.iter();
+                roster.filter(|k| k.member.identity == *identity)
+            };
+            if compared.contains(identity) {
+                // Somebody else than who answered sees the same group: enough,
+                // unless they are to be removed.
+                let answered = *identity == self.last.answered_by.identity;
+                if !answered && !theirs().any(|k| k.barred) {
+                    return BTreeSet::new();
+                }
+                continue;
+            }
+            let here = self.members.iter().any(|m| m.identity == *identity);
+            let left = out.contains(identity) && !here;
+            if !left && !theirs().all(|k| k.barred) {
+                open.insert(identity.clone());
+            }
+        }
+        open
+    }
 }
 
 #[cfg(test)]
