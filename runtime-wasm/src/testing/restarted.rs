@@ -70,7 +70,7 @@ pub async fn member_human(method: String, target: String, body: String) -> Resul
     Ok(human.call(method, target, body).await)
 }
 
-fn member() -> Result<Rc<TestMember>, JsError> {
+pub(super) fn member() -> Result<Rc<TestMember>, JsError> {
     MEMBER
         .with_borrow(|m| m.as_ref().map(|(member, _)| Rc::clone(member)))
         .ok_or_else(|| JsError::new("not open"))
