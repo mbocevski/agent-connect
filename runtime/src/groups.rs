@@ -2091,6 +2091,15 @@ pub type Followup<'a> = crate::send::BoxFuture<'a, Result<(), GroupError>>;
 /// What following a merged commit asks of the rest of the runtime, beyond
 /// [`MemberHost`].
 pub trait FollowupHost: MemberHost {
+    /// The policy that this instance last had confirmed: the core's, unless it
+    /// came back to the group and that isn't confirmed yet (ADR-014). A false
+    /// copy may name any owner, so it doesn't decide who may leave.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn confirmed_policy(&self, group_id: &str) -> Result<Json, GroupError>;
+
     /// Record and tell an event (`Engine.emit`): its kind, its cause, and
     /// its data, keys in order.
     fn emit<'a>(
@@ -2559,7 +2568,7 @@ pub fn owner_must_transfer<H: FollowupHost + ?Sized>(
     host: &H,
     group_id: &str,
 ) -> Result<bool, GroupError> {
-    if !is(host.policy(group_id)?.get("owner"), host.me()) {
+    if !is(host.confirmed_policy(group_id)?.get("owner"), host.me()) {
         return Ok(false);
     }
     let pending: Vec<i64> = host
@@ -2686,7 +2695,7 @@ pub fn leave_kept<H: LeaveTimeoutHost + ?Sized>(
     }
     // Before the policy is read: what arrives after it can't make it current.
     let current = host.caught_up();
-    if is(host.policy(group_id)?.get("owner"), host.me()) {
+    if is(host.confirmed_policy(group_id)?.get("owner"), host.me()) {
         return Ok(Some(LeaveKept::Owner));
     }
     if !current {
@@ -3413,7 +3422,10 @@ pub async fn record_mismatch<H: MismatchHost + ?Sized>(
         .filter(|g| g.status == "active")
         .ok_or_else(|| GroupError::Refused(refused("not_found", "no such active group")))?;
     let epoch = core_epoch(host, group_id);
-    let new_owner = if is_last_owner_instance(host, &group)? {
+    // In a false copy a hand-over would reach nobody.
+    let new_owner = if host.is_unconfirmed(group_id)? {
+        None
+    } else if is_last_owner_instance(host, &group)? {
         next_owner(host, &group)?
     } else {
         None

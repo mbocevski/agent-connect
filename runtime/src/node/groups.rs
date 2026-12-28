@@ -727,6 +727,16 @@ const LEAVE_BLOCKED_NOTE: &str =
     "Your agent gets nothing new of this group and can't send to it, also while the leave waits.";
 
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
+    fn confirmed_policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        let text: Vec<u8> =
+            self.with_group(group_id, |g, client| match g.unconfirmed(client)? {
+                Some(last) => last.policy.to_json(),
+                None => g.policy()?.to_json(),
+            })?;
+        pyjson::loads(&text, crate::limits::MAX_DEPTH)
+            .map_err(|_| GroupError::Failed("core: policy".into()))
+    }
+
     fn emit<'r>(
         &'r self,
         group_id: &'r str,

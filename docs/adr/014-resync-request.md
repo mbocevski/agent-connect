@@ -724,6 +724,14 @@ an admin (ADR-013 (d)).
 The second row is for the owner above all. In a fork, "remove this member"
 would look done to the human while the member stays in the real group.
 
+**Leaving** goes by the last confirmed policy, not by the group as it is now. A
+false copy that makes the instance its owner doesn't keep it: the human's word or
+the timeout ends the leave, although the copy takes no proposal from its owner.
+An owner stays the owner in a copy that names somebody else. An instance that is
+alone in the copy leaves without asking the relay to delete the group. After
+short codes that differ, an owner hands nothing over there, since only the copy
+would hear of it.
+
 If nothing confirms the group within an hour, the human is told. A new request
 is possible 24 hours after the last one, or at once when the human asks for it.
 
