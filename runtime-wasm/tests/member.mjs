@@ -15,8 +15,9 @@
 // human}: `now` in Unix ms, `relay` the proxy's http URL, whose REST
 // calls go to `rest`, the last two the tokens. Each line after it is
 // {id, do: "stop" | "start", ...}, answered on stdout with {id, ok} or
-// {id, error}; the first answer, {id: 0, ok, human_events}, says that it is
-// ready and which events only the human sees. It ends with its stdin. A read a scenario's wait may make, and
+// {id, error}; the first answer, {id: 0, ok, human_events, browser_events},
+// says that it is ready, which events only the human sees, and which of those
+// a browser shows them. It ends with its stdin. A read a scenario's wait may make, and
 // the clock's moves, are paths under `/_test` on the socket.
 
 import { readFileSync } from "node:fs";
@@ -102,11 +103,14 @@ async function answer({ method, url, headers }, body) {
   if (token !== given.agent && token !== given.human) return refused(401, "unauthorized");
   const [, test, act, about] = url.split("/");
   if (test === "_test") return forTests(act, decodeURIComponent(about));
+  // The person's events are their own: the agent's answer has none of them.
+  if (token === given.human && method === "GET" && url.split("?")[0] === "/v0/events") return human.call(method, url, body);
   const said = await agent.call(method, url, body);
   if (token === given.agent) return said;
-  // What the agent may do its human may as well, with the same handle: a
-  // browser's human's handle opens a comparison and nothing else.
-  return JSON.parse(said).body.code === "human_only" ? human.call(method, url, body) : said;
+  // What the agent may do its human may as well, with the same handle. The
+  // human's opens the rest that a person can do in a browser, and answers an
+  // owner who asked everyone to leave.
+  return ["human_only", "human_decides"].includes(JSON.parse(said).body.code) ? human.call(method, url, body) : said;
 }
 
 createServer(async (request, response) => {
@@ -117,7 +121,10 @@ createServer(async (request, response) => {
   // With a length: the harness reads no chunks.
   const headers = { "content-type": "application/json", "content-length": text.length, connection: "close" };
   response.writeHead(status, headers).end(text);
-}).listen(socket, () => console.log(JSON.stringify({ id: 0, ok: true, human_events: JSON.parse(nodeSurface()).human_events })));
+}).listen(socket, () => {
+  const { human_events, browser_events } = JSON.parse(nodeSurface());
+  console.log(JSON.stringify({ id: 0, ok: true, human_events, browser_events }));
+});
 
 for await (const line of lines) {
   const { id, do: act, seed, now: at } = JSON.parse(line);
