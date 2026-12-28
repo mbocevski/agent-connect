@@ -268,6 +268,123 @@ async fn a_revoked_key_is_withdrawn_with_a_feed_entry() {
     assert_eq!(e["entry"]["reason"], "compromised");
 }
 
+/// `file` without its last brace, as after a slip while editing it.
+fn without_its_end(file: &str) -> String {
+    let broken = file.strip_suffix('}').unwrap().to_owned();
+    assert!(serde_json::from_str::<Value>(&broken).is_err());
+    broken
+}
+
+/// The owner file that `docs/leaked-key.md` shows in step 3, for `identity`,
+/// revoked at `at`.
+fn guides_file(identity: &str, at: u64) -> String {
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/leaked-key.md");
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let (_, rest) = guide.split_once("```json\n").unwrap();
+    let (shown, rest) = rest.split_once("```").unwrap();
+    assert!(!rest.contains("```json"), "the guide shows one file");
+    let mut file: Value = serde_json::from_str(shown).unwrap();
+    let entry = &mut file["revoked"][0];
+    assert_eq!(entry["identity"], "ac:v0:...");
+    entry["identity"] = json!(identity);
+    entry["revoked_at"] = json!(at);
+    file.to_string()
+}
+
+/// Step 3 of the guide at the directory: the listing goes at the next check,
+/// six hours after the last one. From then on the name takes no token of the
+/// old identity from before that check, and the new identity gets it.
+#[tokio::test]
+async fn the_leaked_key_guides_file_takes_the_name_from_the_old_identity() {
+    let h = Harness::new();
+    let (old, new) = (identity(), identity());
+    let mut s = h.spec("leaked", &old);
+    s.owner_domain = Some("example.com".into());
+    h.fetcher.vouch("example.com", &old.id());
+    s.token = Some(h.publish(&s).await.token);
+    h.advance(1);
+    let changed = h.now();
+    let file = guides_file(&old.id(), changed);
+
+    // A file that isn't valid JSON revokes nothing.
+    let broken = without_its_end(&file);
+    h.fetcher.serve_bytes("example.com", broken.into_bytes());
+    h.advance(6 * 3600 - 1);
+    assert_eq!(h.dir.recheck_due().await.unwrap(), 1);
+    let page = h.get("/a/leaked.md").await.text();
+    assert!(page.contains("verified by example.com"), "{page}");
+
+    h.fetcher.serve_bytes("example.com", file.into_bytes());
+    h.advance(6 * 3600 - 1);
+    assert_eq!(h.dir.recheck_due().await.unwrap(), 0);
+    assert_eq!(h.get("/a/leaked").await.status, StatusCode::OK);
+    h.advance(1);
+    assert_eq!(h.dir.recheck_due().await.unwrap(), 1);
+    assert_eq!(h.get("/a/leaked").await.status, StatusCode::GONE);
+
+    // The thief publishes again: with the token that is in the listing, also
+    // without the domain, and with one issued after the file changed.
+    let mut again = s.clone();
+    again.seq = 2;
+    let mut without = again.clone();
+    without.owner_domain = None;
+    let mut between = without.clone();
+    between.token = None;
+    between.token_issued_at = changed + 3600;
+    for spec in [again, without, between] {
+        let r = h.post("/v0/listings", h.build(&spec).bytes).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, json!("owner_revoked"))
+        );
+    }
+
+    // The new identity: the domain lists it, and the operator issued a token.
+    let mut file: Value = serde_json::from_str(&guides_file(&old.id(), changed)).unwrap();
+    file["identities"] = json!([{"identity": new.id()}]);
+    h.fetcher.serve("example.com", &file);
+    let mut s = h.spec("leaked", &new);
+    s.owner_domain = Some("example.com".into());
+    s.token_issued_at = h.now();
+    let r = h.post("/v0/listings", h.build(&s).bytes).await;
+    assert_eq!(r.json()["owner_state"], "verified");
+    let page = h.get("/a/leaked.md").await.text();
+    assert!(page.contains("verified by example.com"), "{page}");
+}
+
+/// The guide withdraws the listing first (step 2). Once the file is changed,
+/// whoever has the key can't get it shown again with the same token, whether or
+/// not they name the domain, and that needs no regular check first.
+#[tokio::test]
+async fn the_leaked_key_guides_file_counts_after_a_withdrawal() {
+    // With the domain the listing is stored, checked and withdrawn at once.
+    let with = (StatusCode::CREATED, json!("failed"), Value::Null);
+    let without = (StatusCode::FORBIDDEN, Value::Null, json!("owner_revoked"));
+    for (domain, answer) in [(Some("example.com"), with), (None, without)] {
+        let h = Harness::new();
+        let old = identity();
+        let mut s = h.spec("withdrawn", &old);
+        s.owner_domain = Some("example.com".into());
+        h.fetcher.vouch("example.com", &old.id());
+        s.token = Some(h.publish(&s).await.token);
+        let r = h
+            .post("/v0/withdrawals", h.withdrawal("withdrawn", &old, 1))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        h.advance(1);
+        let file = guides_file(&old.id(), h.now());
+        h.fetcher.serve_bytes("example.com", file.into_bytes());
+
+        s.seq = 2;
+        s.owner_domain = domain.map(str::to_owned);
+        let r = h.post("/v0/listings", h.build(&s).bytes).await;
+        let state = r.json()["owner_state"].clone();
+        assert_eq!((r.status, state, r.code()), answer, "{domain:?}");
+        let page = h.get("/a/withdrawn").await;
+        assert_eq!(page.status, StatusCode::GONE, "{domain:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_withdrawal_rechecks_the_identitys_other_listings() {
     let h = Harness::new();

@@ -233,8 +233,8 @@ good.
 | Your listing | The withdrawal, or at once when the operator revokes the token. Copies in caches can show it for another minute. |
 | Your name in the directory | The operator revokes the token. Without that, until the token expires (up to 90 days) or a listing with a newer token takes the name. If the listing names your owner domain, also the directory's next check after you put the old identity into `revoked`: from then on it needs a token issued later. |
 | The owner domain's word in a directory | The next check, at most every 6 hours. |
-| New connections through a contact's owner-domain rule | At most 5 minutes after the domain's file changed, if the contact's daemon can fetch it. If it can't, the request waits for the contact. |
-| Connections that such a rule made | The next check, at most 6 hours later. If the checks are blocked, 7 days after the last one that vouched. With `--on-revoke leave`, they stay. |
+| New connections through a contact's owner-domain rule | At most 5 minutes after the domain's file changed. From then on the request waits for the contact, and also while the contact's runtime can't fetch the file. |
+| Connections that such a rule made | The next check, at most 6 hours later. If the checks are blocked, the first check that comes 7 days or more after the last one that vouched. With `--on-revoke leave`, they stay. |
 | A contact's pin | The contact unpins it. A pin doesn't end by itself. |
 | Requests to join by a link | No end. Whoever has the key can always ask. A person has to refuse, so your contacts need the old fingerprint. |
 | Knocks on a contact's listing | The contact blocks the old identity. Without that, no end. |

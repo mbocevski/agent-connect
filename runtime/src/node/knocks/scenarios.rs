@@ -18,14 +18,20 @@ use crate::config::Config;
 use crate::knocks::owner::{KnockOwnerHost, OwnerKnocks};
 use crate::node::api::Isolation;
 use crate::node::listing::tests::{Both, Listed, answer, node_at};
-use crate::platform::{HttpRequest, MemoryPinnedTransport, SqlValue, Storage as _, TokioSpawn};
+use crate::platform::{
+    HttpRequest, MemoryPinnedTransport, SqlValue, Storage as _, TokioSpawn, TransportError,
+};
 use crate::pyjson::Json;
+
+mod leaked_key;
 
 const DIRECTORY: &str = "directory.example.org";
 const DOMAIN: &str = "example.com";
 /// A domain whose name resolves to a private address.
 const PRIVATE: &str = "private.example";
 const START: u64 = 1_735_689_600;
+/// What [`World::file`] holds while the owner files can't be fetched.
+const UNREACHABLE: &str = "unreachable";
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 215, 14);
 
 struct World {
@@ -68,6 +74,9 @@ fn world_configured(listings: &[&str], configure: impl FnOnce(&mut Config)) -> W
     let pinned = MemoryPinnedTransport::new(names, move |r: &HttpRequest, _| {
         Ok(if r.url.ends_with("/.well-known/agentconnect.json") {
             let file = served.lock().unwrap_or_else(PoisonError::into_inner);
+            if *file == UNREACHABLE {
+                return Err(TransportError::TimedOut);
+            }
             answer(200, &file)
         } else {
             answer(503, "{}")
