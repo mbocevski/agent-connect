@@ -10,6 +10,9 @@ export const SOUND_MS = 10 * 60 * 1000;
 // A start that takes longer than this is told as slow. It isn't ended: on a
 // slow device the next one would take as long.
 export const SLOW_MS = 30 * 1000;
+// How long a worker has to close its connection and files before it is ended by
+// force: one that hangs never does.
+export const END_MS = 2000;
 
 // "Free some storage" makes people clear the site's data, which is the member.
 const KEEP = "Don't clear this site's data: that deletes your identity and groups on this device for good.";
@@ -89,6 +92,11 @@ export class Supervisor {
   #calls = new Map();
   #next = 1;
   #running = false;
+  // The worker there is loaded, so it hears what it is asked.
+  #ready = false;
+  // Asked to end and not ended yet, and whether another is to begin then.
+  #leaving = null;
+  #waiting = false;
   #failures = 0;
   #since = 0;
   #timer = null;
@@ -126,6 +134,7 @@ export class Supervisor {
   // Ends the worker for good. A node that should end tidily is stopped first.
   stop() {
     this.#stopped = true;
+    this.#waiting = false;
     this.#cancel();
     this.#end();
   }
@@ -135,8 +144,11 @@ export class Supervisor {
     this.#timer = null;
   }
 
-  // Begins once more; a worker that can't even be made is a fault like others.
+  // Begins once more, when the last worker is gone; a worker that can't even be
+  // made is a fault like others.
   #again() {
+    this.#waiting = this.#leaving !== null;
+    if (this.#waiting) return true;
     try {
       this.#begin();
       return true;
@@ -151,6 +163,7 @@ export class Supervisor {
     this.#since = this.#time.now();
     const worker = this.#start();
     this.#worker = worker;
+    this.#ready = false;
     this.#slow = this.#time.after(SLOW_MS, () => {
       this.#slow = null;
       this.#tell({ state: "starting", why: "slow", help: HELP.slow });
@@ -170,7 +183,7 @@ export class Supervisor {
         return failed(rest[0]);
       }
       if (what === "ready") {
-        ready = true;
+        ready = this.#ready = true;
         // Its first message: the worker takes no port later.
         const person = this.#human && this.#person(worker);
         return this.#open((name, ...args) => this.#send(worker, name, args)).then(
@@ -253,14 +266,33 @@ export class Supervisor {
   // waits for them (storage.js, storage.rs), so two never have them. WebKit
   // may not end a loop that never leaves the module: that worker keeps them,
   // and the next ones say `held`, until the browser is closed.
+  //
+  // Before that it is asked to close them itself (worker.js), which cures a
+  // fault of Firefox's. One that isn't loaded yet has none.
   #end() {
-    this.#worker?.terminate();
+    const worker = this.#worker;
     this.#worker = null;
     this.#settled();
     this.#running = false;
     this.#port?.close();
     this.#port = null;
     this.#interrupt(() => true);
+    if (worker && this.#ready) this.#leave(worker);
+    else worker?.terminate();
+  }
+
+  #leave(worker) {
+    const gone = () => {
+      if (worker !== this.#leaving) return;
+      this.#time.cancel(timer);
+      this.#leaving = null;
+      worker.terminate();
+      if (this.#waiting) this.#again();
+    };
+    this.#leaving = worker;
+    const timer = this.#time.after(END_MS, gone);
+    worker.addEventListener("message", ({ data: [what] }) => what === "gone" && gone());
+    worker.postMessage(["end"]);
   }
 
   #failed(why) {
