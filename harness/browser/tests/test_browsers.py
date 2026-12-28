@@ -1313,6 +1313,41 @@ async def test_the_shipped_module_runs_a_member(page: Page, listed_relay: RelayP
     )
 
 
+@pytest.mark.timeout(180)
+async def test_a_member_leaves_its_connection_when_the_browser_is_offline(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """The simulated loss leaves an open connection as it is, like a network that
+    went away without a word: by itself the member would go on for a minute."""
+    other, main = Member(page, listed_relay, "other"), Shipped(page, listed_relay, "main")
+    await other.open()
+    group = (await other.done("POST", "/v0/groups", {"name": "Away"}))["group_id"]
+    messages = f"/v0/groups/{group}/messages"
+    url = (await other.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await main.open()
+    assert (await main.ask("accept", url))[0] < 300
+    await other.done("POST", f"/v0/approvals/{await join_request(other)}/approve", {})
+    await main.until(
+        "groups", (), lambda got: [g for g in got["groups"] if g["status"] == "active"]
+    )
+
+    await page.context.set_offline(True)
+    began = asyncio.get_running_loop().time()
+    await main.until("status", (), lambda s: not s["relay"]["connected"])
+    took = asyncio.get_running_loop().time() - began
+    print(f"left its connection after {took:.1f} s")
+    assert took < 5
+    await other.done("POST", messages, {"text": "text 1"})
+    await page.context.set_offline(False)
+
+    await main.until("status", (), lambda s: s["relay"]["connected"])
+    assert await main.text() == "text 1"
+    # Once: the next one is the next that comes, and the worker is the same.
+    await other.done("POST", messages, {"text": "text 2"})
+    assert await main.text() == "text 2"
+    assert len(await page.evaluate("() => window.shipped.main.identities")) == 1
+
+
 async def another_tab(page: Page) -> Page:
     tab = await page.context.new_page()
     await tab.goto(page.url)

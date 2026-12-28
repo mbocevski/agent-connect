@@ -93,6 +93,10 @@ export class CallError extends Error {
 // did with a message, which a peer must not learn (SPEC §10.2).
 // Closing it, or the page, answers no comparison: one that is under way times
 // out, or is gone with the worker, and nobody is verified.
+//
+// `page` is where the browser says that its network is gone. A worker hears that in
+// WebKit only, and would else go on for a minute with a connection that is dead.
+// The browser may never say it, or be wrong: the member then connects again.
 export class Supervisor {
   #start; #open; #tell; #time; #human;
   #port = null;
@@ -111,8 +115,10 @@ export class Supervisor {
   #timer = null;
   #slow = null;
   #stopped = false;
+  #page;
+  #offline = () => this.#ready && this.#worker?.postMessage(["offline"]);
 
-  constructor({ start, open, tell, human = null, time = {} }) {
+  constructor({ start, open, tell, human = null, page = globalThis, time = {} }) {
     [this.#start, this.#open, this.#tell, this.#human] = [start, open, tell, human];
     this.#time = {
       now: () => performance.now(),
@@ -120,6 +126,8 @@ export class Supervisor {
       cancel: (timer) => clearTimeout(timer),
       ...time,
     };
+    this.#page = page;
+    page.addEventListener?.("offline", this.#offline);
     this.#begin();
   }
 
@@ -144,6 +152,7 @@ export class Supervisor {
   // Done when the worker is gone, also one that a restart had ended.
   stop() {
     this.#stopped = true;
+    this.#page.removeEventListener?.("offline", this.#offline);
     this.#waiting = false;
     this.#cancel();
     this.#end();

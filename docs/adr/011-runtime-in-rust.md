@@ -389,6 +389,10 @@ contract.
     (lost state, another version's databases, refused settings). It then
     gives the application the reason and what helps, and starts again when
     the person asks, without the page being loaded anew. It deletes nothing.
+    When the browser says that its network is gone (`offline`), the page tells
+    the worker, which hears it by itself in WebKit only. The worker's script
+    closes the relay connection and the module hears at once that it broke, not
+    after the minute that an unanswered ping takes. It is a hint, never needed.
     The browser ends a worker that hangs too, and frees its lock and files
     only then; the new worker waits for both, so two never have the
     databases, and neither do two tabs. A start that takes longer than 30 s
