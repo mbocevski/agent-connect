@@ -7,13 +7,16 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use agentconnect_runtime::identity::{DB_KEY, IDENTITY, load_identity};
+use agentconnect_runtime::platform::{KeyStore as _, StorageError};
+use agentconnect_runtime::vfs_data_dir::FIRST_START;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
 use crate::host::{BrowserHost, HostError};
 use crate::keystore::BrowserKeyStore;
 use crate::node::{AgentHandle, BrowserNode, HumanHandle, check_settings};
-use crate::storage::{OPFS_VFS, OpfsStorage, backend};
+use crate::storage::{OPFS_VFS, OpfsStorage, OwnerLock, backend};
 
 /// How long a member's name may be.
 const NAME_MAX: usize = 64;
@@ -83,20 +86,77 @@ impl Opened {
 /// Open the member `name` of this origin, or make it: its keys in IndexedDB,
 /// its databases on OPFS. `settings` is JSON: `relay.url`,
 /// `daemon.display_name` and `policy`. `human` asks for the person's handle,
-/// which can't be had later. Once for each module, whatever becomes of it: a
+/// which can't be had later. With `identity`, that member is opened or none, and
+/// none is made. Once for each module, whatever becomes of it: a
 /// new worker tries again.
 ///
 /// # Errors
 ///
 /// An `Error` whose `why` is a word of [`crate::end::Why`]. Outside a
 /// dedicated worker, for a name or settings that are refused, and the second
-/// time, nothing was stored.
+/// time, nothing was stored; nor with `gone` and `another`, for an `identity`
+/// that isn't stored.
 #[wasm_bindgen(js_name = openMember)]
-pub async fn open_member(name: String, settings: String, human: bool) -> Result<Opened, JsValue> {
-    Ok(open(&name, &settings, human).await?)
+pub async fn open_member(
+    name: String,
+    settings: String,
+    human: bool,
+    identity: Option<String>,
+) -> Result<Opened, JsValue> {
+    Ok(open(&name, &settings, human, identity.as_deref()).await?)
 }
 
-async fn open(name: &str, settings: &str, human: bool) -> Result<Opened, HostError> {
+fn keystore_name(name: &str) -> String {
+    format!("agentconnect-{name}")
+}
+
+/// Whether member `name`, whose lock is held, is `identity`, from its keystore
+/// alone: another one's databases aren't opened, and nothing is made or changed.
+///
+/// # Errors
+///
+/// [`HostError::Gone`] if nothing is stored, or only a first start that never
+/// finished, which gave nobody an identity. [`HostError::Another`]. Else
+/// [`StorageError::Lost`] if a part is missing, or what the browser refuses.
+async fn is_stored(name: &str, lock: &OwnerLock, identity: &str) -> Result<(), HostError> {
+    let refused = |e| HostError::Storage(backend(e));
+    let lost = |what: &str| HostError::Storage(StorageError::Lost(what.into()));
+    let files = lock.has_files().await?;
+    let Some(keys) = BrowserKeyStore::find(&keystore_name(name))
+        .await
+        .map_err(refused)?
+    else {
+        return Err(if files {
+            lost("the keys are gone, but files remain")
+        } else {
+            HostError::Gone
+        });
+    };
+    let has = |secret: &str| keys.get(secret).map(|s| s.is_some()).map_err(refused);
+    if has(FIRST_START)? {
+        return Err(HostError::Gone);
+    }
+    if !has(IDENTITY)? {
+        return Err(lost("the identity is gone"));
+    }
+    // It is there, so none is made.
+    let stored = load_identity(&keys, None)
+        .map_err(|e| HostError::Node(agentconnect_runtime::node::NodeError::Identity(e)))?;
+    if stored.id() != identity {
+        return Err(HostError::Another);
+    }
+    if !files || !has(DB_KEY)? {
+        return Err(lost("the databases or their key are gone"));
+    }
+    Ok(())
+}
+
+async fn open(
+    name: &str,
+    settings: &str,
+    human: bool,
+    identity: Option<&str>,
+) -> Result<Opened, HostError> {
     // The first of all: elsewhere the storage fails too, but only once the
     // keys were made.
     if !js_sys::global().has_type::<web_sys::DedicatedWorkerGlobalScope>() {
@@ -115,10 +175,20 @@ async fn open(name: &str, settings: &str, human: bool) -> Result<Opened, HostErr
     // The lock first: opening the keystore copies every secret, and what the
     // worker that still has the lock stores after that would be missing here.
     // At a first start that is the member's identity.
-    let files = OpfsStorage::install(name).await?;
-    let keys = BrowserKeyStore::open(&format!("agentconnect-{name}"))
-        .await
-        .map_err(|e| HostError::Storage(backend(e)))?;
+    let lock = OwnerLock::take(name).await?;
+    if let Some(identity) = identity {
+        is_stored(name, &lock, identity).await?;
+    }
+    let files = OpfsStorage::install_under(lock).await?;
+    let keys = keystore_name(name);
+    let keys = match identity {
+        None => BrowserKeyStore::open(&keys).await.map(Some),
+        // The lock doesn't keep the browser from deleting the site's data since
+        // the look at it.
+        Some(_) => BrowserKeyStore::find(&keys).await,
+    }
+    .map_err(|e| HostError::Storage(backend(e)))?
+    .ok_or(HostError::Gone)?;
     let opened = BrowserHost::new(Arc::new(keys))
         .open_node(OPFS_VFS, &files.files, &settings, human)
         .await?;

@@ -8,6 +8,8 @@ export type Why =
   | "damaged"
   | "held"
   | "lost"
+  | "gone"
+  | "another"
   | "version"
   | "settings"
   | "worker"
@@ -49,6 +51,7 @@ export class Supervisor {
     open: (call: Call) => Promise<unknown>;
     tell: (state: State) => void;
     human?: ((person: PersonHandle) => void) | null;
+    page?: EventTarget;
     time?: {
       now?: () => number;
       after?: (ms: number, f: () => void) => unknown;

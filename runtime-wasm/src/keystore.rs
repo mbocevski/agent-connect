@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 #[wasm_bindgen(module = "/js/keystore.js")]
 extern "C" {
     #[wasm_bindgen(js_name = ksOpen, catch)]
-    async fn ks_open(name: &str, in_memory: bool) -> Result<JsValue, JsValue>;
+    async fn ks_open(name: &str, in_memory: bool, make: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = ksNewKey, catch)]
     async fn ks_new_key() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = ksWrap, catch)]
@@ -270,8 +270,33 @@ impl BrowserKeyStore {
     /// As [`BrowserKeyStore::open`], with `in_memory` for the fast tier in
     /// Node, which has WebCrypto but no IndexedDB.
     pub(crate) async fn open_in(name: &str, in_memory: bool) -> Result<Self, KeyStoreError> {
+        Self::found_or_made(name, in_memory, true)
+            .await?
+            .ok_or_else(|| backend("no keystore was made"))
+    }
+
+    /// The keystore kept in the IndexedDB database `name`, if there is one with
+    /// a wrapping key. Nothing is made.
+    ///
+    /// # Errors
+    ///
+    /// As [`BrowserKeyStore::open`].
+    pub async fn find(name: &str) -> Result<Option<Self>, KeyStoreError> {
+        Self::found_or_made(name, false, false).await
+    }
+
+    async fn found_or_made(
+        name: &str,
+        in_memory: bool,
+        make: bool,
+    ) -> Result<Option<Self>, KeyStoreError> {
         check_randomness()?;
-        let records = ks_open(name, in_memory).await.map_err(|e| js_failure(&e))?;
+        let records = ks_open(name, in_memory, make)
+            .await
+            .map_err(|e| js_failure(&e))?;
+        if records.is_null() {
+            return Ok(None);
+        }
         let loaded = call(&records, "load", &[]).await?;
         let key = Reflect::get(&loaded, &"key".into()).map_err(|e| js_failure(&e))?;
         let stored: Array = Reflect::get(&loaded, &"records".into())
@@ -284,6 +309,9 @@ impl BrowserKeyStore {
                     "lost state: the wrapping key is gone, but {} wrapped secrets remain",
                     stored.length()
                 )));
+            }
+            if !make {
+                return Ok(None);
             }
             let made = ks_new_key().await.map_err(|e| js_failure(&e))?;
             // The key stored: this one, or one another tab stored first.
@@ -321,7 +349,7 @@ impl BrowserKeyStore {
             id
         });
         OPEN.with(|o| o.borrow_mut().insert(id, Handles { records, key }));
-        Ok(Self {
+        Ok(Some(Self {
             shared: Shared {
                 id,
                 state: Arc::new(Mutex::new(State {
@@ -330,7 +358,7 @@ impl BrowserKeyStore {
                 })),
                 writing: Arc::default(),
             },
-        })
+        }))
     }
 
     /// Whether a change hasn't reached IndexedDB yet.

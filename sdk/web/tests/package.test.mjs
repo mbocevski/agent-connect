@@ -79,10 +79,10 @@ test("it carries its licence and those of the code in its module", () => {
   }
 });
 
-test("an application can import the package and its worker, nothing else", () => {
+test("an application can import the package, nothing else", () => {
   // The bindings' start function returns the module's memory, which holds the
   // member's keys.
-  assert.deepEqual(Object.keys(manifest.exports), [".", "./worker"]);
+  assert.deepEqual(Object.keys(manifest.exports), ["."]);
   assert.ok(!JSON.stringify(manifest.exports).includes("wasm"));
 });
 

@@ -8,7 +8,7 @@ import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
 
-function made({ open = async () => {}, tell = () => {}, refuse = () => false, human, hangs = false } = {}) {
+function made({ open = async () => {}, tell = () => {}, refuse = () => false, human, hangs = false, page } = {}) {
   // `slow` are the timers of a start that takes long, `timers` all others.
   const workers = [], told = [], timers = [], slow = [];
   const time = { at: 0 };
@@ -41,6 +41,7 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false, hu
     },
     open,
     human,
+    page,
     tell: (state) => {
       told.push(state);
       tell(state, supervisor);
@@ -139,6 +140,7 @@ const refused = (call, code) =>
 // "other". A person can still ask.
 {
   for (const [why, state, as] of [["lost", "gave_up", "lost"], ["version", "gave_up", "version"],
+    ["gone", "gave_up", "gone"], ["another", "gave_up", "another"],
     ["settings", "gave_up", "settings"], ["toString", "restarting", "other"], [undefined, "restarting", "other"]]) {
     const { supervisor, workers, told } = made({ open: async () => { throw Object.assign(new Error("no"), { why }); } });
     await workers[0].say("ready");
@@ -651,4 +653,69 @@ console.log("supervisor: a worker that ended is replaced, later each time, and n
   await assert.rejects(new Handle().createSyncAccessHandle(), /has ended/);
   assert.throws(() => new scope.WebSocket("later"), /has ended/);
   assert.deepEqual(opening, []);
+}
+
+// The browser has lost its network: the page tells the worker that is loaded,
+// and none that is ended or on its way out.
+{
+  const page = new EventTarget();
+  const { supervisor, workers, next } = made({ page });
+  const offline = () => page.dispatchEvent(new Event("offline"));
+  const told = (w) => w.sent.filter(([what]) => what === "offline").length;
+  offline();
+  await workers[0].say("ready");
+  assert.equal(told(workers[0]), 0, "one that isn't loaded has no connection");
+  offline();
+  offline();
+  assert.equal(told(workers[0]), 2);
+  await workers[0].say("ended", "storage");
+  offline();
+  await next();
+  await workers[1].say("ready");
+  offline();
+  assert.deepEqual(workers.map(told), [2, 1]);
+  await supervisor.stop();
+  offline();
+  assert.deepEqual(workers.map(told), [2, 1]);
+  // Nobody could stop one that couldn't even begin: it leaves nothing behind.
+  let listening = 0;
+  const other = { addEventListener: () => (listening += 1), removeEventListener() {} };
+  assert.throws(() => made({ page: other, refuse: () => true }), /no worker/);
+  assert.equal(listening, 0);
+}
+
+// The worker closes its connections then, and the module hears at once that they
+// broke: the relay, which can't be reached, would never answer the close. Its
+// files stay open, and it goes on.
+{
+  const said = [], heard = [];
+  class Socket extends EventTarget {
+    readyState = 1;
+    constructor(name) {
+      super();
+      this.name = name;
+      this.addEventListener("close", ({ wasClean, code }) => heard.push([this.name, wasClean, code]));
+    }
+    close() { this.readyState = 2; }
+  }
+  class Handle { async createSyncAccessHandle() { return { close: () => heard.push("file") }; } }
+  const scope = Object.assign(new EventTarget(), {
+    postMessage: (m) => said.push(m), WebSocket: Socket, FileSystemFileHandle: Handle,
+  });
+  const ask = async (...data) => {
+    scope.dispatchEvent(new MessageEvent("message", { data }));
+    await settled();
+  };
+  serve({ add: (a, b) => a + b }, scope);
+  const [one, two] = [new scope.WebSocket("one"), new scope.WebSocket("two")];
+  await new Handle().createSyncAccessHandle();
+  await ask("offline");
+  assert.deepEqual(heard, [["one", false, 1006], ["two", false, 1006]]);
+  assert.deepEqual([one.readyState, two.readyState], [2, 2]);
+  // Each once, and a later one like the first.
+  new scope.WebSocket("three");
+  await ask("offline");
+  assert.deepEqual(heard.slice(2), [["three", false, 1006]]);
+  await ask(1, "add", [1, 2]);
+  assert.deepEqual(said, [["ready"], [1, true, 3]]);
 }

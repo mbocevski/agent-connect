@@ -16,6 +16,8 @@ export type Reason =
   | "held"
   /** Part of the stored data is gone, so this member can't go on. */
   | "lost"
+  | "gone"
+  | "another"
   /** The stored data is from another version of this package. */
   | "version"
   /** The options are refused. */

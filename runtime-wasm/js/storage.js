@@ -36,6 +36,18 @@ export async function storageLock(name, waitMs) {
   }
 }
 
+// Whether the origin has the directory `name` at its top. None is made.
+export async function storageHas(name) {
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.getDirectoryHandle(name);
+    return true;
+  } catch (e) {
+    if (e?.name === "NotFoundError") return false;
+    throw e;
+  }
+}
+
 // Whether the origin's storage is persistent (not evicted under pressure).
 // Only a page can request it (navigator.storage.persist() is offered to a
 // window only); a worker can ask.

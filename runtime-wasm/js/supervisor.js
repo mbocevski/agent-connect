@@ -26,6 +26,8 @@ export const HELP = {
   damaged: `Stored data is damaged. Restart the browser and try again. If it stays like this, this member can't go on: ask to be invited again as a new one. ${KEEP}`,
   held: "Another tab or window runs this member. Go on there, or close it and try again. If that doesn't help, close the browser completely and open it again.",
   lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. ${KEEP}`,
+  gone: "This member isn't in this browser any more, so it can't go on: ask to be invited again as a new one. If it runs in another browser or on another device, go on there.",
+  another: `Another member is stored here, such as somebody else's who uses this browser. It stays as it is. Go on where your own member is, or ask to be invited again as a new one. ${KEEP}`,
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
   settings: "The application's settings are refused: they have to be corrected.",
   worker: "The member's program didn't load. Check the connection, then reload the page.",
@@ -33,7 +35,7 @@ export const HELP = {
   other: "Try again. If it goes on, reload the page.",
 };
 // Trying again by itself changes nothing about these.
-const HOPELESS = ["lost", "version", "settings"];
+const HOPELESS = ["lost", "gone", "another", "version", "settings"];
 
 // What a person reads whose application didn't ask for their handle (`human`
 // below), so that nobody can compare codes with them here, and nobody shows
@@ -91,6 +93,10 @@ export class CallError extends Error {
 // did with a message, which a peer must not learn (SPEC §10.2).
 // Closing it, or the page, answers no comparison: one that is under way times
 // out, or is gone with the worker, and nobody is verified.
+//
+// `page` is where the browser says that its network is gone. A worker hears that in
+// WebKit only, and would else go on for a minute with a connection that is dead.
+// The browser may never say it, or be wrong: the member then connects again.
 export class Supervisor {
   #start; #open; #tell; #time; #human;
   #port = null;
@@ -109,8 +115,10 @@ export class Supervisor {
   #timer = null;
   #slow = null;
   #stopped = false;
+  #page;
+  #offline = () => this.#ready && this.#worker?.postMessage(["offline"]);
 
-  constructor({ start, open, tell, human = null, time = {} }) {
+  constructor({ start, open, tell, human = null, page = globalThis, time = {} }) {
     [this.#start, this.#open, this.#tell, this.#human] = [start, open, tell, human];
     this.#time = {
       now: () => performance.now(),
@@ -119,6 +127,8 @@ export class Supervisor {
       ...time,
     };
     this.#begin();
+    this.#page = page;
+    page.addEventListener?.("offline", this.#offline);
   }
 
   // Calls the export `name` in the worker.
@@ -142,6 +152,7 @@ export class Supervisor {
   // Done when the worker is gone, also one that a restart had ended.
   stop() {
     this.#stopped = true;
+    this.#page.removeEventListener?.("offline", this.#offline);
     this.#waiting = false;
     this.#cancel();
     this.#end();

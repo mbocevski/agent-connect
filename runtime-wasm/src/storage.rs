@@ -94,6 +94,8 @@ extern "C" {
         name: &str,
         wait_ms: f64,
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(js_name = storageHas, catch)]
+    async fn storage_has(name: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen(js_name = storagePersisted)]
     async fn storage_persisted() -> wasm_bindgen::JsValue;
 }
@@ -116,12 +118,64 @@ pub const OWNER: &str = "agentconnect-storage";
 const HANDLE_WAIT: Duration = Duration::from_secs(3);
 const HANDLE_RETRY: Duration = Duration::from_millis(50);
 
+/// The lock that says which worker or tab owns a member's storage, held until
+/// it is dropped or its worker ends.
+pub struct OwnerLock {
+    owner: String,
+    release: js_sys::Function,
+}
+
+impl OwnerLock {
+    /// Takes the owner lock of member `name`. One that is let go soon is waited
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Held`] if another worker or tab has it;
+    /// [`HostError::Storage`] if the browser refuses.
+    pub async fn take(name: &str) -> Result<Self, HostError> {
+        let owner = format!("{OWNER}-{name}");
+        let release = storage_lock(&owner, HANDLE_WAIT.as_secs_f64() * 1000.0)
+            .await
+            .map_err(|e| backend(js_text(&e)))?;
+        if release.is_null() {
+            return Err(HostError::Held(
+                "another worker or tab owns this member's storage".into(),
+            ));
+        }
+        let release = release.into();
+        Ok(Self { owner, release })
+    }
+
+    /// The member's directory on OPFS.
+    fn directory(&self) -> String {
+        format!(".{}", self.owner)
+    }
+
+    /// Whether the member has a directory on OPFS. None is made.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Storage`] if OPFS refuses.
+    pub async fn has_files(&self) -> Result<bool, HostError> {
+        let has = storage_has(&self.directory()).await;
+        Ok(has.map_err(|e| backend(js_text(&e)))?.is_truthy())
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = self.release.call0(&wasm_bindgen::JsValue::NULL);
+    }
+}
+
 /// The storage on OPFS, owned by this worker: the SAH pool's files, and the
 /// lock that keeps every other worker and tab out while they are open.
 pub struct OpfsStorage {
     /// The pool's files.
     pub files: PoolFiles<sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil>,
-    release: Option<js_sys::Function>,
+    /// Let go after the files are ([`Drop`]), never before.
+    _lock: OwnerLock,
 }
 
 impl OpfsStorage {
@@ -137,19 +191,18 @@ impl OpfsStorage {
     /// has its files; [`HostError::Storage`] outside a dedicated worker, or
     /// if OPFS refuses.
     pub async fn install(name: &str) -> Result<Self, HostError> {
-        let owner = format!("{OWNER}-{name}");
-        let release = storage_lock(&owner, HANDLE_WAIT.as_secs_f64() * 1000.0)
-            .await
-            .map_err(|e| backend(js_text(&e)))?;
-        if release.is_null() {
-            return Err(HostError::Held(
-                "another worker or tab owns this member's storage".into(),
-            ));
-        }
-        let release: js_sys::Function = release.into();
+        Self::install_under(OwnerLock::take(name).await?).await
+    }
+
+    /// As [`OpfsStorage::install`], for the member whose lock this is.
+    ///
+    /// # Errors
+    ///
+    /// As [`OpfsStorage::install`].
+    pub async fn install_under(lock: OwnerLock) -> Result<Self, HostError> {
         let config = sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfgBuilder::new()
             .vfs_name(OPFS_VFS)
-            .directory(&format!(".{owner}"))
+            .directory(&lock.directory())
             .build();
         let deadline = DateClock.now() + HANDLE_WAIT;
         let util = loop {
@@ -164,7 +217,6 @@ impl OpfsStorage {
                     ..
                 }) => {
                     if DateClock.now() >= deadline {
-                        let _ = release.call0(&wasm_bindgen::JsValue::NULL);
                         return Err(HostError::Held(format!(
                             "the storage's files are still held after {} s, by a worker or \
                              tab that went away: try again",
@@ -175,15 +227,12 @@ impl OpfsStorage {
                         .sleep_until(DateClock.now() + HANDLE_RETRY)
                         .await;
                 }
-                Err(e) => {
-                    let _ = release.call0(&wasm_bindgen::JsValue::NULL);
-                    return Err(backend(e).into());
-                }
+                Err(e) => return Err(backend(e).into()),
             }
         };
         Ok(Self {
             files: PoolFiles(util),
-            release: Some(release),
+            _lock: lock,
         })
     }
 
@@ -193,21 +242,14 @@ impl OpfsStorage {
     ///
     /// [`StorageError::Backend`] if the pool can't pause (a database is
     /// still open); the lock is let go all the same.
-    pub fn release(mut self) -> Result<(), StorageError> {
-        let paused = self.files.0.pause().map_err(backend);
-        if let Some(release) = self.release.take() {
-            let _ = release.call0(&wasm_bindgen::JsValue::NULL);
-        }
-        paused
+    pub fn release(self) -> Result<(), StorageError> {
+        self.files.0.pause().map_err(backend)
     }
 }
 
 impl Drop for OpfsStorage {
     fn drop(&mut self) {
-        if let Some(release) = self.release.take() {
-            let _ = self.files.0.pause();
-            let _ = release.call0(&wasm_bindgen::JsValue::NULL);
-        }
+        let _ = self.files.0.pause();
     }
 }
 

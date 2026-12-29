@@ -217,13 +217,13 @@ test("only onPerson gets the person's controls, once and before the member", asy
 test("without onPerson no handle is asked for, and nobody listens to clicks", async () => {
   await opened({ onPerson: undefined });
   assert.equal(worker.port, undefined);
-  assert.deepEqual(worker.agents[0].at(-1), false);
-  assert.deepEqual(heard, {});
+  assert.deepEqual(worker.agents[0][3], false);
+  assert.deepEqual(Object.keys(heard), ["offline"]);
 });
 
 test("after stop nothing is listened to and nothing answers", async () => {
   await opened();
-  assert.deepEqual(Object.keys(heard).sort(), ["click", "keydown", "keyup"]);
+  assert.deepEqual(Object.keys(heard).sort(), ["click", "keydown", "keyup", "offline"]);
   const comparison = await compared();
   const stopped = member.stop();
   await settled();
