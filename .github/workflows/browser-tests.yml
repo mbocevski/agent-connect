@@ -1,7 +1,8 @@
 # The browser member's headless-browser set (ADR-011 phase 4, the harness's
 # browser host): runtime-wasm in headless Chromium, Firefox and WebKit against
 # the harness relay (just test-browser). Called from nightly.yml; also runs on
-# a pull request that changes the set itself or runtime-wasm, and on demand.
+# a pull request that changes the set itself, runtime-wasm or the browser
+# package, and on demand.
 # A change in runtime/ or core/ doesn't start it on the pull request: nearly
 # every one has one, and this takes half an hour. `just merge-train --batch`
 # starts it on the train branch instead (TESTING.md). Non-gating for a pull
@@ -21,6 +22,9 @@ on:
     paths:
       - "harness/browser/**"
       - "runtime-wasm/**"
+      - "sdk/web/**"
+      - "scripts/web.sh"
+      - "scripts/packaged-page.sh"
       - "scripts/browser-tests.sh"
       - ".github/workflows/browser-tests.yml"
 
@@ -58,7 +62,9 @@ jobs:
           save-if: false
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          tool: just,wasm-bindgen@0.2.129
+          tool: just
+      # With wasm-opt too: the browser package is tested as a release builds it.
+      - uses: ./.github/actions/wasm-tools
       # Builds the workspace's Rust modules, about 7 to 9 minutes. As a step of its
       # own, since the next `uv run` would do it within that step's limit.
       - run: uv sync --all-packages --group browser
