@@ -7,16 +7,19 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use agentconnect_runtime::identity::{DB_KEY, IDENTITY, load_identity};
-use agentconnect_runtime::platform::{KeyStore as _, StorageError};
+use agentconnect_core::clock::Clock as _;
+use agentconnect_runtime::identity::{DB_KEY, IDENTITY, IdentityError, load_identity};
+use agentconnect_runtime::platform::{KeyStore as _, StorageError, Timer as _};
 use agentconnect_runtime::vfs_data_dir::FIRST_START;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
+use crate::browser::DateClock;
 use crate::host::{BrowserHost, HostError};
-use crate::keystore::BrowserKeyStore;
+use crate::keystore::{self, BrowserKeyStore};
 use crate::node::{AgentHandle, BrowserNode, HumanHandle, check_settings};
-use crate::storage::{OPFS_VFS, OpfsStorage, OwnerLock, backend};
+use crate::storage::{HANDLE_RETRY, HANDLE_WAIT, OPFS_VFS, OpfsStorage, OwnerLock, backend};
+use crate::transport::BrowserTimer;
 
 /// How long a member's name may be.
 const NAME_MAX: usize = 64;
@@ -106,6 +109,28 @@ pub async fn open_member(
     Ok(open(&name, &settings, human, identity.as_deref()).await?)
 }
 
+/// Delete the member `name` of this origin for good: its keys, then its databases.
+/// Nothing is made, no group is left, and nobody is told. With `identity`, no other
+/// member than that one: if what is stored can't be read, nothing is deleted, unless
+/// the person read just that and wants it all the same (`unread`). Also one that
+/// doesn't open. Once for each module, which opens no member then.
+///
+/// # Errors
+///
+/// An `Error` whose `why` is a word of [`crate::end::Why`]. With `held` (another
+/// worker or tab has the member), `another`, `damaged` (nobody can tell which member
+/// is stored) and `settings` nothing was deleted. With any other, nobody knows how
+/// much was: each later start says `lost`, or opens the member if nothing was, and
+/// deleting it again finishes it.
+#[wasm_bindgen(js_name = deleteMember)]
+pub async fn delete_member(
+    name: String,
+    identity: Option<String>,
+    unread: bool,
+) -> Result<(), JsValue> {
+    Ok(delete(&name, identity.as_deref(), unread).await?)
+}
+
 fn keystore_name(name: &str) -> String {
     format!("agentconnect-{name}")
 }
@@ -151,12 +176,77 @@ async fn is_stored(name: &str, lock: &OwnerLock, identity: &str) -> Result<(), H
     Ok(())
 }
 
-async fn open(
-    name: &str,
-    settings: &str,
-    human: bool,
-    identity: Option<&str>,
-) -> Result<Opened, HostError> {
+/// Whose keys are stored, or `None` if nobody's are. Nothing is made. A read can fail
+/// for a moment only, so it is tried again for a while.
+///
+/// # Errors
+///
+/// [`StorageError::Corrupt`] if nobody can tell.
+async fn stored_identity(store: &str) -> Result<Option<String>, StorageError> {
+    let deadline = DateClock.now() + HANDLE_WAIT;
+    loop {
+        if let Ok(stored) = read_identity(store).await {
+            return Ok(stored);
+        }
+        // The mark has taken the place of the keys, for good.
+        if matches!(keystore::is_marked(store).await, Ok(true)) {
+            return Ok(None);
+        }
+        if DateClock.now() >= deadline {
+            return Err(StorageError::Corrupt("the member's keys".into()));
+        }
+        BrowserTimer
+            .sleep_until(DateClock.now() + HANDLE_RETRY)
+            .await;
+    }
+}
+
+async fn read_identity(store: &str) -> Result<Option<String>, IdentityError> {
+    let Some(keys) = BrowserKeyStore::find(store).await? else {
+        return Ok(None);
+    };
+    let stored = match keys.get(IDENTITY) {
+        Ok(Some(_)) => load_identity(&keys, None).map(|identity| Some(identity.id().to_owned())),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.into()),
+    };
+    keys.close();
+    stored
+}
+
+async fn delete(name: &str, identity: Option<&str>, unread: bool) -> Result<(), HostError> {
+    let refused = |e| HostError::Storage(backend(e));
+    in_a_worker_as(name)?;
+    if OPENED.replace(true) {
+        return Err(HostError::Opened);
+    }
+    let lock = OwnerLock::take(name).await?;
+    let store = keystore_name(name);
+    // Another tab can have deleted the member and made a new one since the person
+    // read whom this deletes. In doubt nothing is deleted.
+    if let Some(asked) = identity {
+        match stored_identity(&store).await {
+            Ok(Some(stored)) if asked != stored => return Err(HostError::Another),
+            Err(e) if !unread => return Err(e.into()),
+            _ => {}
+        }
+    }
+    // From the mark on no start opens this member or makes a new one, however much
+    // of the files is gone. A keystore that takes no mark is damaged: it goes at
+    // once, and a new one takes the mark. Until then the files without their keys
+    // are lost state too.
+    let files = lock.has_files().await?;
+    if keystore::mark(&store, files).await.is_err() {
+        keystore::delete(&store).await.map_err(refused)?;
+        // Where no keystore can be opened at all, no member can be made either.
+        let _ = keystore::mark(&store, files).await;
+    }
+    lock.remove_files().await?;
+    keystore::delete(&store).await.map_err(refused)
+}
+
+/// Refuses what isn't a dedicated worker, and a name that no member can have.
+fn in_a_worker_as(name: &str) -> Result<(), HostError> {
     // The first of all: elsewhere the storage fails too, but only once the
     // keys were made.
     if !js_sys::global().has_type::<web_sys::DedicatedWorkerGlobalScope>() {
@@ -166,6 +256,16 @@ async fn open(
     if name.is_empty() || name.len() > NAME_MAX || !name.bytes().all(allowed) {
         return Err(HostError::Name);
     }
+    Ok(())
+}
+
+async fn open(
+    name: &str,
+    settings: &str,
+    human: bool,
+    identity: Option<&str>,
+) -> Result<Opened, HostError> {
+    in_a_worker_as(name)?;
     let settings: Map<String, Value> = serde_json::from_str(settings)
         .map_err(|_| HostError::Config("the settings aren't a JSON object".into()))?;
     check_settings(&settings)?;
@@ -176,6 +276,14 @@ async fn open(
     // worker that still has the lock stores after that would be missing here.
     // At a first start that is the member's identity.
     let lock = OwnerLock::take(name).await?;
+    // Before the look at the parts, and before a file or a key is made.
+    if keystore::is_marked(&keystore_name(name))
+        .await
+        .map_err(|e| HostError::Storage(backend(e)))?
+    {
+        let what = "a deletion of this member didn't finish";
+        return Err(HostError::Storage(StorageError::Lost(what.into())));
+    }
     if let Some(identity) = identity {
         is_stored(name, &lock, identity).await?;
     }

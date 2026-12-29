@@ -1,5 +1,5 @@
 {
-  "functions": ["onEnd", "openMember"],
+  "functions": ["deleteMember", "onEnd", "openMember"],
   "classes": {
     "AgentHandle": ["call"],
     "HumanHandle": ["call"],

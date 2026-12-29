@@ -25,7 +25,7 @@ export const HELP = {
   storage: `The stored data can't be used now. The device may be full, or the data may be damaged. Free space elsewhere on the device, restart the browser and try again. ${KEEP}`,
   damaged: `Stored data is damaged. Restart the browser and try again. If it stays like this, this member can't go on: ask to be invited again as a new one. ${KEEP}`,
   held: "Another tab or window runs this member. Go on there, or close it and try again. If that doesn't help, close the browser completely and open it again.",
-  lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. ${KEEP}`,
+  lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. If you were deleting it, delete it again: that finishes it. ${KEEP}`,
   gone: "This member isn't in this browser any more, so it can't go on: ask to be invited again as a new one. If it runs in another browser or on another device, go on there.",
   another: `Another member is stored here, such as somebody else's who uses this browser. It stays as it is. Go on where your own member is, or ask to be invited again as a new one. ${KEEP}`,
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",

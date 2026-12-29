@@ -100,3 +100,15 @@ NO_KEYS = """(name) => new Promise((done, fail) => {
   gone.onsuccess = () => done();
   gone.onerror = gone.onblocked = () => fail(new Error("not deleted"));
 })"""
+
+# Damages the keystore `name` for good: its secrets stay, and nothing opens them.
+NO_WRAPPING = """(name) => new Promise((done, fail) => {
+  const opening = indexedDB.open(name);
+  opening.onerror = () => fail(opening.error);
+  opening.onsuccess = () => {
+    const db = opening.result, tx = db.transaction("wrapping", "readwrite");
+    tx.objectStore("wrapping").delete("key");
+    tx.oncomplete = () => { db.close(); done(); };
+    tx.onabort = () => fail(tx.error);
+  };
+})"""

@@ -59,6 +59,7 @@ function worker({ port = false } = {}) {
         stop: async () => made.push("stopped"),
       };
     },
+    deleteMember: async (...given) => void made.push(["deleted", ...given]),
   }, scope);
   const say = (data, ports = []) =>
     scope.dispatchEvent(Object.assign(new Event("message"), { data, ports, origin: "" }));
@@ -88,7 +89,7 @@ const settings = { relay: { url: "wss://relay.example.org" } };
 
   // Nothing of the person's on the page's own channel, nor a route by name, nor
   // anything of the module's.
-  for (const name of ["stay", "compare", "same", "call", "openMember", "memory", "takeHuman", "constructor"]) {
+  for (const name of ["deleteMember", "stay", "compare", "same", "call", "openMember", "memory", "takeHuman", "constructor"]) {
     assert.deepEqual((await ask(name, "GET", "/v0/groups")).slice(0, 2), [false, "no such call"], name);
   }
   for (const name of ["open", "stop", "accept", "send"]) {
@@ -135,5 +136,14 @@ for (const [port, asks] of [[false, true], [true, false], [false, undefined]]) {
 {
   const { ask } = worker();
   assert.deepEqual(await ask("open", "main", settings, false), [true, PEER]);
+}
+// A deletion opens no member. No agent has it.
+{
+  const { ask, person, made } = worker({ port: true });
+  assert.deepEqual((await ask("deleteMember", "main", PEER)).slice(0, 2), [false, "no such call"]);
+  // Only `true` says that the person read that nobody knows which member it is.
+  assert.deepEqual(await person("deleteMember", "main", PEER, "more"), [true, undefined]);
+  assert.deepEqual(await person("deleteMember", "main", PEER, true, "more"), [true, undefined]);
+  assert.deepEqual(made, [["deleted", "main", PEER, false], ["deleted", "main", PEER, true]]);
 }
 console.log("calls: a page asks for what is listed, and names no route");

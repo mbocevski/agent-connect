@@ -18,7 +18,7 @@ Opens a member in a worker of its own and gives a `Member`. It fails with an
 | `onState` | Gets each `State` |
 | `onMessage` | Gets each message. Handled when it resolves; delivered again if it fails |
 | `onGroups` | A group changed: read `groups()` again |
-| `onPerson` | Gets the `Person`, once |
+| `onPerson` | Gets the `Person`, once, before the member is open |
 
 ### `State`
 
@@ -99,10 +99,20 @@ need a click of the person, each one of its own.
 | `stay(groupId)` ● | The answer to a request that everyone leaves |
 | `notices(seen)` | The next 200 notices after `seen`, and whether there are `more`. `seen` and all before it count as read and may be deleted: pass only what the person saw |
 | `onNotices(there)` | Calls `there` when there may be new ones |
+| `deleteMember()` | Deletes nothing yet: gives a `Deletion`. Works for a member that doesn't open too |
 
 A notice has an `id`, when it came (`at`), its `kind`, the `groupId` and the
 `identity` that it is about, `stoppedBy` as in a comparison, and a `text` in the
 package's words.
+
+### `Deletion`
+
+| Name | What it is |
+| --- | --- |
+| `identity` | The member it deletes, or `null` if that isn't known |
+| `groups` | How many groups it is in, or `null` if that can't be read |
+| `text` | What is lost: show it in full before the person confirms |
+| `confirm()` ● | Stops the member and deletes it from this browser. After `held`, `another`, `damaged`, `settings` and `worker` nothing was deleted; after `interrupted` nobody knows, and deleting again finishes it |
 
 ### `Comparison`
 

@@ -1,13 +1,14 @@
 // The person's part: comparing codes, leaving, staying and their notices, over
 // the person's own handle. What it answers goes to `Person` and nowhere else.
 import { Clicks } from "./clicks.js";
+import { deletion, lost, type Holds } from "./deletion.js";
 import { EMOJI } from "./emoji.js";
 import { answered, failed, refusal, type Answer } from "./errors.js";
 import type { Ask, Messages } from "./messages.js";
 import type { AgentRoutes, PersonRoutes } from "./routes.gen.js";
 import type { PersonHandle } from "./runtime/supervisor.js";
 import { HELP, ended, notice } from "./texts.js";
-import type { Code, CompareOptions, Comparison, Confirmed, LabelsDiffer, Notice, OnPerson, Person } from "./types.js";
+import type { Code, CompareOptions, Comparison, Confirmed, Deletion, LabelsDiffer, Notice, OnPerson, Person } from "./types.js";
 
 type Run = PersonRoutes["GET /v0/groups/{gid}/sas/runs/{run}"]["response"];
 type Labels = PersonRoutes["POST /v0/groups/{gid}/sas/runs/{run}/labels"]["response"];
@@ -34,6 +35,10 @@ const LONGEST_MS = 10_000;
 // wait behind them, and this often the application hears of it.
 const PAGE = 200;
 const FULL_MS = 5000;
+// How long the groups may take to be read for what a deletion says.
+const READ_MS = 5000;
+// How long clicks are still heard for a deletion once the member is over.
+const LINGER_MS = 5 * 60_000;
 
 const IDENTITY = /^ac:v0:[A-Za-z0-9_-]{43}$/;
 const LABEL = /^[0-9a-f]{8}$/;
@@ -101,17 +106,35 @@ function noticeOf({ seq, at, type, group_id, data }: Events[number]): Notice {
   };
 }
 
+/** What a deletion needs of `openMember`. */
+export interface Deleting {
+  readonly name: string;
+  readonly identity: () => string | null;
+  /** Ends the member for good, and then deletes the one with this identity, or with
+   * `unread` the one that can't be read. */
+  readonly run: (identity: string | null, unread: boolean) => Promise<void>;
+}
+
 export class PersonSide {
   readonly #request: Ask;
+  readonly #deleting: Deleting;
   readonly #messages: Messages | undefined;
   readonly #onPerson: OnPerson;
   readonly #safely: (call: () => void) => void;
   readonly #clicks = new Clicks();
   readonly #person: Person;
   #handle: PersonHandle | null = null;
-  #given = false;
   /** Nothing is asked any more. */
   #over = false;
+  /** Nor can the member be deleted: the application stopped it, or it is gone. */
+  #closed = false;
+  /** A deletion was handed out, which waits for a click. */
+  #offered = false;
+  /** A deletion found that the stored member can't be read. The next one says so. */
+  #unread = false;
+  /** The deletion that was confirmed and isn't over. */
+  #going: Promise<void> | undefined;
+  #linger: ReturnType<typeof setTimeout> | undefined;
   /** Groups whose codes differ, until that is recorded. */
   readonly #differing = new Map<string, Promise<void>>();
   /** Groups that wait for the answer to other labels. */
@@ -133,8 +156,14 @@ export class PersonSide {
   #looking = false;
 
   /** `request` asks what an agent may ask too. */
-  constructor(given: { request: Ask; messages: Messages | undefined; onPerson: OnPerson; safely: (call: () => void) => void }) {
-    [this.#request, this.#messages] = [given.request, given.messages];
+  constructor(given: {
+    request: Ask;
+    messages: Messages | undefined;
+    onPerson: OnPerson;
+    safely: (call: () => void) => void;
+    deleting: Deleting;
+  }) {
+    [this.#request, this.#messages, this.#deleting] = [given.request, given.messages, given.deleting];
     [this.#onPerson, this.#safely] = [given.onPerson, given.safely];
     this.#person = Object.freeze({
       compare: (groupId, identity, options) => this.#compare(groupId, identity, options),
@@ -146,17 +175,20 @@ export class PersonSide {
         if (typeof there !== "function") throw refusal("bad_request");
         [this.#hint, this.#fresh] = [there, true];
       },
+      deleteMember: () => this.#deleteMember(),
     } satisfies Person);
     this.#clicks.listen();
+  }
+
+  /** Gives the person's controls to the application. */
+  give(): void {
+    this.#safely(() => this.#onPerson(this.#person));
   }
 
   /** The handle to a worker that opened the member. The one before is over. */
   got(handle: PersonHandle): void {
     [this.#handle, this.#fresh] = [handle, true];
     this.#wake();
-    if (this.#given) return;
-    this.#given = true;
-    this.#safely(() => this.#onPerson(this.#person));
   }
 
   /** Before the member stops: gives what isn't recorded `ms` more. */
@@ -187,10 +219,76 @@ export class PersonSide {
     for (const groupId of this.#ended) void this.#endedStill(groupId);
   }
 
-  close(): void {
+  /** The member is over. With `closed`, nobody can delete it from here either. */
+  close(closed = false): void {
     this.#over = true;
-    this.#clicks.close();
+    this.#closed ||= closed;
+    this.#hear();
     this.#wake();
+  }
+
+  /** The application stops the member: it can't be deleted from here any more. */
+  forbid(): void {
+    this.#closed = true;
+    if (this.#over) this.#hear();
+  }
+
+  /** Clicks are heard as long as they can answer something. Once the member is
+   * over, that is a deletion, and only for a while. */
+  #hear(): void {
+    clearTimeout(this.#linger);
+    if (this.#over && (this.#closed || !this.#offered)) return this.#clicks.close();
+    this.#clicks.listen();
+    if (this.#over) this.#linger = setTimeout(() => this.#clicks.close(), LINGER_MS);
+  }
+
+  // -- deleting -----------------------------------------------------------------
+
+  async #deleteMember(): Promise<Deletion> {
+    if (this.#closed) throw refusal("not_running");
+    const { name } = this.#deleting;
+    const holds = await this.#holds();
+    if (this.#closed) throw refusal("not_running");
+    this.#offered = true;
+    this.#hear();
+    const identity = this.#deleting.identity();
+    const unread = this.#unread;
+    const since = performance.now();
+    const click = () => {
+      if (this.#closed) throw refusal("not_running");
+      // Longer, for the next one if this one is refused.
+      this.#hear();
+      this.#clicks.take(since, true);
+    };
+    const told = { identity: unread ? null : identity, groups: holds.groups, text: lost(name, identity, holds, unread) };
+    return deletion(told, click, () => this.#delete(identity, unread));
+  }
+
+  #delete(identity: string | null, unread: boolean): Promise<void> {
+    return (this.#going ??= this.#deleting.run(identity, unread).then(
+      () => this.close(true),
+      (e) => {
+        this.#going = undefined;
+        this.#unread = (e as { code?: unknown }).code === "damaged";
+        throw e;
+      },
+    ));
+  }
+
+  /** What it is in, as far as that can be read soon. */
+  async #holds(): Promise<Holds> {
+    const holds: { groups: number | null; owner: boolean | null } = { groups: null, owner: null };
+    const read = async () => {
+      const { groups } = (await this.#request("groups")) as { groups: Rows };
+      const active = groups.filter(({ status }) => status === "active");
+      holds.groups = active.length;
+      const all = await Promise.all(active.map(({ group_id }) => this.#request("group", group_id) as Promise<Group>));
+      holds.owner = all.some(({ members }) => members.some(({ self, role }) => self && role === "owner"));
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([read().catch(() => {}), new Promise((done) => (timer = setTimeout(done, READ_MS)))]);
+    clearTimeout(timer);
+    return { ...holds };
   }
 
   #wake(): void {
@@ -381,7 +479,7 @@ export class PersonSide {
   }
 
   async #sayDifferent(groupId: string, run?: string): Promise<void> {
-    if (this.#over) throw refusal("not_running");
+    if (this.#over || !this.#handle) throw refusal("not_running");
     // Before anything is asked: nothing more of this group reaches the handler.
     this.#messages?.block(groupId);
     let wasActive = run !== undefined;

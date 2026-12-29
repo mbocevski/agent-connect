@@ -132,8 +132,9 @@ export type OnGroups = () => void;
 // `same`, `otherStarted` and `otherLabels` need one from after the `Comparison`
 // that they belong to.
 
-/** An option of `openMember`. Called once, before `openMember` is done, with the
- * controls for the person. Nobody else gets them: not `Member`, not `onMessage`,
+/** An option of `openMember`. Called once, before the member is open, with the
+ * controls for the person. Until it is open they fail with `not_running`, except
+ * `deleteMember`, which works for a member that doesn't open too. Nobody else gets them: not `Member`, not `onMessage`,
  * not `onState`. Keep them in the part of the page that the person uses, and
  * give them to no agent. The same object goes on working after a restart. */
 export type OnPerson = (person: Person) => void;
@@ -160,6 +161,27 @@ export interface Person {
    * the worker, then when some came, and every few seconds while more than 200
    * are unread. No content. A later function replaces the one before. */
   onNotices(there: () => void): void;
+  /** Deletes nothing yet: it says what would be lost, for the person to read. Not
+   * after `stop()`, nor once the member was deleted. */
+  deleteMember(): Promise<Deletion>;
+}
+
+/** What a deletion takes away. Show `text` in full before the person confirms. */
+export interface Deletion {
+  /** The member it deletes, and no other. `null` if that isn't known, as for one
+   * that never opened, or after `damaged`: then the text has its `name`. */
+  readonly identity: string | null;
+  /** How many groups it is in, or `null` if that can't be read now. */
+  readonly groups: number | null;
+  readonly text: string;
+  /** CLICK, from after `deleteMember()` was done; the second one of a double click
+   * doesn't count. Stops the member and deletes its identity, groups and messages
+   * from this browser for good. It leaves no group and makes no new member.
+   * `held`, `another`, `damaged`, `settings`, `worker`: nothing was deleted. After
+   * `damaged` nobody can tell which member is stored: the next `deleteMember()` says
+   * so in its text, and deletes it all the same. `interrupted`: nobody knows, and
+   * deleting again finishes it. */
+  confirm(): Promise<void>;
 }
 
 export interface CompareOptions {

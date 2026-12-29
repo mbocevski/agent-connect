@@ -27,6 +27,7 @@ const after = async (ms) => {
 // -- a page with a person -------------------------------------------------------
 
 let heard, active;
+const LISTENERS = ["click", "keydown", "keyup"];
 globalThis.addEventListener = (type, handler) => (heard[type] = handler);
 globalThis.removeEventListener = (type, handler) => heard[type] === handler && delete heard[type];
 Object.defineProperty(globalThis.navigator, "userActivation", { configurable: true, get: () => active });
@@ -42,7 +43,7 @@ function click(more) {
 
 // -- a member -------------------------------------------------------------------
 
-let workers, agent, human, opens;
+let workers, agent, human, opens, hangs, deletes;
 
 class Worker extends EventTarget {
   agents = [];
@@ -59,6 +60,7 @@ class Worker extends EventTarget {
       this.port = port;
       port.onmessage = ({ data: [n, asked, given] }) => {
         this.humans.push([asked, ...given]);
+        if (asked === "deleteMember") return deletes(this, (...answered) => port.postMessage([n, ...answered]));
         const said = answer(human, asked, given);
         if (said !== undefined) port.postMessage([n, true, said]);
       };
@@ -66,6 +68,7 @@ class Worker extends EventTarget {
     }
     if (call === "end") return void queueMicrotask(() => this.say("gone"));
     this.agents.push([name, ...args]);
+    if (name === "open" && hangs) return;
     if (name === "open") return void queueMicrotask(() => this.say(call, true, ME));
     if (name === "stop") return void queueMicrotask(() => this.say(call, true));
     const said = answer(agent, name, args);
@@ -119,6 +122,7 @@ let member, person, worker, states, got, handle, queue;
 beforeEach(() => {
   [workers, heard, active, opens] = [[], {}, { isActive: false }, 0];
   [states, got, handle, queue] = [[], [], () => {}, []];
+  [hangs, deletes] = [false, (_, answers) => answers(true)];
   globalThis.Worker = Worker;
   globalThis.reportError = () => {};
   mock.timers.reset();
@@ -963,4 +967,255 @@ test("each notice that a browser shows has a text, and the emoji are the runtime
   const read = (name) => JSON.parse(readFileSync(new URL(`../../../testdata/${name}`, import.meta.url), "utf8"));
   assert.deepEqual([...NOTICES].sort(), [...read("runtime-human-events.json").shown_in_browser].sort());
   assert.deepEqual(EMOJI, read("sas-emoji.json").map((e) => [e.emoji, e.description]));
+});
+
+// -- deleting the member ----------------------------------------------------------
+
+// What `deleteMember` answers. It needs the port of the agent's worker to answer.
+async function offered() {
+  const offer = person.deleteMember();
+  await settled();
+  return offer;
+}
+// A click, then `confirm`, until it is done or waits for its worker.
+async function confirmed(deletion, more) {
+  await new Promise((done) => setImmediate(done));
+  click(more);
+  const done = deletion.confirm();
+  done.catch(() => {});
+  await settled();
+  const deleting = workers.at(-1);
+  if (deleting !== worker) deleting.say("ready");
+  await settled();
+  return { done, deleting };
+}
+const groupOf = (role) => ok({ members: [{ self: true, role }, { self: false, role: "member" }] });
+
+test("a deletion says first what is lost, and then deletes with a click for it", async () => {
+  await opened();
+  agent.groups = ok({ groups: [{ group_id: G, status: "active", name: EVIL }, { group_id: "h", status: "left" }] });
+  const deletion = await offered();
+  assert.deepEqual([deletion.identity, deletion.groups], [ME, 1]);
+  assert.ok(deletion.text.includes(ME) && deletion.text.includes("1 group") && deletion.text.includes("can't be undone"));
+  assert.ok(!deletion.text.includes("own"), "it owns none");
+  assert.doesNotMatch(deletion.text, /somebody else's/);
+  assert.equal(workers.length, 1, "nothing is deleted yet");
+
+  await refused(deletion.confirm(), "needs_click");
+  click({ isTrusted: false });
+  await refused(deletion.confirm(), "needs_click");
+  assert.equal(workers.length, 1);
+
+  const { done, deleting } = await confirmed(deletion);
+  await done;
+  assert.deepEqual(deleting.humans, [["deleteMember", "main", ME, false]]);
+  assert.deepEqual(deleting.agents, []);
+  assert.ok(worker.agents.some(([name]) => name === "stop"), "the member was stopped first");
+  // It is over: nothing starts, and nothing is deleted again.
+  await deletion.confirm();
+  await refused(person.deleteMember(), "not_running");
+  await after(10 * 60_000);
+  assert.equal(workers.length, 2);
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), []);
+});
+
+test("the click that asked for a deletion doesn't confirm it, nor its double click", async () => {
+  await opened();
+  click();
+  const deletion = await offered();
+  await refused(deletion.confirm(), "needs_click");
+  await new Promise((done) => setImmediate(done));
+  click({ detail: 2 });
+  await refused(deletion.confirm(), "needs_click");
+  const { done } = await confirmed(deletion, { detail: 0 });
+  await done;
+});
+
+test("a deletion that is confirmed twice is one", async () => {
+  await opened();
+  const [first, second] = [await offered(), await offered()];
+  let answers;
+  deletes = (_, done) => (answers = done);
+  const { done } = await confirmed(first);
+  assert.equal(first.confirm(), first.confirm());
+  const other = await confirmed(second);
+  assert.equal(workers.length, 2);
+  answers(true);
+  await Promise.all([done, other.done]);
+});
+
+test("a deletion says whether a group loses its owner, and what isn't known", async () => {
+  await opened();
+  agent.group = groupOf("owner");
+  assert.match((await offered()).text, /It owns a group, which is left without an owner/);
+  agent.group = groupOf("admin");
+  assert.doesNotMatch((await offered()).text, /own/);
+  // It answers nothing more.
+  agent.group = undefined;
+  let offer = person.deleteMember();
+  await settled();
+  await after(5000);
+  let deletion = await offer;
+  assert.equal(deletion.groups, 1);
+  assert.match(deletion.text, /If it owns a group/);
+  agent.groups = undefined;
+  offer = person.deleteMember();
+  await settled();
+  await after(5000);
+  deletion = await offer;
+  assert.equal(deletion.groups, null);
+  assert.match(deletion.text, /If it owns a group/);
+});
+
+test("the person can delete a member that doesn't open", async () => {
+  const opening = openMember({
+    relay: "wss://relay.example.org", name: "main", displayName: "Ada", onPerson: (one) => (person = one),
+  });
+  opening.catch(() => {});
+  worker = workers[0];
+  // Nothing else works yet.
+  click();
+  await refused(person.compare(G, PEER), "not_running");
+  await refused(person.different(G), "not_running");
+  await refused(person.notices(), "not_running");
+  worker.say("ended", "lost");
+  await refused(opening, "lost");
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), [], "no click is heard for nothing");
+
+  const deletion = await offered();
+  assert.deepEqual([deletion.identity, deletion.groups], [null, null]);
+  assert.match(deletion.text, /"main".*isn't known/);
+  assert.match(deletion.text, /may be somebody else's/);
+  const { done, deleting } = await confirmed(deletion);
+  await done;
+  assert.deepEqual(deleting.humans, [["deleteMember", "main", undefined, false]]);
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), []);
+});
+
+test("clicks are heard for a while only once the member is over", async () => {
+  const opening = openMember({
+    relay: "wss://relay.example.org", name: "main", displayName: "Ada", identity: ME, onPerson: (one) => (person = one),
+  });
+  opening.catch(() => {});
+  worker = workers[0];
+  // Asked for before the start failed.
+  const deletion = await offered();
+  assert.equal(deletion.identity, ME);
+  worker.say("ended", "lost");
+  await refused(opening, "lost");
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), LISTENERS);
+  await after(5 * 60_000);
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), []);
+  await refused(deletion.confirm(), "needs_click");
+  const { done } = await confirmed(deletion);
+  await done;
+});
+
+test("a member that is deleted as it opens never opens", async () => {
+  hangs = true;
+  const opening = openMember({
+    relay: "wss://relay.example.org", name: "main", displayName: "Ada", onPerson: (one) => (person = one),
+    onState: (state) => states.push(state),
+  });
+  opening.catch(() => {});
+  worker = workers[0];
+  worker.say("ready");
+  await settled();
+  const { done } = await confirmed(await offered());
+  await done;
+  await refused(opening, "gone");
+  assert.deepEqual(states.map(({ state }) => state), ["starting"]);
+});
+
+test("a deletion that didn't happen says so, and one of unknown outcome can be repeated", async () => {
+  await opened();
+  for (const code of ["held", "another"]) {
+    deletes = (_, answers) => answers(false, EVIL, code);
+    const { done } = await confirmed(await offered());
+    await assert.rejects(done, (e) => e.code === code && e.message.startsWith("Nothing was deleted.") && !e.message.includes("EVIL"));
+  }
+  for (const fails of [
+    (_, answers) => answers(false, EVIL, "storage"),
+    (_, answers) => answers(false, EVIL),
+    (at) => at.say("ended", "panicked"),
+    (at) => at.dispatchEvent(new Event("error")),
+  ]) {
+    deletes = fails;
+    const { done } = await confirmed(await offered());
+    await assert.rejects(done, (e) => e.code === "interrupted" && /Try again/.test(e.message));
+  }
+  // It answers nothing at all.
+  deletes = () => {};
+  const { done } = await confirmed(await offered());
+  await after(30_000);
+  await refused(done, "interrupted");
+  // Its worker doesn't load.
+  await new Promise((go) => setImmediate(go));
+  const deletion = await offered();
+  await new Promise((go) => setImmediate(go));
+  click();
+  const loading = deletion.confirm();
+  await settled();
+  workers.at(-1).dispatchEvent(new Event("error"));
+  await refused(loading, "worker");
+
+  deletes = (_, answers) => answers(true);
+  await (await confirmed(await offered())).done;
+});
+
+test("a member that can't be read is deleted only once the person has read that", async () => {
+  await opened();
+  const first = await offered();
+  assert.doesNotMatch(first.text, /can't be read/);
+  const unread = (_, answers) => answers(false, EVIL, "damaged");
+  deletes = unread;
+  const { done } = await confirmed(first);
+  await assert.rejects(done, (e) => e.code === "damaged" && /^Nothing was deleted\..*can't be read/.test(e.message));
+  // What the person read before doesn't stand for it.
+  await refused(first.confirm(), "damaged");
+
+  const second = await offered();
+  assert.equal(second.identity, null, "nobody knows which one it is");
+  assert.match(second.text, /can't be read/);
+  assert.ok(second.text.includes(ME) && second.text.includes('"main"') && second.text.includes("another"));
+  await refused(second.confirm(), "needs_click");
+  deletes = (_, answers) => answers(true);
+  const last = await confirmed(second);
+  await last.done;
+  // Still by its name, so another one is refused if it can be read by then.
+  assert.deepEqual(last.deleting.humans, [["deleteMember", "main", ME, true]]);
+});
+
+test("after stop() nothing deletes the member", async () => {
+  await opened();
+  const deletion = await offered();
+  const stopped = member.stop();
+  await new Promise((done) => setImmediate(done));
+  click();
+  await refused(deletion.confirm(), "not_running");
+  await refused(person.deleteMember(), "not_running");
+  await stopped;
+  assert.equal(workers.length, 1);
+  assert.deepEqual(LISTENERS.filter((type) => heard[type]), []);
+});
+
+test("codes that differ are recorded before the member is deleted", async () => {
+  await opened();
+  const deletion = await offered();
+  let records;
+  human.different = () => void (records = true);
+  const said = person.different(G);
+  said.catch(() => {});
+  await settled();
+  assert.ok(records);
+  await new Promise((done) => setImmediate(done));
+  click();
+  const done = deletion.confirm();
+  await after(4000);
+  assert.equal(workers.length, 1, "it waits for it");
+  await after(1000);
+  workers.at(-1).say("ready");
+  await settled();
+  await done;
+  await refused(said, "interrupted");
 });

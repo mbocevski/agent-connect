@@ -77,10 +77,10 @@ export const PERSON = {
 
 const answer = (status, code, message) => ({ status, body: { code, message } });
 
-// Serves the shipped module's `openMember` and `onEnd` to the page that made
-// this worker: `open`, `stop`, and the two lists above, each answered with
-// {status, body}.
-export function run({ openMember, onEnd }, scope = globalThis) {
+// Serves the shipped module's functions to the page that made this worker: `open`,
+// `stop`, and the two lists above, each answered with {status, body}. The person's
+// port has `deleteMember` too, for a worker that opens no member.
+export function run({ openMember, deleteMember, onEnd }, scope = globalThis) {
   let opened, agent, human, port = false;
   // `handle` gives the one that is open by the time of the call.
   const asked = (calls, handle) =>
@@ -117,5 +117,6 @@ export function run({ openMember, onEnd }, scope = globalThis) {
     },
   };
   const agents = { ...own, ...asked(AGENT, () => agent) };
-  onEnd(serve(agents, scope, asked(PERSON, () => human), () => (port = true)));
+  const persons = { ...asked(PERSON, () => human), deleteMember: (name, identity, unread) => deleteMember(name, identity, unread === true) };
+  onEnd(serve(agents, scope, persons, () => (port = true)));
 }

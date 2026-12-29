@@ -18,6 +18,10 @@ the slow test to a higher tier or make it faster. Do not raise the budget.
 The Python suite runs on every core (`pytest -n auto`, pytest-xdist); each
 worker starts its own relay, and every worker uses the controller's seed.
 
+Of the tests that `just test-browser` runs, `test_example_clicks.py` has no member
+and no relay. It changes what the example page shows between the press and the release
+of a click, by mouse, finger and key, with a stand-in for the browser package.
+
 Mutation testing (`just nightly-mutants`) runs cargo-mutants on `core` with
 the settings in `.cargo/mutants.toml`: nextest, with its `mutants` profile,
 which stops at the first failing test, on the `mutants` cargo profile, which

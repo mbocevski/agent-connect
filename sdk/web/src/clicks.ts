@@ -15,6 +15,8 @@ const origin = (event: Event): EventTarget | null => event.composedPath()[0] ?? 
 export class Clicks {
   /** When the last click was that nobody used yet. */
   #at = -Infinity;
+  /** Whether it was a further click of a double click. */
+  #again = false;
   /** The key that was pressed last: where it went down, when it was heard last,
    * and whether it is held so long that the browser repeats it. */
   #key: { on: EventTarget | null; at: number; held: boolean } = { on: null, at: -Infinity, held: false };
@@ -35,6 +37,7 @@ export class Clicks {
     const byKey = (event as MouseEvent).detail === 0 && event.timeStamp - at < KEY_MS;
     if (byKey && (held || on !== origin(event))) return;
     this.#at = event.timeStamp;
+    this.#again = (event as MouseEvent).detail > 1;
   };
 
   /** Before the page's own handlers: on the window, on the way down. */
@@ -51,11 +54,12 @@ export class Clicks {
   }
 
   /** Uses up the last click: a recent one, after `since` (`performance.now()`).
-   * One click answers one call. */
-  take(since = -Infinity): void {
+   * One click answers one call. With `single`, a further click of a double click
+   * is none. */
+  take(since = -Infinity, single = false): void {
     // The types say that each browser has it. An old one doesn't.
     const recent = (navigator as { userActivation?: UserActivation }).userActivation?.isActive === true;
-    const clicked = this.#at > since;
+    const clicked = this.#at > since && !(single && this.#again);
     this.#at = -Infinity;
     if (!recent || !clicked) throw refusal("needs_click");
   }

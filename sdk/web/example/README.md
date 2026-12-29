@@ -51,9 +51,20 @@ here is the same list for `relay.example.org`.
   compared with that device.
 - **Each button acts on the group that is shown,** not on one whose answer is still
   on its way.
+- **A button stays in its place while a list changes.** The groups and the people can
+  change at any moment, also between the press and the release of a click. A list that
+  is built anew then loses that click.
+- **A press never counts for what is shown next.** Each button says what it acts on,
+  such as the group. The page notes that when a press begins, by mouse, finger, pen or
+  key, and ignores the click if another group, comparison or notice came meanwhile.
 - **The buttons for comparing, leaving and staying** aren't in a form, and each
   calls the package straight from its click.
 - **"The codes differ" and other labels** aren't done before they are recorded. The
   page says so in a line of its own, and warns if it is closed before.
+- **"Delete this member"** is there also when the member doesn't open. The first click
+  shows what is lost, and only the second one deletes. If nobody can tell which member is
+  stored, nothing is deleted, and the button stays: the next text says so. The page
+  forgets nothing by itself: your application has to forget the `identity` that it
+  remembered.
 - **"Stop" loads the page anew,** so the next account finds nothing of the last one:
   no message, and not which notices were read.

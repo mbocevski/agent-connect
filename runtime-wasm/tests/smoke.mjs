@@ -22,11 +22,14 @@ const runtime = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_w
 const wasm = readFileSync(join(dir, "agentconnect_runtime_wasm_bg.wasm"));
 exported.bindings(runtime);
 exported.file(wasm);
-// Node isn't a browser's dedicated worker, so no member opens here.
-await assert.rejects(runtime.openMember("smoke", "{}", false), (e) => {
-  assert.deepEqual([e.message, e.why], ["a member opens only in a dedicated worker", "settings"]);
-  return true;
-});
+// Node isn't a browser's dedicated worker, so no member opens here, and none is
+// deleted.
+for (const refused of [runtime.openMember("smoke", "{}", false), runtime.deleteMember("smoke")]) {
+  await assert.rejects(refused, (e) => {
+    assert.deepEqual([e.message, e.why], ["a member opens only in a dedicated worker", "settings"]);
+    return true;
+  });
+}
 
 // .cargo/config.toml leaves them out; the names are texts in SQLite's code. JSON
 // functions stay, which the runtime uses, so its name shows that this finds one.

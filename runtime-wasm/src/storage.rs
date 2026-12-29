@@ -96,6 +96,11 @@ extern "C" {
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen(js_name = storageHas, catch)]
     async fn storage_has(name: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(js_name = storageRemove, catch)]
+    async fn storage_remove(
+        name: &str,
+        wait_ms: f64,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen(js_name = storagePersisted)]
     async fn storage_persisted() -> wasm_bindgen::JsValue;
 }
@@ -115,8 +120,8 @@ pub const OWNER: &str = "agentconnect-storage";
 /// How long a new owner waits for the owner lock, and then for the SAH
 /// pool's files, while a worker that held them is going away: Chromium lets
 /// them go about 2 s after the page ends a busy worker (spike B).
-const HANDLE_WAIT: Duration = Duration::from_secs(3);
-const HANDLE_RETRY: Duration = Duration::from_millis(50);
+pub(crate) const HANDLE_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const HANDLE_RETRY: Duration = Duration::from_millis(50);
 
 /// The lock that says which worker or tab owns a member's storage, held until
 /// it is dropped or its worker ends.
@@ -160,6 +165,19 @@ impl OwnerLock {
     pub async fn has_files(&self) -> Result<bool, HostError> {
         let has = storage_has(&self.directory()).await;
         Ok(has.map_err(|e| backend(js_text(&e)))?.is_truthy())
+    }
+
+    /// Removes the member's directory on OPFS, if there is one: done when it is
+    /// gone. A worker that is going away and still holds a file is waited for.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Storage`] if some of it is still there, or nobody knows.
+    pub async fn remove_files(&self) -> Result<(), HostError> {
+        storage_remove(&self.directory(), HANDLE_WAIT.as_secs_f64() * 1000.0)
+            .await
+            .map_err(|e| backend(js_text(&e)))?;
+        Ok(())
     }
 }
 

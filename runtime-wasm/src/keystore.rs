@@ -47,6 +47,12 @@ use zeroize::Zeroizing;
 extern "C" {
     #[wasm_bindgen(js_name = ksOpen, catch)]
     async fn ks_open(name: &str, in_memory: bool, make: bool) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksMarked, catch)]
+    async fn ks_marked(name: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksMark, catch)]
+    async fn ks_mark(name: &str, make: bool) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = ksDelete, catch)]
+    async fn ks_delete(name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = ksNewKey, catch)]
     async fn ks_new_key() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = ksWrap, catch)]
@@ -89,6 +95,48 @@ async fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValu
     JsFuture::from(js_sys::Promise::from(promise))
         .await
         .map_err(|e| js_failure(&e))
+}
+
+/// Closes the database under `records`: one that is open can't be deleted.
+fn close(records: &JsValue) {
+    if let Ok(close) = Reflect::get(records, &"close".into())
+        && let Ok(close) = close.dyn_into::<Function>()
+    {
+        let _ = close.call0(records);
+    }
+}
+
+/// Whether a deletion of the keystore `name` began and didn't finish. None is
+/// made.
+///
+/// # Errors
+///
+/// [`KeyStoreError::Backend`] if the browser refuses.
+pub async fn is_marked(name: &str) -> Result<bool, KeyStoreError> {
+    let marked = ks_marked(name).await.map_err(|e| js_failure(&e))?;
+    Ok(marked.is_truthy())
+}
+
+/// Deletes every key of the keystore `name`, in one step, and leaves a mark by
+/// which each later start knows that the member is being deleted. A keystore
+/// that isn't there is made for it with `make`, and else none is.
+///
+/// # Errors
+///
+/// [`KeyStoreError::Backend`] if the browser refuses: then nothing is deleted.
+pub async fn mark(name: &str, make: bool) -> Result<(), KeyStoreError> {
+    ks_mark(name, make).await.map_err(|e| js_failure(&e))?;
+    Ok(())
+}
+
+/// Deletes the keystore `name`, its mark too: done when it is gone.
+///
+/// # Errors
+///
+/// [`KeyStoreError::Backend`] if the browser refuses.
+pub async fn delete(name: &str) -> Result<(), KeyStoreError> {
+    ks_delete(name).await.map_err(|e| js_failure(&e))?;
+    Ok(())
 }
 
 /// The secrets that end while the node runs. The runtime keeps the name of one
@@ -297,7 +345,15 @@ impl BrowserKeyStore {
         if records.is_null() {
             return Ok(None);
         }
-        let loaded = call(&records, "load", &[]).await?;
+        let loaded = Self::loaded(&records, make).await;
+        if !matches!(loaded, Ok(Some(_))) {
+            close(&records);
+        }
+        loaded
+    }
+
+    async fn loaded(records: &JsValue, make: bool) -> Result<Option<Self>, KeyStoreError> {
+        let loaded = call(records, "load", &[]).await?;
         let key = Reflect::get(&loaded, &"key".into()).map_err(|e| js_failure(&e))?;
         let stored: Array = Reflect::get(&loaded, &"records".into())
             .map_err(|e| js_failure(&e))?
@@ -315,7 +371,7 @@ impl BrowserKeyStore {
             }
             let made = ks_new_key().await.map_err(|e| js_failure(&e))?;
             // The key stored: this one, or one another tab stored first.
-            call(&records, "saveKey", std::slice::from_ref(&made)).await?
+            call(records, "saveKey", std::slice::from_ref(&made)).await?
         } else {
             key
         };
@@ -348,6 +404,7 @@ impl BrowserKeyStore {
             n.set(id + 1);
             id
         });
+        let records = records.clone();
         OPEN.with(|o| o.borrow_mut().insert(id, Handles { records, key }));
         Ok(Some(Self {
             shared: Shared {
@@ -386,7 +443,9 @@ impl BrowserKeyStore {
         state.secrets.clear();
         state.dirty.clear();
         state.closed = true;
-        OPEN.with(|o| o.borrow_mut().remove(&self.shared.id));
+        if let Some(open) = OPEN.with(|o| o.borrow_mut().remove(&self.shared.id)) {
+            close(&open.records);
+        }
     }
 
     #[cfg(feature = "testing")]

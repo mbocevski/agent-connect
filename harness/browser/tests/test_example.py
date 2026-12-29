@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from playwright.async_api import ConsoleMessage, Page, expect
 
-from agentconnect_harness.browsers import NO_FILES, NO_KEYS, STORED, headers, serving
+from agentconnect_harness.browsers import NO_KEYS, NO_WRAPPING, STORED, headers, serving
 from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.relay import RelayProcess
 
@@ -162,6 +162,7 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await expect(page.locator("#identity")).to_have_text(me, timeout=SOON)
         await expect(groups).to_contain_text("<i>Shop</i>")
         await groups.get_by_role("button", name="<i>Shop</i>").click()
+        await expect(page.locator("#group-name")).to_have_text("<i>Shop</i>")
         await native.post(shop, text="three")
         await expect(said).to_contain_text(["three"], timeout=SOON)
         await page.fill("#send [name=text]", "four")
@@ -176,18 +177,66 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await expect(problem).to_contain_text("(another)", timeout=SOON)
         await expect(fresh).to_be_hidden()
 
-        # One part deleted, then all.
-        (keys, *_), (files, *_) = await page.evaluate(STORED)
+        # What the person reads first, and the click that deletes. Nothing of the
+        # member stays, not even when it doesn't open.
+        async def delete(text: str) -> None:
+            await page.click("#delete")
+            await expect(page.locator("#lost")).to_contain_text(text, timeout=SOON)
+            assert (await page.evaluate(STORED)) != [[], []]
+            await page.click("#delete-yes")
+            await expect(state).to_contain_text("This member was deleted", timeout=SOON)
+            assert await page.evaluate(STORED) == [[], []]
+            await expect(page.locator("#app")).to_be_hidden()
+            await expect(page.locator("#open")).to_be_hidden()
+            await page.reload()
+
+        # One part lost, then all deleted.
+        await expect(page.locator("#deletion")).to_be_hidden()
+        (keys, *_), _ = await page.evaluate(STORED)
         await page.evaluate(NO_KEYS, keys)
         await opened(page, listed_relay, me)
         await expect(problem).to_contain_text("(lost)", timeout=SOON)
         await expect(fresh).to_be_hidden()
-        await page.evaluate(NO_FILES, files)
+        await delete(me)
         await opened(page, listed_relay, me)
         await expect(problem).to_contain_text("(gone)", timeout=SOON)
         await fresh.click()
         await expect(page.locator("#identity")).not_to_have_text(me, timeout=SOON)
         await expect(page.locator("#identity")).to_contain_text("ac:")
+        new = await page.locator("#identity").text_content()
+        assert new
+
+        # Read, and kept after all.
+        await page.click("#delete")
+        await expect(page.locator("#lost")).to_contain_text("0 groups", timeout=SOON)
+        # Asked again, the button that deletes is gone at once, and there is one
+        # answer at a time: neither the text nor what the button deletes changes
+        # under a press that has begun.
+        again = """() => {
+          const [ask, sure] = ["delete", "sure"].map((id) => document.getElementById(id));
+          ask.click();
+          return [sure.hidden, ask.disabled];
+        }"""
+        assert await page.evaluate(again) == [True, True]
+        await expect(page.locator("#lost")).to_contain_text("0 groups", timeout=SOON)
+        await expect(page.locator("#delete")).to_be_enabled()
+        await page.click("#delete-no")
+        await expect(page.locator("#lost")).to_be_hidden()
+        await expect(state).to_contain_text("Connected.", timeout=SOON)
+
+        # Its keys were damaged since: the person has to read that nobody can tell
+        # which member it is, before it's deleted.
+        await page.evaluate(NO_WRAPPING, keys)
+        await page.click("#delete")
+        await expect(page.locator("#lost")).to_contain_text(new, timeout=SOON)
+        await page.click("#delete-yes")
+        await expect(problem).to_contain_text("(damaged)", timeout=SOON)
+        await expect(page.locator("#sure")).to_be_hidden()
+        await expect(state).to_contain_text("Nothing was deleted")
+        await delete("can't be read")
+        await opened(page, listed_relay, new)
+        await expect(problem).to_contain_text("(gone)", timeout=SOON)
+        await expect(page.locator("#deletion")).to_be_hidden()
         assert violations == []
     finally:
         await cluster.close()

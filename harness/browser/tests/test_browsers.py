@@ -28,7 +28,7 @@ from typing import Any, NamedTuple
 import pytest
 from playwright.async_api import Error, Page
 
-from agentconnect_harness.browsers import NO_FILES, NO_KEYS, STORED, Browser, serving
+from agentconnect_harness.browsers import NO_FILES, NO_KEYS, NO_WRAPPING, STORED, Browser, serving
 from agentconnect_harness.directory import run_directory
 from agentconnect_harness.limits import SCHEMA_VERSION
 from agentconnect_harness.relay import RelayProcess, run_relay
@@ -346,6 +346,41 @@ await init();
 run(wasm);
 """
 
+# The same in a worker whose name says where a deletion stops for good, as if the
+# browser were closed there: before the files go, with the first of them gone, or
+# before the keystore goes. With `damaged` the keystore can't be opened until it was
+# deleted, and with `unopenable` never. With `briefly` it can't at first, and then it can.
+STOPS = """
+const at = self.name.split(" ");
+const stopped = () => { postMessage(["stopped"]); return new Promise(() => {}); };
+const dir = FileSystemDirectoryHandle.prototype, idb = IDBFactory.prototype;
+const remove = dir.removeEntry;
+const first = async (one) => {
+  for await (const [name, entry] of one.entries()) {
+    if (entry.kind === "file") return (await remove.call(one, name), true);
+    if (await first(entry)) return true;
+  }
+  return false;
+};
+if (at.includes("files")) dir.removeEntry = stopped;
+if (at.includes("half")) dir.removeEntry = async function (name) {
+  await first(await this.getDirectoryHandle(name));
+  return stopped();
+};
+if (at.includes("keys")) idb.deleteDatabase = () => { stopped(); return {}; };
+const real = { open: idb.open, deleteDatabase: idb.deleteDatabase };
+const no = () => { throw new DOMException("no", "UnknownError"); };
+if (at.includes("unopenable") || at.includes("damaged")) idb.open = no;
+let fails = 3;
+if (at.includes("briefly")) idb.open = function (...given) {
+  return fails-- > 0 ? no() : real.open.apply(this, given);
+};
+if (at.includes("damaged")) idb.deleteDatabase = function (name) {
+  idb.open = real.open;
+  return real.deleteDatabase.call(this, name);
+};
+"""
+
 # The shipped module in another kind of worker: what it says to `openMember`.
 ELSEWHERE = """
 import init, { openMember } from "./agentconnect_runtime_wasm.js";
@@ -374,6 +409,7 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         shutil.copy(REPO / "runtime-wasm" / "js" / script, root)
     shutil.copytree(shipped, root / "shipped")
     (root / "shipped" / "member.js").write_text(SHIPPED)
+    (root / "shipped" / "stops.js").write_text(SHIPPED + STOPS)
     (root / "shipped" / "elsewhere.js").write_text(ELSEWHERE)
     for script in ("calls.js", "worker.js"):
         shutil.copy(REPO / "runtime-wasm" / "js" / script, root / "shipped")
@@ -1316,7 +1352,10 @@ async def test_the_shipped_module_opens_only_in_a_dedicated_worker(page: Page) -
     either."""
     assert await page.evaluate(
         """async () => Object.keys(await import("./shipped/agentconnect_runtime_wasm.js")).sort()"""
-    ) == ["AgentHandle", "HumanHandle", "Opened", "default", "initSync", "onEnd", "openMember"]
+    ) == [
+        *("AgentHandle", "HumanHandle", "Opened", "default"),
+        *("deleteMember", "initSync", "onEnd", "openMember"),
+    ]
     refused = ["a member opens only in a dedicated worker", "settings"]
     asked = {
         "page": """async () => {
@@ -1478,6 +1517,248 @@ async def test_a_member_that_isnt_stored_is_not_made_when_it_is_asked_for(page: 
     await refused("gone", "main", main)
     assert await page.evaluate(STORED) == [[], []]
     assert await start("main") not in ("gone", main)
+
+
+# -- deleting a member -----------------------------------------------------------
+
+# One deletion in a worker of its own, by the person's port: "deleted", the word it
+# refused with, or "stopped" where the worker's name says so.
+DELETE = """([name, identity, stops, unread]) => new Promise((done) => {
+  const worker = new Worker("./shipped/stops.js", { type: "module", name: stops });
+  const end = (said) => { worker.terminate(); done(said); };
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = ({ data: [, right, , why] }) => end(right ? "deleted" : why);
+  worker.onmessage = ({ data: [what] }) => {
+    if (what !== "ready") return end(what);
+    worker.postMessage(["human"], [port2]);
+    port1.postMessage([1, "deleteMember", [name, identity, unread]]);
+  };
+})"""
+
+
+class Deleting(NamedTuple):
+    page: Page
+
+    async def start(self, name: str, *identity: str) -> str:
+        """The identity of the member that opened, or why none did."""
+        settings = {"relay": {"url": "ws://127.0.0.1:9"}}
+        return await self.page.evaluate(START, [name, settings, *identity])
+
+    async def delete(
+        self, name: str, identity: str | None, stops: str = "", *, unread: bool = False
+    ) -> str:
+        """With `unread`, the person read that nobody can tell which member it is."""
+        return await self.page.evaluate(DELETE, [name, identity, stops, unread])
+
+    async def picture(self) -> list[str]:
+        return await self.page.evaluate(PICTURE)
+
+    async def stored(self) -> list[list[str]]:
+        return await self.page.evaluate(STORED)
+
+    async def lost(self, name: str, identity: str) -> None:
+        """No start opens the member or makes one, and none changes anything."""
+        before = await self.picture()
+        assert await self.start(name, identity) == "lost"
+        assert await self.start(name) == "lost"
+        assert await self.picture() == before
+
+
+@pytest.mark.timeout(120)
+async def test_a_deleted_member_is_gone_and_no_other_is_touched(page: Page) -> None:
+    """The keys and the files of the one that was named, and nothing else."""
+    it = Deleting(page)
+    main, more = await it.start("main"), await it.start("more")
+    before = await it.picture()
+    # Another one is stored than the one that the person was told.
+    assert await it.delete("main", more) == "another"
+    assert await it.picture() == before
+
+    assert await it.delete("main", main) == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
+    assert await it.picture() == [one for one in before if "-main" not in one]
+    assert await it.start("main", main) == "gone"
+    # Again, and one that never was: there is nothing to do, and nothing is made.
+    assert await it.delete("main", main) == "deleted"
+    assert await it.delete("never", None) == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
+    assert await it.start("more", more) == more
+
+    # A new one under the same name isn't the one that was named before.
+    new = await it.start("main")
+    assert new.startswith("ac:v0:")
+    assert new != main
+    assert await it.delete("main", main) == "another"
+    assert await it.start("main", new) == new
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("stops", ["files", "half", "keys"])
+async def test_a_deletion_that_stopped_leaves_no_member_and_is_finished_later(
+    page: Page, stops: str
+) -> None:
+    """From its first step on no start opens the member, and none takes what is
+    left for an empty browser and makes a new one."""
+    it = Deleting(page)
+    main = await it.start("main")
+    assert await it.delete("main", main, stops) == "stopped"
+    await it.lost("main", main)
+    # The keystore can't be opened now, and it stops again.
+    assert await it.delete("main", main, "unopenable keys") == "damaged"
+    await it.lost("main", main)
+    assert await it.delete("main", main, "unopenable keys", unread=True) == "stopped"
+    await it.lost("main", main)
+    assert await it.delete("main", main) == "deleted"
+    assert await it.stored() == [[], []]
+    assert await it.start("main", main) == "gone"
+
+
+@pytest.mark.timeout(120)
+async def test_a_damaged_member_is_deleted_too(page: Page) -> None:
+    """With its keys gone, its files gone, or a keystore that can't be opened."""
+    it = Deleting(page)
+    main = await it.start("main")
+    await page.evaluate(NO_KEYS, "agentconnect-main")
+    # Its files are there: so the mark gets a keystore to be in.
+    assert await it.delete("main", main, "half") == "stopped"
+    await it.lost("main", main)
+    assert await it.delete("main", None) == "deleted"
+    assert await it.stored() == [[], []]
+
+    main = await it.start("main")
+    await page.evaluate(NO_FILES, ".agentconnect-storage-main")
+    assert await it.delete("main", main) == "deleted"
+    assert await it.stored() == [[], []]
+
+    main = await it.start("main")
+    before = await it.picture()
+    assert await it.delete("main", main, "damaged half") == "damaged"
+    assert await it.picture() == before
+    assert await it.delete("main", main, "damaged half", unread=True) == "stopped"
+    await it.lost("main", main)
+    assert await it.delete("main", main) == "deleted"
+    assert await it.stored() == [[], []]
+
+    main = await it.start("main")
+    assert await it.delete("main", main, "unopenable", unread=True) == "deleted"
+    assert await it.stored() == [[], []]
+
+    # For good, and not only for this worker.
+    main = await it.start("main")
+    await page.evaluate(NO_WRAPPING, "agentconnect-main")
+    before = await page.evaluate(STORED)
+    assert await it.delete("main", main) == "damaged"
+    assert await page.evaluate(STORED) == before
+    assert await it.delete("main", main, unread=True) == "deleted"
+    assert await it.stored() == [[], []]
+
+
+@pytest.mark.timeout(120)
+async def test_a_member_that_cant_be_read_isnt_taken_for_the_one_that_was_named(page: Page) -> None:
+    """Nothing is deleted as long as nobody knows whose the keys are, unless the
+    person read just that. Even then another one stays, once it can be read."""
+    it = Deleting(page)
+    main, more = await it.start("main"), await it.start("more")
+    before = await it.picture()
+    assert await it.delete("main", more, "unopenable") == "damaged"
+    assert await it.delete("main", main, "unopenable") == "damaged"
+    assert await it.delete("main", more, unread=True) == "another"
+    assert await it.delete("main", more, "briefly", unread=True) == "another"
+    assert await it.picture() == before
+    assert await it.start("main", main) == main
+    assert await it.delete("main", main, unread=True) == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
+
+
+@pytest.mark.timeout(120)
+async def test_a_keystore_that_cant_be_read_for_a_moment_hides_no_other_member(page: Page) -> None:
+    """Whose keys are stored is read again, so another one than the one that was
+    named isn't deleted, and the one that was named still is."""
+    it = Deleting(page)
+    main, more = await it.start("main"), await it.start("more")
+    before = await it.picture()
+    assert await it.delete("main", more, "briefly") == "another"
+    assert await it.picture() == before
+    assert await it.start("main", main) == main
+    assert await it.delete("main", main, "briefly") == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
+
+
+@pytest.mark.timeout(120)
+async def test_a_member_open_in_another_tab_isnt_deleted(page: Page) -> None:
+    """Nothing changes, and it goes on. A deletion that waits for the browser holds
+    up no later one."""
+    it = Deleting(page)
+    main = await it.start("main")
+    tab = await page.context.new_page()
+    await tab.goto(page.url)
+    opened = await tab.evaluate(
+        """(open) => new Promise((done) => {
+          const worker = (window.kept = new Worker("./shipped/member.js", { type: "module" }));
+          worker.onmessage = ({ data: [what, , said] }) => {
+            if (what === "ready") worker.postMessage([1, "open", open]);
+            else done(said);
+          };
+        })""",
+        ["main", {"relay": {"url": "ws://127.0.0.1:9"}}, False, main],
+    )
+    assert opened == main
+    assert await it.delete("main", main) == "held"
+    status = await tab.evaluate(
+        """() => new Promise((done) => {
+          window.kept.onmessage = ({ data }) => done(data[2].status);
+          window.kept.postMessage([2, "groups", []]);
+        })"""
+    )
+    assert status == 200
+    await tab.close()
+    assert await it.start("main", main) == main
+
+    # Somebody has the keystore open, so the browser waits.
+    await page.evaluate(
+        """() => new Promise((done) => {
+          const opening = indexedDB.open("agentconnect-main");
+          opening.onsuccess = () => { window.db = opening.result; done(); };
+        })"""
+    )
+    waits = f"""([ms, ...given]) => Promise.race([
+      ({DELETE})(given), new Promise((go) => setTimeout(go, ms, "waits")),
+    ])"""
+    assert await page.evaluate(waits, [2000, "main", main, ""]) == "waits"
+    second = asyncio.create_task(it.delete("main", main))
+    await page.evaluate("() => window.db.close()")
+    assert await second in ("deleted", "held")
+    assert await it.delete("main", main) == "deleted"
+    assert await it.stored() == [[], []]
+
+
+async def test_only_the_persons_port_deletes(page: Page) -> None:
+    """The worker's own channel has no such call, a name that no member can have is
+    refused, and so is every place but a dedicated worker."""
+    it = Deleting(page)
+    main = await it.start("main")
+    before = await it.picture()
+    said = await page.evaluate(
+        """(given) => new Promise((done) => {
+          const worker = new Worker("./shipped/member.js", { type: "module" });
+          worker.onmessage = ({ data }) => {
+            if (data[0] === "ready") return worker.postMessage([1, "deleteMember", given]);
+            worker.terminate();
+            done(data);
+          };
+        })""",
+        ["main", main],
+    )
+    assert said[1:3] == [False, "no such call"]
+    for name in ("", "Main", "../main", "m" * 65):
+        assert await it.delete(name, None) == "settings"
+    in_the_page = """async (given) => {
+      const wasm = await import("./shipped/agentconnect_runtime_wasm.js");
+      await wasm.default();
+      return wasm.deleteMember(...given).then(() => "deleted", (e) => e.why);
+    }"""
+    assert await page.evaluate(in_the_page, ["main", main]) == "settings"
+    assert await it.picture() == before
 
 
 # -- the person compares codes -------------------------------------------------

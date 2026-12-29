@@ -23,8 +23,9 @@ await member.acceptInvite(link);
 
 [`example`](example/README.md) is a page that does all this.
 
-`onMessage` and `onGroups` are called only once `openMember` is done, `onPerson`
-once before that.
+`onMessage` and `onGroups` are called only once `openMember` is done. `onPerson` is
+called once, right at the start: also for a member that then doesn't open, which the
+person can delete.
 
 ## The member's life
 
@@ -66,7 +67,8 @@ once before that.
 - **`stop()`** closes the member's files first. A worker that doesn't answer is
   ended by force.
 - **Never tell people to clear the site's data** to repair a member: that
-  deletes its identity and its groups for good.
+  deletes its identity and its groups for good. For somebody who wants that, there is
+  `deleteMember`, below: it deletes one member and says first what is lost.
 
 ## Groups and messages
 
@@ -101,7 +103,7 @@ once before that.
 
 Whether two members are who they say they are is decided by two people who compare
 a short code. `onPerson` gets the controls for that, and for leaving, staying and
-the person's notices. **Give them to no agent**, nor anything they answer: some
+the person's notices, and for deleting the member. **Give them to no agent**, nor anything they answer: some
 notices say what the rules did with a message, which its sender mustn't learn.
 
 ```js
@@ -143,12 +145,17 @@ an attack: what counts is that two people compare it over another channel.
 
 ### Clicks
 
-`compare`, `leave`, `stay`, `same`, `otherStarted` and `otherLabels`
-need a click of the person in the window that called `openMember`, and each a
-click of its own. For the last three it has to come after the comparison was
-handed out. Without one they fail with `needs_click` and nothing is done: ask for
+`compare`, `leave`, `stay`, `same`, `otherStarted`, `otherLabels` and a deletion's
+`confirm` need a click of the person in the window that called `openMember`, and each
+a click of its own. For the last four it has to come after the comparison or the
+deletion was handed out. Without one they fail with `needs_click` and nothing is done: ask for
 the click again. So:
 
+- A button that confirms, sends or leaves has to keep the target that the person saw
+  when they pressed it. Note what it acts on when the press begins, and ignore the click
+  if that has changed by then. A new button in its place isn't enough: on a touchscreen
+  the new one gets the click. The [example page](example/README.md) does this for all its
+  buttons.
 - Call them straight from a button's click. A button used by keyboard works; the
   Enter key in a text field doesn't, nor a button in a frame of its own.
 - A key that is held down counts once, and only where it went down.
@@ -188,6 +195,39 @@ outside the page, since this package doesn't know it after a reload. If `more` i
 newer ones wait behind these, and they may be urgent, such as an owner who asks
 everyone to leave. A member can cause many notices on purpose, so show these and
 ask on. `onNotices` says when to look.
+
+### Deleting the member
+
+```js
+deleteButton.onclick = async () => {
+  const deletion = await person.deleteMember();
+  warning.textContent = deletion.text;
+  confirmButton.onclick = () => deletion.confirm();
+};
+```
+
+- **`deleteMember()` deletes nothing.** Its `text` says what would be lost. Show it in
+  full, with a button of its own for `confirm()`. That needs a new click, and the second
+  one of a double click doesn't count.
+- **Offer to leave the groups first.** Deleting leaves none: the others see the member in
+  their groups until somebody removes it. A group that it owns has nobody left who can act
+  as its owner.
+- **It is done only when `confirm()` resolves.** `held`, `another`, `damaged`,
+  `settings` and `worker` mean that nothing was deleted. After `interrupted` nobody knows:
+  offer it again, which finishes it. If the page is closed meanwhile, a later start says
+  `lost`, and deleting again finishes that too.
+- **In doubt it deletes nothing.** `damaged` means that what is stored can't be read, so
+  nobody can tell whether it is the member that the text named. Call `deleteMember()` again
+  on the same `person`: its text says that now, and `confirm()` then deletes what can't be
+  read. If it turns out to be another member after all, it stays.
+- **It only deletes.** The member is stopped, also if the deletion then fails, and
+  `onState` says nothing more. Forget the `identity` that you remembered. For a new member,
+  call `openMember` without `identity`, if the person asks for one.
+- **It also works for a member that doesn't open,** after `openMember` has failed or while
+  it still tries. The `identity` is `null` then if you gave none, and the text has the
+  `name` instead.
+- **What is deleted** are the member's keys and its encrypted files, and no other member of
+  the site. What a disk or a backup still holds of them is out of the browser's reach.
 
 This app can't confirm a device without comparing, block or remove anybody, or
 approve what waits for approval.

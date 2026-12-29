@@ -48,6 +48,23 @@ export async function storageHas(name) {
   }
 }
 
+// Removes the directory `name` with all that is in it: done when it isn't there. A
+// worker that is going away can hold a file a moment longer, so this tries again
+// for `waitMs`.
+export async function storageRemove(name, waitMs) {
+  const root = await navigator.storage.getDirectory();
+  for (const until = performance.now() + waitMs; ; ) {
+    try {
+      await root.removeEntry(name, { recursive: true });
+    } catch (e) {
+      if (e?.name !== "NotFoundError" && performance.now() >= until) throw e;
+    }
+    if (!(await storageHas(name))) return;
+    if (performance.now() >= until) throw new Error("the directory is still there");
+    await new Promise((again) => setTimeout(again, 50));
+  }
+}
+
 // Whether the origin's storage is persistent (not evicted under pressure).
 // Only a page can request it (navigator.storage.persist() is offered to a
 // window only); a worker can ask.

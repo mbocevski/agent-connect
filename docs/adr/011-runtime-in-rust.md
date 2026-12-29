@@ -561,6 +561,26 @@ calling:
   deleted everything makes no new member. The two words are apart because they need
   opposite answers: after `gone` a new member can be made, after `another` the same
   call would open somebody else's.
+- **The person can delete the member, and nobody else.** Without it, the only way to get
+  rid of a member is to clear the site's data, which takes everything else of the site too,
+  and a member that doesn't open any more can't be got rid of alone. It can't be undone, so:
+  - It isn't a route but a function of the module (`deleteMember`), on the human's port only.
+    It runs in a worker that opens no member, since a damaged one has no node to ask.
+  - The package says first what is lost, and deletes after a second click
+    (`sdk/web/src/deletion.ts`). It deletes the member that the text named, or none: under
+    the member's lock the module compares the identity in the keystore.
+  - In doubt it deletes nothing. A read that fails is tried again for 3 seconds, then the
+    answer is `damaged`. A member whose keys are damaged looks the same, and has to stay
+    deletable: so the next text says that nobody can tell which member it is, and only
+    what is confirmed after that deletes unread. It still refuses another member that can
+    be read by then. A keystore without keys, or with the mark, holds nobody's.
+  - One step on the disk deletes all keys and leaves a mark. Then the files go, and the
+    keystore with the mark goes last. A start that finds the mark says `lost`. Without it, a
+    start could take what is left for an empty browser and make a new member. Deleting again
+    finishes it.
+  - A keystore that takes no mark is damaged. It goes first, and a new one takes the mark.
+  - It leaves no group and tells nobody. A leave needs the relay and somebody to commit it,
+    so the deletion would wait for others, or fail offline.
 - **The person's events go to the human's handle only,** and so does the code.
   "Same code" names the run it was compared in, with the limits every host has.
   - **A closed list, by type** (`BROWSER_EVENTS`): a comparison and what ends its
