@@ -3,16 +3,22 @@
 It runs a browser build Playwright downloads with no digest check, a
 third-party binary. A cache it saved on main would be restored by other jobs,
 a release among them, so it restores and saves none: setup-uv's cache off,
-rust-cache never saving, no actions/cache."""
+rust-cache never saving, no actions/cache.
+
+And it runs every engine: one job for each, side by side, with the run failing
+if any does."""
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+REPO = Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "browser-tests.yml"
 # rust-cache keys its cache by the job's id: no other job may have it.
 JOB = "browsers"
@@ -105,3 +111,32 @@ def test_workflows_keep_the_shape_the_job_ids_are_read_in() -> None:
     workflows are written that way, rather than assuming it."""
     for path in sorted(WORKFLOWS.glob("*.yml")):
         assert not _shape_problems(path.read_text(encoding="utf-8")), path.name
+
+
+def test_each_engine_of_the_set_has_its_job() -> None:
+    """The train reads the run's result, so an engine left out would pass."""
+    tests = (REPO / "harness/browser/tests/test_browsers.py").read_text(encoding="utf-8")
+    engines = re.search(r"^ENGINES = \((.*)\)$", tests, re.M)
+    assert engines
+    text = WORKFLOW.read_text(encoding="utf-8")
+    matrix = re.search(r"^ {8}engine: \[(.*)\]$", text, re.M)
+    assert matrix
+    assert matrix[1].split(", ") == re.findall(r'"(\w+)"', engines[1])
+    assert "AC_BROWSERS: ${{ matrix.engine }}" in text
+    assert "fail-fast: false" in text
+    assert "continue-on-error" not in text
+    assert not re.search(r"^ {8}(include|exclude):", text, re.M)
+
+
+@pytest.mark.parametrize("engines", ["", "chrome", "firefox,", "chromium firefox", "webkit,edge"])
+def test_the_script_refuses_what_would_skip_every_test(engines: str) -> None:
+    result = subprocess.run(
+        ["sh", str(REPO / "scripts/browser-tests.sh")],
+        env={"PATH": os.environ["PATH"], "AC_BROWSERS": engines},
+        cwd=REPO / "scripts",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "isn't a list of" in result.stderr

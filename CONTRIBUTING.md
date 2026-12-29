@@ -53,7 +53,9 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    `runtime-wasm/`, `runtime/`, `core/`, `relay/`, `sdk/web/`,
    `harness/src/`, `harness/browser/`, one of the scripts that build them for
    the browser tests, `Cargo.lock` or `rust-toolchain.toml` also runs the browser tests on its train branch and
-   merges only when they pass. `just merge <pr-number>` by
+   merges only when they pass, in all three browsers. If they are cut off (a job
+   at its time limit, or a run cancelled) with no job failed, the train stops
+   without splitting the batch: the batch was not judged. `just merge <pr-number>` by
    itself is for a PR no batch takes (one that changes `.github/`, a bot's,
    a fork's), whose own run includes macOS, and for a change that needs no
    platform job, such as documents alone. It refuses any other PR and names

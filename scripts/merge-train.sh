@@ -990,10 +990,12 @@ browser_tests_run() {
 # Waits for the train's browser tests, if it has them due. Succeeds when they
 # passed or weren't due, fails when they didn't (train_run is then their URL);
 # stops on a timeout. A job that never got a runner is run again, as for ci.
+# A run whose jobs were only cancelled, one at its time limit, says nothing
+# about the batch: the train stops, since splitting it couldn't help.
 wait_for_browser_tests() {
     [[ "$browser_due" == 1 ]] || return 0
     local start="$SECONDS" run status conclusion id attempt url jobs verdict
-    local reruns=0 asked="" said_at=""
+    local reruns=0 asked="" said_at="" cut
     while :; do
         status="" conclusion="" id="" attempt="" url=""
         if run="$(browser_tests_run)" && [[ -n "$run" ]]; then
@@ -1018,6 +1020,13 @@ wait_for_browser_tests() {
             case "$verdict" in
                 ran)
                     browser_due=0
+                    # The names of the jobs that were cancelled, if none failed.
+                    cut="$(jq -r '[.jobs[] | select(.conclusion | IN(null, "success", "skipped", "neutral") | not)]
+                        | if all(.[]; .conclusion == "cancelled")
+                          then map(.name | gsub("[\u0000-\u001f\u007f]"; "?")) | join(", ")
+                          else empty end' <<<"$jobs" 2>/dev/null || true)"
+                    [[ -z "$cut" ]] \
+                        || stop_batch "browser-tests of $train_branch didn't finish: cancelled before the end, at the time limit or by hand: $cut. No job failed; see the log for a test that did. The batch was not judged ($url)"
                     train_run="$url"
                     echo "batch $train_branch browser-tests: failed ($url)"
                     return 1
