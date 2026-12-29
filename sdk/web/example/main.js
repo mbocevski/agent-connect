@@ -455,6 +455,8 @@ onClick("delete", async () => {
     // Another member was opened meanwhile.
     if (asked !== person) return;
     say("lost", deletion.text);
+    // A press can have begun before, and the person asked again by the keyboard.
+    renew("delete-yes");
     $("delete-yes").onclick = () => act(() => remove(deletion));
     show("sure");
   } finally {

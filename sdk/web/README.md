@@ -151,6 +151,9 @@ a click of its own. For the last four it has to come after the comparison or the
 deletion was handed out. Without one they fail with `needs_click` and nothing is done: ask for
 the click again. So:
 
+- A button that confirms, sends or leaves has to keep the target that the person saw
+  when they pressed it. If what it acts on changes before the release, put a new button
+  in its place: then that press does nothing.
 - Call them straight from a button's click. A button used by keyboard works; the
   Enter key in a text field doesn't, nor a button in a frame of its own.
 - A key that is held down counts once, and only where it went down.

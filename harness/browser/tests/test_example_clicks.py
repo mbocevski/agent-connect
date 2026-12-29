@@ -29,7 +29,7 @@ const group = (id, name) => ({
     untrusted: { name: who },
   })),
 });
-const fake = (globalThis.fake = { group, compared: [], did: [], notices: [] });
+const fake = (globalThis.fake = { group, compared: [], did: [], notices: [], offers: [] });
 // The page's next question waits for `fake.answer()`.
 fake.hold = () => {
   fake.held = new Promise((done) => {
@@ -72,6 +72,9 @@ export async function openMember(options) {
       return code(who);
     },
     leave: did("leave"), stay: did("stay"), different: did("differ"),
+    // Answered by the next of `fake.offers`, with the text that the person reads.
+    deleteMember: () => new Promise((done) => fake.offers.push((text) =>
+      done({ text, confirm: async () => void fake.did.push(["deleted", text]) }))),
   });
   return {
     identity: "ada",
@@ -229,6 +232,40 @@ async def test_a_press_never_counts_for_a_notice_that_came_since(opened: Page) -
     await expect(opened.locator("#notices li")).to_have_count(2)
     await opened.click("#read-notices")
     await expect(opened.locator("#notices li")).to_have_count(0)
+
+
+async def test_a_press_deletes_only_what_the_person_has_read(opened: Page) -> None:
+    sure, lost = opened.locator("#delete-yes"), opened.locator("#lost")
+    # Two quick clicks: the second answer, if there is one, comes during the press.
+    await opened.evaluate("for (let i = 0; i < 2; i++) document.getElementById('delete').click()")
+    await opened.evaluate("fake.offers.shift()('one')")
+    await expect(lost).to_have_text("one")
+    await press(opened, sure)
+    await opened.evaluate("fake.offers.shift()?.('two')")
+    await change(opened)
+    await opened.mouse.up()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == [["deleted", "one"]]
+
+
+async def test_a_press_deletes_nothing_that_was_asked_for_since(opened: Page) -> None:
+    ask, sure, lost = (opened.locator(f"#{one}") for one in ("delete", "delete-yes", "lost"))
+    await ask.click()
+    await opened.evaluate("fake.offers.shift()('one')")
+    await expect(lost).to_have_text("one")
+    # By the keyboard, while the mouse is down.
+    await press(opened, sure)
+    await ask.focus()
+    await opened.keyboard.press("Enter")
+    await opened.evaluate("fake.offers.shift()('two')")
+    await expect(lost).to_have_text("two")
+    await over(opened, sure)
+    await opened.mouse.up()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == []
+    await sure.click()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == [["deleted", "two"]]
 
 
 async def test_a_message_waits_for_its_group_to_be_shown(opened: Page) -> None:
