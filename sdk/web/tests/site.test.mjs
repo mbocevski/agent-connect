@@ -7,6 +7,8 @@ import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { machinePaths } from "./paths.mjs";
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 function made(t, relay, before = () => {}) {
@@ -17,7 +19,8 @@ function made(t, relay, before = () => {}) {
   const files = readdirSync(join(out, "site"), { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name).slice(join(out, "site/").length));
-  return { files, text: (name) => readFileSync(join(out, name), "utf8") };
+  const bytes = (name) => readFileSync(join(out, name));
+  return { files, bytes, text: (name) => bytes(name).toString() };
 }
 
 test("the folder has all that the page loads, and the licences", (t) => {
@@ -33,6 +36,11 @@ test("the folder has all that the page loads, and the licences", (t) => {
     }
   }
   assert.ok(files.some((name) => name.endsWith(".wasm")));
+});
+
+test("no file says where it was built, or by whom", (t) => {
+  const { files, bytes } = made(t, "wss://relay.test");
+  assert.deepEqual(files.filter((name) => machinePaths(bytes(`site/${name}`)).length), []);
 });
 
 test("the page and the headers have the relay that was given, and no example's", (t) => {
@@ -55,7 +63,7 @@ test("what isn't a relay's address is refused, and nothing is made", () => {
   for (const relay of [
     "", "relay.test", "https://relay.test", "ws://relay.test", "wss://relay.test/v0", "wss://relay.test?a",
     "wss://relay.test#a", "wss://me@relay.test", "wss://relay.test; script-src *", 'wss://relay.test"',
-    "wss://*.relay.test", "wss://relay.test\nX: y",
+    "wss://*.relay.test", "wss://.", "wss://relay..test", "wss://relay.test:99999", "wss://relay.test\nX: y",
   ]) {
     const out = join(tmpdir(), `site-none-${process.pid}`);
     assert.throws(() => execFileSync(process.execPath, [join(root, "scripts/site.mjs"), relay, out], { stdio: "pipe" }), relay);

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { LIST, file } from "../../../runtime-wasm/tests/exports.mjs";
+import { machinePaths } from "./paths.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(readFileSync(`${root}/package.json`, "utf8"));
@@ -160,6 +161,10 @@ test("what is installed to build it has an allowed licence", () => {
 // error's text. It makes a text and calls nothing.
 const BINDINGS = "dist/wasm/agentconnect_runtime_wasm.js";
 const PRINTS_A_FUNCTION = "\n            return `Function(${name})`;\n";
+
+test("no file says where it was built, or by whom", () => {
+  assert.deepEqual(packed.files.map(({ path }) => path).filter((path) => machinePaths(readFileSync(`${root}/${path}`)).length), []);
+});
 
 test("its code needs no eval and names no other origin", () => {
   for (const path of scripts) {

@@ -16,8 +16,8 @@ function stop(why) {
 }
 
 // The address goes into a header and into the page, so only this form gets through.
-const [, protocol, host] = /^(wss?):\/\/([a-z0-9.-]+(?::\d{1,5})?)$/.exec(relay) ?? [];
-if (!host) stop("the relay has to be like wss://relay.example.org, without a path");
+const [, protocol, host] = /^(wss?):\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d{1,5})?)$/.exec(relay) ?? [];
+if (!host || !URL.canParse(relay)) stop("the relay has to be like wss://relay.example.org, without a path");
 if (protocol === "ws" && !/^(localhost|127\.0\.0\.1)(:|$)/.test(host)) stop("a relay on another machine needs wss://");
 if (!out) stop("name a new folder");
 if (existsSync(out) && readdirSync(out).length) stop(`${out} isn't empty`);

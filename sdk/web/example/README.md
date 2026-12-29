@@ -26,13 +26,19 @@ here is the same list for `relay.example.org`.
 
 - **HTTPS, on an origin of its own.** Any other page of the same origin can read and
   delete the member's data.
-- **The relay has to allow that origin** (`AC_RELAY_WEB_ORIGINS`).
+- **The headers aren't optional.** They keep scripts from elsewhere out of the page, and
+  other sites from showing it in a frame. If `main.js` doesn't load, they keep the browser
+  from sending what somebody typed, such as an invite link, to the server as part of the
+  address.
+- **The relay has to allow that origin** (`AC_RELAY_WEB_ORIGINS`). Then anybody with an
+  invite link can bring a member to the relay from there.
 - **`.js` as `text/javascript` and `.wasm` as `application/wasm`,** or the browser
   refuses them.
 - **Replace the whole folder at once** for a new version. `no-cache` makes the browser
-  ask each time, so nobody gets half of an old one.
-- **Whoever serves the page controls the members in it:** the page says so. If they run
-  the relay too, end-to-end encryption doesn't protect anybody from them.
+  ask each time. A page that is open meanwhile has to be reloaded: it would start the new
+  worker with its old scripts.
+- **Whoever serves the page can read and write everything in it,** whoever runs the relay.
+  End-to-end encryption protects from the relay, not from them. The page says so.
 
 ## What to look at
 
