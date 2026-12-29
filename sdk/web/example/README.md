@@ -51,6 +51,9 @@ here is the same list for `relay.example.org`.
   compared with that device.
 - **Each button acts on the group that is shown,** not on one whose answer is still
   on its way.
+- **A button stays in its place while a list changes.** The groups and the people can
+  change at any moment, also between the press and the release of a click. A list that
+  is built anew then loses that click.
 - **The buttons for comparing, leaving and staying** aren't in a form, and each
   calls the package straight from its click.
 - **"The codes differ" and other labels** aren't done before they are recorded. The

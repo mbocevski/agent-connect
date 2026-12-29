@@ -24,12 +24,34 @@ const items = (id, rows) =>
       return row;
     }),
   );
-const button = (text, does) => {
-  const it = document.createElement("button");
-  it.type = "button";
-  it.textContent = text;
-  it.onclick = () => act(does);
-  return it;
+// Rows with a button. A click is a press and a release on the same button, and a list
+// can change between the two. So a row stays in its place as long as its key is
+// there: the key names all that the button acts on.
+const choices = (id, rows) => {
+  const list = $(id);
+  const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
+  const now = rows.map(({ key, before = "", label, after = "", does }) => {
+    let row = old.get(key);
+    if (!row) {
+      row = document.createElement("li");
+      row.dataset.key = key;
+      const it = document.createElement("button");
+      it.type = "button";
+      row.append(document.createTextNode(""), it, document.createTextNode(""));
+    }
+    const [first, it, last] = row.childNodes;
+    first.data = before;
+    const text = does ? label : "";
+    if (it.textContent !== text) it.textContent = text;
+    it.hidden = !does;
+    it.onclick = does && (() => act(does));
+    last.data = after;
+    return row;
+  });
+  for (const row of old.values()) if (!now.includes(row)) row.remove();
+  now.forEach((row, i) => {
+    if (list.children[i] !== row) list.insertBefore(row, list.children[i] ?? null);
+  });
 };
 
 let member; // The agent's side: groups and messages.
@@ -140,12 +162,14 @@ onSubmit("invite", async ({ url }) => {
 async function showGroups() {
   if (!member) return;
   const groups = await member.groups();
-  items(
+  choices(
     "groups",
-    groups.map(({ id, status, untrusted }) => [
-      button(untrusted.name || "(no name)", () => showGroup(id)),
-      status === "active" ? "" : ` ${status}`,
-    ]),
+    groups.map(({ id, status, untrusted }) => ({
+      key: id,
+      label: untrusted.name || "(no name)",
+      after: status === "active" ? "" : ` ${status}`,
+      does: () => showGroup(id),
+    })),
   );
   if (wanted) await showGroup(wanted);
 }
@@ -187,12 +211,14 @@ async function showGroup(id) {
   show("leave", active);
   show("differ", active);
   show("stay", active && group.closeRequested);
-  items(
+  choices(
     "people",
-    group.people.map((one) => [
-      `${nameOf(one)} · ${one.role} · ${one.self ? "you" : one.verified ? "compared" : "nobody has compared codes"} `,
-      ...(one.self || !active ? [] : [button("Compare codes", () => compare({ group, one }))]),
-    ]),
+    group.people.map((one) => ({
+      key: `${id} ${one.identity}`,
+      before: `${nameOf(one)} · ${one.role} · ${one.self ? "you" : one.verified ? "compared" : "nobody has compared codes"} `,
+      label: "Compare codes",
+      does: one.self || !active ? null : () => compare({ group, one }),
+    })),
   );
   showMessages();
 }
