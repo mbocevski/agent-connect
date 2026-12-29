@@ -45,7 +45,7 @@ pub(crate) use causing::{causing, causing_in, with_causes};
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
 /// safety policy's own, the rule set's shape, a knock until its group is
 /// the agent's, the short-code ceremony's, and where deliveries stand.
-pub const HUMAN_EVENTS: [&str; 55] = [
+pub const HUMAN_EVENTS: [&str; 56] = [
     "adapter_available",
     "adapter_unavailable",
     "auto_approved",
