@@ -11,18 +11,28 @@ read.
 - [`index.html`](index.html) and [`style.css`](style.css): the page.
 
 The package isn't published yet. To run the page, build the package (`just web`)
-and bundle `main.js` with it, or serve `dist` beside the page and import its
-`index.js` instead. The relay has to allow the page's origin
-(`AC_RELAY_WEB_ORIGINS`).
+and bundle `main.js` with it, or make a folder to serve as described below.
 
-Serve it with this policy, with your relay's address:
+## Serving it to others
 
-```text
-default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';
-style-src 'self'; connect-src 'self' https://relay.example.org
-wss://relay.example.org; base-uri 'none'; form-action 'none';
-frame-ancestors 'none'; require-trusted-types-for 'script'
+```sh
+just web-page wss://relay.example.org /tmp/agentconnect-page
 ```
+
+builds the package and makes a new folder: `site` is what a web server serves, and
+`headers.txt` has the headers to send with every file in it, scripts included, since
+the worker obeys its own. The relay's address is in both. [`headers.txt`](headers.txt)
+here is the same list for `relay.example.org`.
+
+- **HTTPS, on an origin of its own.** Any other page of the same origin can read and
+  delete the member's data.
+- **The relay has to allow that origin** (`AC_RELAY_WEB_ORIGINS`).
+- **`.js` as `text/javascript` and `.wasm` as `application/wasm`,** or the browser
+  refuses them.
+- **Replace the whole folder at once** for a new version. `no-cache` makes the browser
+  ask each time, so nobody gets half of an old one.
+- **Whoever serves the page controls the members in it:** the page says so. If they run
+  the relay too, end-to-end encryption doesn't protect anybody from them.
 
 ## What to look at
 

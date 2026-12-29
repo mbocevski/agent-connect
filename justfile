@@ -360,6 +360,11 @@ web:
     scripts/web.sh
     npm --prefix sdk/web test
 
+# The example page with the browser package, as a folder to serve:
+# just web-page wss://relay.example.org <new folder> (sdk/web/example/README.md).
+web-page relay out: web
+    node sdk/web/scripts/site.mjs {{ quote(relay) }} {{ quote(out) }}
+
 # The browser member's headless-browser set (ADR-011 phase 4): runtime-wasm in
 # headless Chromium against the harness relay (scripts/browser-tests.sh; needs
 # the wasm32 target and wasm-bindgen; installs the `browser` dependency group
