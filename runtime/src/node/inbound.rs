@@ -1051,6 +1051,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                                     None,
                                     None,
                                 )?;
+                                // The core checked its sender, and what it
+                                // made of the message is lost.
+                                if let Some(group) = group_id.as_deref().filter(|_| row == sender) {
+                                    crate::last_heard::forget(tx, group)?;
+                                }
                             }
                             // A Welcome is `done` once its join is recorded
                             // with it, and `failed` with or without.

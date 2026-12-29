@@ -52,10 +52,10 @@ use crate::policy::{Decision, Settings};
 use crate::pyjson;
 use crate::pyjson::Json;
 use crate::sas::SAS_KINDS;
-use crate::silent;
 use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
 use crate::store::{MemberRow, groups as groups_store, inbox, kv, members, membership};
 use crate::violations::VIOLATIONS;
+use crate::{last_heard, silent};
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -201,8 +201,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             .map_err(|e| fork_failure(self.group_id, &e));
         drop(forks);
         ready(heard.and_then(|()| {
-            self.t
-                .stored(|tx| silent::heard(tx, self.group_id, mailbox_id))?;
+            self.t.stored(|tx| {
+                last_heard::heard(tx, self.group_id, mailbox_id, epoch)?;
+                silent::heard(tx, self.group_id, mailbox_id)
+            })?;
             super::renewal::heard(self.t, self.group_id)
         }))
     }
@@ -436,9 +438,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         });
         ready(done.and_then(|()| {
             let now = self.t.now_secs();
-            let added = self
-                .t
-                .stored(|tx| silent::after_commit(tx, self.group_id, event, own, now))?;
+            let added = self.t.stored(|tx| {
+                last_heard::after_commit(tx, self.group_id, event)?;
+                silent::after_commit(tx, self.group_id, event, own, now)
+            })?;
             if added {
                 self.t.node.wake_groups(); // it names them when their time is up
             }
@@ -481,8 +484,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         let done =
             self.groups(|host| run_to_end(groups::on_leave_proposed(host, self.group_id, &member)));
         ready(done.and_then(|()| {
-            self.t
-                .stored(|tx| silent::heard(tx, self.group_id, mailbox))
+            self.t.stored(|tx| {
+                last_heard::proposed(tx, self.group_id, mailbox)?;
+                silent::heard(tx, self.group_id, mailbox)
+            })
         }))
     }
 }

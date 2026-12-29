@@ -21,6 +21,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) fn recover(&self) {
         self.confirm_own_instances();
         self.note_queued_removals();
+        if let Err(failure) = self.tx(crate::last_heard::begin_missing) {
+            tracing::warn!(reason = %failure.reason, "last_heard_recover_failed");
+        }
         match self.tx(|tx| groups::all(tx)) {
             Ok(all) => {
                 let (active, ended): (Vec<_>, Vec<_>) =

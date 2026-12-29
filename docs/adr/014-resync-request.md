@@ -522,7 +522,10 @@ one member saw:
   "In an epoch" means sealed in it, here and in the check above. A commit is
   sealed in the epoch it ends, so the instance's own commit is no sign that it
   reached the epoch the commit led to: the relay may have told it that the commit
-  was refused;
+  was refused. Whatever the core authenticated counts, also a message that the
+  policy drops;
+- it can tell: its record of who was last heard goes back to the request's
+  `last_sent`, or to the commit that added the leaf ("Who was last heard", below);
 - no leave of that leaf and no removal of it by this instance is waiting;
 - it was itself in the group at the request's epoch. The asking instance
   accepts no one else ([below](#the-welcome));
@@ -532,6 +535,23 @@ one member saw:
 
 These decide who commits. They are never a reason to reject another member's
 commit: members would then disagree, and the group would split.
+
+**Who was last heard.** Each instance keeps, for
+every group, the last epoch in which it heard each of the others, and the epoch in
+which that record began: when it joined, or when it first ran a version that keeps
+one. If the leaf may have sent something before that, this instance doesn't
+answer. For a leaf whose Add it saw, nothing is unknown.
+
+An instance that itself came back by re-sync missed some epochs. It keeps what it
+heard up to its last confirmed epoch, and drops what came after: that may be from
+a fork. For a `last_sent` before the end of the gap it answers last, and not
+never: if everybody in a group has come back once, nobody else could let the next
+one in. If the group it came back to is never confirmed, the next return begins
+with the same record again.
+
+The record holds only what reached this instance. If the relay withholds a device's
+messages from it, an old copy of that device can look current here. What protects
+then is that the copy needs a key of the leaf that the group holds now.
 
 **Who goes first.** Among the instances online, the one with the lowest leaf
 index commits at once if it may, and each other one after a random 30 to 120
@@ -806,6 +826,7 @@ the group stays**, but for this list:
 | Queued commits and proposals | Decided on a view that is out of date. The human is told |
 | When this instance commits a succession, and whether it did | That commit fails with the others |
 | Open invites, and the requests to join by them | Whoever takes one would join a group that nobody confirmed yet |
+| Who was last heard after the last confirmed epoch | It may be from a fork, whose epochs can be higher than the group's. What was heard up to then stays |
 | The marks of the old leaf: when its key is due, who followed its last commit, who has sent nothing yet, an unfinished step | The leaf and the epoch are new |
 | The request that was answered | It is used up |
 

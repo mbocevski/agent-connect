@@ -95,7 +95,8 @@ pub fn add_joined_group(
             adapters: None,
             tier: false,
         },
-    )
+    )?;
+    crate::last_heard::begin(tx, joined.group_id, joined.epoch)
 }
 
 /// What finding a Welcome's pending join reads: this instance's pending
