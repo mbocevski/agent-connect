@@ -255,7 +255,7 @@ export interface Confirmed {
 export interface Notice {
   readonly id: number;
   readonly at: Date;
-  /** One of the 30 kinds that a browser shows; a later release can add some. */
+  /** One of the 33 kinds that a browser shows; a later release can add some. */
   readonly kind: string;
   readonly groupId: string | null;
   /** Whom it is about. `groupInfo` has the name that goes with it. */

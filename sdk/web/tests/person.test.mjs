@@ -900,6 +900,20 @@ test("a notice has the package's text and an identity, nothing that a peer wrote
   assert.ok(!JSON.stringify(notices.map((n) => ({ ...n, kind: "" }))).includes("EVIL"));
 });
 
+test("a notice about changes that nobody was seen to follow says what is at stake", async () => {
+  const changes = { changes: 63, since: 1_700_000_000 };
+  const data = [true, false, undefined, "true"].map((at_limit) => ({ ...changes, at_limit }));
+  const events = data.map((d, n) => notice(n + 1, "changes_unseen", d));
+  human.events = ok({ events, gap: false, oldest_available: 1 });
+  await opened();
+  const { notices } = await person.notices();
+  const [atLimit, ...others] = notices.map((n) => n.text);
+  for (const text of others) {
+    assert.match(text, /may still read what the others send/);
+    assert.equal(atLimit, `${text} If this member loses track of the group now, it may need a new invite.`);
+  }
+});
+
 test("only what the page gives as seen is marked as read", async () => {
   await opened();
   let hints = 0;

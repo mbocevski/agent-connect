@@ -373,6 +373,11 @@ async fn the_browsers_human_gets_the_listed_events_only() {
         .collect();
     kinds.sort_unstable();
     assert_eq!(kinds, crate::emit::BROWSER_EVENTS);
+    // The agent's handle gets none of them.
+    let agents = Value::from(&node.events(&Caller::Agent, None, None).unwrap());
+    let agents = agents["events"].as_array().unwrap().iter();
+    let agents: Vec<&str> = agents.map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(agents, ["member_joined", "a_kind_of_next_year"]);
     for bad in ["x", "99999999999999999999"] {
         let e = read(Some(bad)).unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));

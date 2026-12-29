@@ -306,6 +306,34 @@ pub fn held(
         .collect()
 }
 
+/// The members of active groups with a commitment held that came after
+/// `since`: the group, the identity and when the first of its instances
+/// asked. Oldest first, at most `limit`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+pub(crate) fn asking(
+    tx: &dyn Tx,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<(String, String, i64)>, StorageError> {
+    let rows = tx.query(
+        "SELECT h.group_id, h.peer, MIN(h.at) FROM sas_held h \
+         JOIN groups g ON g.group_id = h.group_id AND g.status = 'active' WHERE h.at > ? \
+         GROUP BY h.group_id, h.peer ORDER BY MIN(h.at), h.group_id, h.peer LIMIT ?",
+        &[SqlValue::Integer(since), SqlValue::Integer(limit)],
+    )?;
+    rows.iter()
+        .map(|r| {
+            let group = text(&r[0], "sas_held.group_id")?;
+            let peer = text(&r[1], "sas_held.peer")?;
+            Ok((group, peer, int(&r[2], "sas_held.at")?))
+        })
+        .collect()
+}
+
 /// Forget the commitment held of `peer`'s `instance`, if it is `commitment`.
 ///
 /// # Errors

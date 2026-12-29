@@ -607,6 +607,45 @@ pub(crate) fn of_kinds(
     )
 }
 
+/// The active groups whose owner asked everyone to leave and whose human
+/// hasn't answered (`close_pending/{group}`), each with the event that told
+/// of it, if it is still there. Oldest first, those without their event
+/// before the others.
+///
+/// # Errors
+///
+/// As [`all`].
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+pub(crate) fn closes_asked(tx: &dyn Tx) -> Result<Vec<(String, Option<Event>)>, StorageError> {
+    let groups = tx.query(
+        "SELECT g.group_id FROM groups g JOIN kv ON kv.key = 'close_pending/' || g.group_id \
+         WHERE g.status = 'active' AND kv.value <> '' ORDER BY g.group_id",
+        &[],
+    )?;
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let told = select(
+        tx,
+        &format!(
+            "SELECT seq, {COLUMNS} FROM events WHERE seq IN (SELECT MAX(seq) FROM events \
+             WHERE type = 'close_requested' GROUP BY group_id)"
+        ),
+        &[],
+    )?;
+    let mut asked = groups
+        .iter()
+        .map(|row| {
+            let group = text(&row[0], "groups.group_id")?;
+            let event = told.iter().find(|e| e.group_id.as_ref() == Some(&group));
+            Ok((group, event.cloned()))
+        })
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    // By group where the time is the same.
+    asked.sort_by_key(|(_, event)| event.as_ref().map(|e| e.at));
+    Ok(asked)
+}
+
 /// The `seq` of the newest event there is (0: none).
 ///
 /// # Errors
