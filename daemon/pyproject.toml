@@ -1,6 +1,6 @@
 [project]
 name = "agentconnect-cli"
-version = "0.2.3.dev0"
+version = "0.2.3"
 description = "AgentConnect daemon (agentconnectd) and CLI"
 readme = "README.md"
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 dependencies = [
     "a2a-sdk[http-server,signing]>=1.4.1",
-    "agentconnect-core==0.2.3.dev0",
+    "agentconnect-core==0.2.3",
     "anyio>=4.16.0",
     "cryptography>=51.0.1",
     "httpx>=0.29.0",
