@@ -53,6 +53,16 @@ const choices = (id, rows) => {
     if (list.children[i] !== row) list.insertBefore(row, list.children[i] ?? null);
   });
 };
+// The other way round: these buttons now act on something else, such as another
+// group. A press that has begun was for the one before, so it must not become a
+// click: each is another button from here on.
+const renew = (...ids) => {
+  for (const id of ids) {
+    const it = $(id).cloneNode(true);
+    it.onclick = $(id).onclick;
+    $(id).replaceWith(it);
+  }
+};
 
 let member; // The agent's side: groups and messages.
 let person; // The person's: no agent in a page may get this.
@@ -189,7 +199,10 @@ async function showGroup(id) {
   }
   // Another one was chosen meanwhile.
   if (mine !== turn) return;
-  if (shown?.id !== id) say("sent");
+  if (shown?.id !== id) {
+    say("sent");
+    renew("send-it", "leave", "stay", "differ");
+  }
   // From here on all is about this group, the buttons too.
   shown = group;
   const active = group.status === "active";
@@ -316,6 +329,7 @@ async function compare({ group, one, device }) {
   }
   warned.delete(whom);
   compared = { group, one, device };
+  renew("same", "labels", "read-send", "different", "started", "cancel", "again");
   answer = undefined;
   say("with", `${nameOf(one)}, in “${group.untrusted.name}”. Nobody has confirmed the name.`);
   // The code of the comparison before must not stand under this name.
@@ -355,6 +369,7 @@ async function showComparison(now) {
   show("code", code !== null);
   show("read", false);
   if (code) {
+    if ($("digits").textContent !== code.digits) renew("same", "labels", "read-send");
     say("digits", code.digits);
     items("emoji", code.emoji.map(({ picture, name }) => [`${picture} ${name}`]));
     say("mine", code.mine);
@@ -475,8 +490,11 @@ async function remove(deletion) {
 
 // An application remembers the last one that was read, like the identity.
 let seen;
+let last; // The last one on the page: "I have read these" goes up to it.
 async function showNotices() {
   const { notices, more } = await person.notices(seen);
+  if (last !== notices.at(-1)?.id) renew("read-notices");
+  last = notices.at(-1)?.id;
   items("notices", notices.map(({ at, text }) => [`${at.toLocaleString()}: ${text}`]));
   show("read-notices", notices.length > 0);
   say("read-notices", more ? "I have read these, show more" : "I have read these");

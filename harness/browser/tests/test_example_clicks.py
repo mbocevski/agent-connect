@@ -29,7 +29,24 @@ const group = (id, name) => ({
     untrusted: { name: who },
   })),
 });
-const fake = (globalThis.fake = { group, compared: [] });
+const fake = (globalThis.fake = { group, compared: [], did: [], notices: [] });
+// The page's next question waits for `fake.answer()`.
+fake.hold = () => {
+  fake.held = new Promise((done) => {
+    fake.answer = async () => {
+      fake.held = undefined;
+      done();
+      await new Promise((shown) => setTimeout(shown));
+    };
+  });
+};
+const did = (what) => async (...about) => void fake.did.push([what, ...about]);
+const code = (who) => ({
+  state: "compare", stoppedBy: [], code: { digits: who, emoji: [], mine: "1", theirs: "2" },
+  next: () => new Promise(() => {}),
+  same: async () => (fake.did.push(["same", who]), { remaining: [] }),
+  different: did("different"), cancel: did("cancel"),
+});
 fake.groups = [group("g1", "Shop"), group("g2", "Cafe")];
 // Tells the page that a group changed, and returns once the page has shown it.
 fake.changed = async () => {
@@ -44,17 +61,27 @@ fake.message = (groupId, text) =>
 export async function openMember(options) {
   fake.options = options;
   options.onPerson({
-    onNotices() {},
-    compare: async (...who) => {
-      fake.compared.push(who.slice(0, 2));
-      return { state: "over", code: null, stoppedBy: [] };
+    onNotices: (heard) => (fake.noticed = heard),
+    notices: async (seen = 0) => {
+      fake.did.push(["seen", seen]);
+      return { notices: fake.notices.filter(({ id }) => id > seen), more: false };
     },
+    compare: async (id, who) => {
+      await fake.held;
+      fake.compared.push([id, who]);
+      return code(who);
+    },
+    leave: did("leave"), stay: did("stay"), different: did("differ"),
   });
   return {
     identity: "ada",
     persisted: Promise.resolve(true),
     groups: async () => structuredClone(fake.groups),
-    groupInfo: async (id) => structuredClone(fake.groups.find((one) => one.id === id)),
+    groupInfo: async (id) => {
+      await fake.held;
+      return structuredClone(fake.groups.find((one) => one.id === id));
+    },
+    send: async (...what) => (fake.did.push(["send", ...what]), { state: "queued" }),
   };
 }
 """
@@ -80,11 +107,15 @@ async def opened(page: Page) -> Page:
     return page
 
 
-async def press(page: Page, button: Locator) -> None:
+async def over(page: Page, button: Locator) -> None:
     await button.scroll_into_view_if_needed()
     box = await button.bounding_box()
     assert box
     await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+
+async def press(page: Page, button: Locator) -> None:
+    await over(page, button)
     await page.mouse.down()
 
 
@@ -143,6 +174,61 @@ async def test_a_press_never_counts_for_another(opened: Page) -> None:
     await change(opened)
     await expect(opened.locator("#group-name")).to_have_text("Cafe")
     assert await opened.evaluate("fake.compared") == []
+
+
+@pytest.mark.parametrize("button", ["#leave", "#stay", "#differ", "#send button"])
+async def test_a_press_never_counts_for_the_group_shown_next(opened: Page, button: str) -> None:
+    await opened.evaluate("for (const one of fake.groups) one.closeRequested = true")
+    await group(opened, "Shop").click()
+    await expect(opened.locator("#group-name")).to_have_text("Shop")
+    await opened.fill("#send [name=text]", "for the shop")
+    await opened.evaluate("fake.hold()")
+    await group(opened, "Cafe").click()
+    await press(opened, opened.locator(button))
+    await opened.evaluate("fake.answer()")
+    await expect(opened.locator("#group-name")).to_have_text("Cafe")
+    await opened.mouse.up()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == []
+    # The next press is for the group that is shown.
+    await opened.locator(button).click()
+    await change(opened)
+    [[_, about, *_]] = await opened.evaluate("fake.did")
+    assert about == "g2"
+
+
+@pytest.mark.parametrize("button", ["#same", "#different", "#cancel"])
+async def test_a_press_never_counts_for_the_next_comparison(opened: Page, button: str) -> None:
+    await group(opened, "Shop").click()
+    for who in ("bob", "eve"):
+        if who == "eve":
+            await opened.evaluate("fake.hold()")
+        row = opened.locator("#people li", has_text=who)
+        await row.get_by_role("button").click()
+        if who == "bob":
+            await expect(opened.locator("#digits")).to_have_text("bob")
+    await press(opened, opened.locator(button))
+    await opened.evaluate("fake.answer()")
+    await expect(opened.locator("#digits")).to_have_text("eve")
+    await opened.mouse.up()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == []
+
+
+async def test_a_press_never_counts_for_a_notice_that_came_since(opened: Page) -> None:
+    notice = "async (id) => { fake.notices.push({ id, at: new Date(), text: `n${id}` });"
+    notice += " fake.noticed(); await fake.changed(); }"
+    await opened.evaluate(notice, 1)
+    await press(opened, opened.locator("#read-notices"))
+    await opened.evaluate(notice, 2)
+    await expect(opened.locator("#notices li")).to_have_count(2)
+    # The new line can have moved it away.
+    await over(opened, opened.locator("#read-notices"))
+    await opened.mouse.up()
+    await change(opened)
+    await expect(opened.locator("#notices li")).to_have_count(2)
+    await opened.click("#read-notices")
+    await expect(opened.locator("#notices li")).to_have_count(0)
 
 
 async def test_a_message_waits_for_its_group_to_be_shown(opened: Page) -> None:
