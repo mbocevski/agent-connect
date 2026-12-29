@@ -3,20 +3,34 @@
 //! reached, doesn't answer or only says "not now". The human hears of it once
 //! (`change_waiting`); the change goes on. Of a change the runtime made by
 //! itself they hear only if messages of the group wait for it.
+//!
+//! What waits because the group isn't confirmed after a return is told at once
+//! (`messages_waiting`), and that it isn't confirmed (`group_unconfirmed`) at
+//! once if only the human can do that, else after an hour, and then once a week.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::Node;
+use super::way_back::confirm;
 use crate::commit::OWN_INTENTS;
 use crate::emit::caused_id;
 use crate::inbound::Failure;
+use crate::json_object;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::{events, groups, outbox};
+use crate::store::{events, groups, membership, outbox};
 use crate::worker::UNDOES_JOIN;
 
 /// How long a change waits before the human hears of it.
 const WAITING_SECS: i64 = 600;
+
+/// How long the other members have to confirm a group before the human hears
+/// that it isn't.
+const UNCONFIRMED_SECS: i64 = 3600;
+
+/// How long until they hear it again.
+const REMIND_SECS: i64 = 7 * 24 * 3600;
 
 /// How long a pass that failed waits for the next.
 const AGAIN_SECS: i64 = 60;
@@ -48,9 +62,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Tell each change that has waited too long, and when the next will
     /// have (unix seconds). The human hears of a change once, and once if
     /// messages wait for it, which is all that is told of the runtime's own.
-    fn tell_waiting_changes(&self) -> Result<Option<i64>, Failure> {
+    pub(super) fn tell_waiting_changes(&self) -> Result<Option<i64>, Failure> {
+        self.tell_unconfirmed()?;
         let now = self.now_secs();
-        let mut next: Option<i64> = None;
+        let mut next = self.remind_unconfirmed(now)?;
         for change in self.waiting_changes()? {
             let due = change.since.saturating_add(WAITING_SECS);
             if due > now {
@@ -86,6 +101,92 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(next)
     }
 
+    /// Tell of each group that messages or changes wait for it to be confirmed,
+    /// or for a removal to land first, each once for each return.
+    fn tell_unconfirmed(&self) -> Result<(), Failure> {
+        let waiting = self.tx(|tx| {
+            let mut found = Vec::new();
+            for group in groups::all(tx)? {
+                let there = group.status == "active" && !group.out_of_sync;
+                let id = &group.group_id;
+                if !there || !outbox::waits_after_return(tx, id)? {
+                    continue;
+                }
+                if let Some(since) = membership::unconfirmed_since(tx, id)? {
+                    found.push((group.group_id, "group_unconfirmed", since));
+                } else if let Some(since) = membership::confirmed_at(tx, id)? {
+                    found.push((group.group_id, "removal_first", since));
+                }
+            }
+            Ok(found)
+        })?;
+        for (group_id, reason, since) in waiting {
+            let cause = match reason {
+                "group_unconfirmed" => format!("return/{since}"),
+                _ => format!("{reason}/{since}"),
+            };
+            let data = Json::Object(vec![
+                ("reason".into(), Json::String(reason.into())),
+                ("since".into(), Json::Number(since.into())),
+            ]);
+            self.transact(None, |t| {
+                t.emit(Some(&group_id), "messages_waiting", Some(&cause), &data)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Tell of each group that isn't confirmed: at once if waiting for the
+    /// others is no use, else after [`UNCONFIRMED_SECS`], and every
+    /// [`REMIND_SECS`] from then on. When the next is due (unix seconds).
+    fn remind_unconfirmed(&self, now: i64) -> Result<Option<i64>, Failure> {
+        let open = self.tx(|tx| {
+            let mut open = Vec::new();
+            for group in groups::all(tx)? {
+                if group.status == "active"
+                    && !group.out_of_sync
+                    && membership::is_unconfirmed(tx, &group.group_id)?
+                {
+                    open.push(group.group_id);
+                }
+            }
+            Ok(open)
+        })?;
+        let mut next: Option<i64> = None;
+        for group_id in open {
+            let due = self.transact(None, |t| {
+                let Some(view) = confirm::view(t, &group_id, &BTreeSet::new())? else {
+                    return Ok(None);
+                };
+                let since = view.kept.since;
+                let first = since.saturating_add(UNCONFIRMED_SECS);
+                // The clock may be behind the return.
+                let weeks = (now - first).max(0) / REMIND_SECS;
+                let cause = if weeks > 0 {
+                    format!("return/{since}/{weeks}")
+                } else {
+                    format!("return/{since}")
+                };
+                if now >= first || !view.ways.others_can {
+                    let data = json_object! {
+                        "since": since,
+                        "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
+                        "hint": view.ways.hint().map_or(Json::Null, Json::from),
+                        "others_wait": view.others_wait,
+                    };
+                    t.emit(Some(&group_id), "group_unconfirmed", Some(&cause), &data)?;
+                }
+                Ok(Some(if now < first && view.ways.others_can {
+                    first
+                } else {
+                    first + (weeks + 1) * REMIND_SECS
+                }))
+            })?;
+            next = next.into_iter().chain(due).min();
+        }
+        Ok(next)
+    }
+
     /// The queued changes of the groups this instance is in and in sync with.
     fn waiting_changes(&self) -> Result<Vec<Change>, Failure> {
         self.tx(|tx| {
@@ -99,9 +200,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let has = |key| row.payload.get(key).is_some();
                 let there = groups::get(tx, &group_id)?
                     .is_some_and(|g| g.status == "active" && !g.out_of_sync);
-                if has("confirmed") || !there {
+                // What waits for the group to be confirmed, or for a removal,
+                // doesn't wait for the relay, which has no say in it before that.
+                let waits = membership::is_unconfirmed(tx, &group_id)?
+                    || membership::holds(tx, &group_id, &row)?;
+                if has("confirmed") || !there || waits {
                     continue;
                 }
+                let since =
+                    membership::confirmed_at(tx, &group_id)?.map_or(since, |at| since.max(at));
                 let own = OWN_INTENTS.contains(&kind.as_str())
                     || kind == "succession"
                     || has(UNDOES_JOIN);

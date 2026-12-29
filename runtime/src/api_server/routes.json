@@ -1176,6 +1176,120 @@
   },
   {
     "method": "GET",
+    "path": "/v0/groups/{gid}/resync",
+    "handler": "_resync",
+    "summary": "Whether the group is confirmed since this instance came back to it by itself (ADR-014). `status` is `confirmed`, also for a group that it never came back to, or `unconfirmed`. Then the rest is there. `answered_by` let this instance back in, `heard` spoke for the group since, and `needed` is how many identities have to. `ways` names what you can do in this group: `wait` (only if the members who are there can still confirm it by themselves), `confirm` it yourself, `leave`, or, if you own it, start a `new_group`. `hint` says how you confirm it, and is `null` if you can't. `to_account_for` is whom you have to account for before you can confirm it yourself: compare short codes with each (`in_group`), or ask them outside the group whether they left it. `codes_count` is false for one whose codes say nothing, because you were removing the devices they have here or one that let them in. If one of `any_of` has the same code as you, that is enough. `removing` is whom you were removing: that goes on after the confirmation. `changes` compares the group with the one that was last confirmed: who `joined` and is `gone`, new `devices` of those who were there, the `policy` settings that differ, and `lost`, those that differ from what this instance itself had set last. `shown` stands for what you see here and goes back with the confirmation.",
+    "request": null,
+    "response": {
+      "status": "str",
+      "shown?": "str",
+      "since?": "int",
+      "answered_by?": {
+        "identity": "str",
+        "display_name": {
+          "$opt": "str"
+        }
+      },
+      "heard?": [
+        "str"
+      ],
+      "needed?": "int",
+      "ways?": [
+        "str"
+      ],
+      "hint?": {
+        "$opt": "str"
+      },
+      "any_of?": [
+        {
+          "identity": "str",
+          "display_name": {
+            "$opt": "str"
+          }
+        }
+      ],
+      "compared?": [
+        "str"
+      ],
+      "removing?": [
+        {
+          "identity": "str",
+          "display_name": {
+            "$opt": "str"
+          }
+        }
+      ],
+      "to_account_for?": [
+        {
+          "identity": "str",
+          "display_name": {
+            "$opt": "str"
+          },
+          "in_group": "bool",
+          "answered": "bool",
+          "codes_count": "bool"
+        }
+      ],
+      "changes?": {
+        "owner_before": "str",
+        "joined": [
+          {
+            "identity": "str",
+            "display_name": {
+              "$opt": "str"
+            },
+            "instance_id": "str"
+          }
+        ],
+        "gone": [
+          {
+            "identity": "str",
+            "display_name": {
+              "$opt": "str"
+            }
+          }
+        ],
+        "devices": [
+          {
+            "identity": "str",
+            "display_name": {
+              "$opt": "str"
+            },
+            "instance_id": "str"
+          }
+        ],
+        "policy": [
+          "str"
+        ],
+        "lost": [
+          "str"
+        ]
+      }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/resync/confirm",
+    "handler": "_confirm_resync",
+    "summary": "Say that the group this instance came back to is the real one. `shown` is the one from `GET /v0/groups/{gid}/resync`. `out` names those of `to_account_for` who told you, outside the group, that they left it. If one of them says that they are still in the group, this isn't the real one: don't confirm it. What waited then goes out. `409 resync_changed` if the group changed since you looked at it, and `409 resync_unaccounted` as long as somebody is left to account for.",
+    "request": {
+      "shown": "str",
+      "out?": [
+        "str"
+      ]
+    },
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
     "path": "/v0/groups/{gid}/safety",
     "handler": "_safety",
     "summary": "The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`. `no_effect`, if it is there, names senders whose limits apply to nobody, because no identity can read like that: an earlier version stored them. Clear them with `null`.",
@@ -1715,7 +1829,7 @@
     "method": "POST",
     "path": "/v0/trust/connections/revoke",
     "handler": "_trust_revoke",
-    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member. A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
+    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `status` is `ending`, `abandoned`, or `ended` for a connection that ended only because you confirmed a group without that member yourself: if it goes on after all (`auto_connection_resumed`), it is held at once and the member removed. `404 not_found` if there is no such connection with that member. A field that isn't listed here is refused (`400 bad_request`) and nothing is done.",
     "request": {
       "group_id": "str",
       "identity?": "str",

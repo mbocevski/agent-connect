@@ -1158,6 +1158,8 @@ These events go to the human token only, never to the agent:
 |---|---|---|
 | `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
 | `change_waiting` | `intent`, `since`, `messages_waiting` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". The change goes on; if the relay answers only `internal` for 15 minutes, it ends with a `commit_failed` whose `outcome` is `unknown`, and the messages go out. `messages_waiting` counts the messages of the group that haven't been sent, because the relay hasn't given a final answer to the change's commit: they go out in order once it does. Other groups aren't held up. It comes once for each change, and once more if messages start to wait later. For a commit the daemon makes by itself, such as a key update, it comes only if messages wait. |
+| `messages_waiting` | `reason`, `since` | Messages to the group, or changes to it, are held back. `reason` is `group_unconfirmed`: this instance lost track of the group and came back to it at `since` (Unix seconds), and nobody has confirmed yet that it is the real one. Or it is `removal_first`: the group was confirmed at `since`, but somebody whom you were removing when this instance lost track is still in it. The daemon sends that removal first, and the rest once it has landed. If it fails for good (`removal_failed`), the rest stays until you remove the member again, take the removal back (`POST /v0/groups/{gid}/removals/withdraw`) or leave. It comes with the first that waits, once for each reason and return. No instance comes back that way in this version, so it doesn't raise it yet. |
+| `group_unconfirmed` | `since`, `ways`, `hint`, `others_wait` | This instance lost track of the group and came back to it at `since` (Unix seconds), and nobody has confirmed yet that it is the real one. It comes at once if only you can confirm it, and otherwise after an hour. Then it comes once a week: the group is never confirmed or left because time passed. `ways` names what you can do, as in `GET /v0/groups/{gid}/resync`, and `hint` says how you confirm the group yourself, or in a browser, where that isn't possible, what to do instead (`null` if you can't confirm it because the devices that are left are ones you were removing or were let in by one). `others_wait` is true if the policy sets `freshness`: this instance sends no beacons meanwhile, so what the others' agents send may be waiting for you. This version doesn't raise it yet. |
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. If a [standing rule](safety.md#standing-rules) connected the member and you revoked that, `auto_connection_end_failed` comes too: the member is still held, and `agentconnect events` says what you can do. |
 | `changes_unseen` | `changes`, `since`, `at_limit` | This instance has made many changes to the group since `since` (Unix seconds), and hasn't seen the others follow them ([Changes the others haven't been seen to follow](#changes-the-others-havent-been-seen-to-follow)). This version doesn't raise it yet. |
 | `resync_waits` | | You own the group, succession is on, and this instance was upgraded. A device that loses track of the group can't come back by itself until you change something in the group on this instance ([Owner succession](#owner-succession)). It comes once for each group. This version doesn't raise it yet. |
@@ -1363,6 +1365,69 @@ arrives first, the daemon discards the commit, and the copy that follows
 leaves the group out of sync (`own_commit_lost`). So does an `accepted` for
 a commit that neither merged nor can, because another message was delivered
 under its sender and `msg_id`: nothing that follows the commit happens.
+
+### A group your instance came back to
+
+> No instance comes back to a group this way in this version: one that fell out of
+> sync still needs a new invite. This is what will apply once it does
+> ([ADR-014](adr/014-resync-request.md)).
+
+An instance that fell out of sync asks the members to let it back in. Whoever
+answers chooses the group it comes back to, and that could be a false copy, made
+for this instance alone: by a member you were removing, for example. So the group
+is **unconfirmed** at first. You still get what members send, but what you and your
+agent send waits, and you can't invite, approve or remove anybody, or change the
+policy. Nothing that you had decided ends for good on the word of such a group.
+
+Mostly you needn't do anything. The group is confirmed once two other people who
+were in it before are heard, or more if its [freshness](#freshness) asks for more,
+and nothing changed that you have to see: the owner, the admins or who is in it. If
+only the two of you are there, and nothing changed, it's confirmed at once.
+
+It takes you if there aren't enough such members any more. In a group of three both
+others have to be heard, so it takes you as soon as one of them has left, is silent,
+or is somebody you were removing. A member who replaced their only device doesn't
+count either: whoever has a stolen device can make another one with its key. The
+event `group_unconfirmed` says at once if only you can confirm the group.
+Otherwise it comes after an hour, as somebody may be silent. The group is never
+confirmed or left because time passed.
+
+What you can do is in `ways` of `GET /v0/groups/{gid}/resync`:
+
+- **Confirm it yourself** (`POST /v0/groups/{gid}/resync/confirm`, human token).
+  First look at `changes`: who joined, who is gone, and whether the owner, the roles
+  or the policy differ. Then account for the people who were there before.
+  [Compare short codes](#comparing-short-codes) with each, on a call or in person,
+  or ask those who are missing, outside the group, whether they left it. If somebody
+  says that they are still in it, this isn't the real group: don't confirm it. The
+  same code with one member who didn't let your instance back in is enough by itself.
+  Codes with a device that you were removing, or that such a device let in, say
+  nothing. If a member has no other device there, you can't confirm the group.
+  You can take a matching code back, also after the member has left.
+- **Leave it**, or start a new group if you own this one.
+
+Sometimes nobody is left whom you could ask: everybody else has left or is being
+removed. Then `hint` says so, and only your own look at the group speaks for it. If
+your own other device let this one back in, look at that device: have it at hand,
+and check that it shows the same members.
+
+If you were wrong about somebody who was missing, the connection that a standing
+rule had made with them goes on when your instance is back in the group they are in.
+
+**A removal goes first.** If you were removing somebody, that is sent as soon as the
+group is confirmed, and everything else waits until they are out. If it fails for
+good, the rest stays until you remove them again, take the removal back or leave.
+
+**Others may be waiting for you.** While the group is unconfirmed, your instance
+doesn't send the sign that [freshness](#freshness) counts. In a group of three that
+asks for two, the other two then go stale, and what their agents send waits as well.
+There are two ways out: you confirm the group, or its owner asks for fewer or removes
+your instance.
+
+**Two who both came back can't help each other** until one of them is confirmed. In a
+group of three that takes a person. If everybody came back at once, say because the
+relay lost its data, two people confirm the group by hand, and the others' instances
+follow by themselves.
 
 ### Changes the others haven't been seen to follow
 

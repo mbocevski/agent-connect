@@ -11,6 +11,15 @@
 //! A time that lies ahead of the clock was written before the clock was set
 //! back. Waiting for it could take years, so what it holds up is due.
 
+pub mod confirm;
+pub mod ways;
+
+use crate::capabilities::CAPABILITIES;
+use crate::freshness::BEACON;
+use crate::pyjson::Json;
+use crate::store::outbox::OutboxRow;
+use crate::worker::truthy;
+
 /// The same request goes again after this long.
 pub const RESEND_SECS: i64 = 6 * 3600;
 /// On connecting it goes again only after this long, or a bad connection would
@@ -26,6 +35,70 @@ pub const EARLY: usize = 2;
 pub const LIFETIME_SECS: u64 = 7 * 24 * 3600;
 const DAY_SECS: i64 = 24 * 3600;
 const WEEK_SECS: i64 = 7 * DAY_SECS;
+
+/// The messages that go to a group before it is confirmed: they say nothing
+/// that the agent or the human wrote, or that the human leaves. No beacon: it
+/// would vouch for the group to others who came back to it, and in a false copy
+/// two such instances would confirm it to each other.
+const BEFORE_CONFIRMED: [&str; 2] = [CAPABILITIES, "control.leave"];
+
+/// Whether the outbox row goes out although this instance came back to its
+/// group and nobody confirmed yet that it is the real one (ADR-014, "Until the
+/// group is confirmed"). Whatever isn't named here waits: a message would tell
+/// a false group what the agent says, and a change would be taken for done.
+#[must_use]
+pub fn goes_unconfirmed(row: &OutboxRow) -> bool {
+    let says = |inner: &Json| match inner.get("kind") {
+        Some(Json::String(kind)) => BEFORE_CONFIRMED.contains(&kind.as_str()),
+        _ => false,
+    };
+    match row.kind.as_str() {
+        // A leave, the only one there is.
+        "proposal" => true,
+        "commit" => row
+            .payload
+            .get("intent")
+            .is_some_and(commit_goes_unconfirmed),
+        // A short-code run's, by which the human checks the group.
+        "app" => truthy(row.payload.get("sas")) || row.payload.get("inner").is_some_and(says),
+        _ => false,
+    }
+}
+
+/// Whether the outbox row goes out although somebody is still in the group whom
+/// the human was removing when this instance fell out of sync: the removal
+/// itself, and what says nothing. Unlike before the confirmation, a beacon does,
+/// as the others may wait for it.
+#[must_use]
+pub fn goes_before_removal(row: &OutboxRow) -> bool {
+    let removes = row.payload.get("intent").is_some_and(is_removal);
+    row.kind == "commit" && removes || is_beacon(row) || goes_unconfirmed(row)
+}
+
+/// [`goes_before_removal`] for a commit, by its `intent`.
+#[must_use]
+pub fn commit_goes_before_removal(intent: &Json) -> bool {
+    is_removal(intent) || commit_goes_unconfirmed(intent)
+}
+
+fn is_removal(intent: &Json) -> bool {
+    let kind = intent.get("type");
+    matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances")
+}
+
+/// Whether the outbox row is a beacon.
+#[must_use]
+pub fn is_beacon(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("inner").and_then(|inner| inner.get("kind"));
+    matches!(kind, Some(Json::String(kind)) if kind == BEACON)
+}
+
+/// [`goes_unconfirmed`] for a commit, by its `intent`: only this instance's own
+/// new key, which changes nothing for anybody.
+#[must_use]
+pub fn commit_goes_unconfirmed(intent: &Json) -> bool {
+    intent.get("type") == Some(&Json::String("update".into()))
+}
 
 /// What was asked for one group so far, in unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

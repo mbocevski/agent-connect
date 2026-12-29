@@ -95,6 +95,7 @@ impl Effects for Runtime<'_> {
     fn on_beacon<'a>(
         &'a self,
         identity: &'a str,
+        _mailbox: &'a str,
         epoch: u64,
         body: &'a Json,
     ) -> BoxFuture<'a, Result<(), Failure>> {

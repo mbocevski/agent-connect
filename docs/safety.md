@@ -946,13 +946,18 @@ approval decision:
 | `seq` | The row's sequence number. |
 | `group_id` | The group. |
 | `at` | Unix seconds. |
-| `direction` | `in` or `out`. |
+| `direction` | `in` or `out`, or `local` for what only the human did. |
 | `sender` | The sending identity. |
 | `msg_id` | The message, or empty for a send that was refused. |
 | `kind` | The message kind. |
 | `size` | The size of the inner message in bytes. |
 | `decision` | `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. |
 | `reason` | Why: `too_large`, `rate_limited`, `require_approval`, `not_addressed` and so on. |
+
+When you confirm a group that your instance came back to, that is a row
+with `kind` `resync`, `decision` `approved` and reason `confirmed`, and
+`sender` is `human`. Each member of whom you said that they left it gets a
+row of their own before it, with reason `said_out`.
 
 The log never holds a message body. It lives in the daemon's encrypted
 database ([ADR-003](adr/003-daemon-storage-encryption.md)). Rows older than
@@ -1545,13 +1550,20 @@ Everything here is the human token's. The agent hears of a connection only from
 - **Events.** `auto_approved` (`rule`, `anchor`, `source` `knock` or `join`,
   `request_id`, `group_id`, `identity`, `fingerprint`, `detail`, `expires_at`)
   when a rule approves, and `auto_connection_ended` (`rule`, `group_id`,
-  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled`, `owner_domain_revoked`
-  or `left`) when its
+  `identity`, `reason`: `lifetime`, `revoked`, `rule_disabled`, `owner_domain_revoked`,
+  `withdrawn` (its approval was taken back while this instance was back in the
+  group, but the group not confirmed yet) or `left`) when its
   connection ends. A connection is the instances the rule brought in (a
   join's approved instance, or the instance a knock added), not the whole
   identity: it ends once those are gone, removed or left, even when another
   instance of the same identity that you approved yourself stays in the
-  group (`left` if they went on their own). An identity has at most one such
+  group (`left` if they went on their own). `auto_connection_resumed` (`rule`,
+  `group_id`, `identity`, `held`) says that a connection hadn't ended after all: you
+  confirmed a group without that member yourself, and they are there after a later
+  return. It goes on with its time limit. `held` is true if it is to end all the same, because
+  you revoked it, its time is up, or you disabled its rule with its connections: nothing
+  is delivered then, and the removal goes out.
+  This version doesn't raise it yet. An identity has at most one such
   connection in a group: when a rule has connected it there, its next
   request to join that group waits for you, whichever rule would match. Neither carries a knocker's name or note. Each approval is
   also an audit row: `decision` `auto_approved`, `reason` the anchor, `sender`

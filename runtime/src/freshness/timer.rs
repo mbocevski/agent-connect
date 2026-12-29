@@ -36,6 +36,15 @@ pub enum SendError {
 pub trait TimerHost: FreshHost {
     /// Wake the timer (`FreshnessService.wake`).
     fn wake(&self);
+    /// The anchored group was looked at: if this instance came back to it by
+    /// re-sync, its anchor may confirm it now.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or the core's.
+    fn anchor_seen(&self, _group_id: &str) -> std::result::Result<(), Failure> {
+        Ok(())
+    }
     /// The state of an outbox row by its `msg_id` (`outbox_state_of`).
     ///
     /// # Errors
@@ -153,6 +162,12 @@ pub async fn after_commit(
     settle(host, &group, &mut state, host.now()).await?;
     host.wake();
     Ok(())
+}
+
+/// A beacon's body until it is sealed ([`seal`]).
+#[must_use]
+pub fn unsealed_beacon() -> Json {
+    data(vec![("epoch", int(0)), ("at", int(0))])
 }
 
 /// Fill a beacon's body as it is sealed (`seal`): the epoch it goes in, and
@@ -374,6 +389,7 @@ impl Timer {
         if active && anchor_of(&group.policy).map_err(stored)?.is_some() {
             self.plan(gid, None); // it sends none of its own
             settle_anchored(host, group).await?;
+            host.anchor_seen(gid)?;
             return Ok(Vec::new());
         }
         let cfg = if active {
@@ -429,8 +445,7 @@ impl Timer {
         {
             return Ok(());
         }
-        let body = data(vec![("epoch", int(0)), ("at", int(0))]);
-        match host.send_internal(gid, BEACON, &body) {
+        match host.send_internal(gid, BEACON, &unsealed_beacon()) {
             Ok(msg_id) => {
                 self.queued
                     .lock()

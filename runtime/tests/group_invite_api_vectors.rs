@@ -320,10 +320,15 @@ impl InviteApiHost for Host<'_> {
     }
 
     // Nothing changes its group between the check and this.
+    /// Not in the vectors: the Python knew no return by re-sync.
+    fn is_unconfirmed(&self, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn add_invite(
         &self,
         i: &NewInvite<'_>,
-        _allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
+        _allowed: &agentconnect_runtime::invites::Allowed<'_>,
     ) -> Result<(), GroupError> {
         self.step()?;
         self.call(format!(

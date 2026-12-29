@@ -336,6 +336,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             t.stored(|tx| f(tx))
                 .map_err(|e| GroupError::Failed(e.reason))
         };
+        let unconfirmed = groups::PolicyHost::is_unconfirmed(host, group_id)?;
         let plan = leave_plan(
             human,
             // The agent's view, for the human too (`AgentApi._visible`).
@@ -358,18 +359,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     Ok(group_rows::get(tx, group_id)?.is_some_and(|g| g.status == "active"))
                 })
             },
-            || core_leaves(t, group_id).map(|n| n == 1),
+            || {
+                // Alone in a copy that isn't confirmed, an owner isn't alone.
+                Ok(core_leaves(t, group_id)? == 1
+                    && !(unconfirmed && groups::owner_must_transfer(host, group_id)?))
+            },
             || groups::owner_must_transfer(host, group_id),
             || groups::leaving(host, group_id),
         )?;
         let status = match plan {
             LeavePlan::Gone => {
-                let confirmed = json_object! {"confirmed": true};
+                let confirmed = json_object! {"confirmed": !unconfirmed};
                 super::super::apply::run_to_end(groups::gone(
                     host, group_id, "left", None, confirmed,
                 ))
                 .ok_or_else(|| Stop::Storage(StorageError::Backend("suspended".into())))??;
-                groups::release(host, group_id)?;
+                if !unconfirmed {
+                    groups::release(host, group_id)?;
+                }
                 "left"
             }
             LeavePlan::AlreadyLeaving => "leaving",
@@ -462,7 +469,12 @@ fn end_leave_on<T: Transport + 'static, M: Timer + 'static>(
     if open {
         return kept("a change of yours to this group still waits for the relay's answer");
     }
-    if !sent {
+    // A copy that isn't confirmed and makes this instance its owner takes no
+    // leave from it: there is nothing to wait for.
+    let me = Json::from(groups::PolicyHost::me(host));
+    let untellable = groups::PolicyHost::is_unconfirmed(host, group_id)?
+        && groups::PolicyHost::policy(host, group_id)?.get("owner") == Some(&me);
+    if !sent && !untellable {
         return kept(
             "the relay hasn't taken the leave yet, so the others may not know of it: \
              try again once it is sent",

@@ -264,6 +264,11 @@ impl ApproveHost for Host<'_> {
 impl RecordHost for Host<'_> {
     type Request = ();
 
+    /// Not in the vectors: the Python knew no return by re-sync.
+    fn is_unconfirmed(&self, _: &dyn Tx, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn me(&self) -> String {
         "ac:v0:me".into()
     }

@@ -23,7 +23,7 @@ use crate::owner_domains;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::trust::{self as store, AutoConnection};
-use crate::store::{corrupt_kv, kv};
+use crate::store::{corrupt_kv, kv, membership};
 use crate::tokens::Human;
 use crate::trust::{Anchor, Introduced, OWNER_DOMAIN, Request, anchor, kind};
 
@@ -248,12 +248,29 @@ pub fn revoke(
         None => live.into_iter().next(),
         Some(chosen) => live.into_iter().find(|c| c.identity == chosen),
     };
+    if connection.is_none() && !abandon {
+        // One that ended by the human's word alone may go on yet.
+        let marked = in_tx(h, |tx| {
+            let marked = membership::revoke_marked(tx, group_id, identity, all_instances)?;
+            if let Some(c) = &marked {
+                h.void_from(tx, group_id, &c.identity)?;
+            }
+            Ok(marked)
+        })?;
+        if let Some(c) = marked {
+            return revoked(human, h, &c, "ended");
+        }
+    }
     let Some(connection) = connection.filter(|c| !abandon || c.ending.is_some()) else {
         let msg = "no live connection a rule made with that member";
         return Err(ApiError::new(404, "not_found", msg).into());
     };
     let chosen = connection.identity.clone();
     if abandon {
+        if in_tx(h, |tx| membership::is_unconfirmed(tx, group_id))? {
+            // The member stays in the real group, whatever this one shows.
+            return Err(crate::groups::resync_unconfirmed().into());
+        }
         let queued = in_tx(h, |tx| h.queued_removals(tx, group_id, &chosen))?;
         if queued.iter().any(|r| r.built) {
             // Built and sent: the relay may still take it.
@@ -288,13 +305,24 @@ pub fn revoke(
         // ADR-007 Decision 5: its pending introductions here are void.
         h.void_from(tx, group_id, &chosen)
     })?;
-    let still = in_tx(h, |tx| still_matching(h, tx, &connection))?;
+    revoked(human, h, &connection, "ending")
+}
+
+/// The answer to the revoke of `connection`, which is `status` now.
+fn revoked(
+    human: &Human<'_>,
+    h: &dyn RevokeHost,
+    connection: &AutoConnection,
+    status: &str,
+) -> Result<Json, RevokeError> {
+    let still = in_tx(h, |tx| still_matching(h, tx, connection))?;
+    let introduced = introduced_by(human, h, &connection.identity)?;
     Ok(object(vec![
-        ("group_id", text(group_id)),
-        ("identity", text(&chosen)),
-        ("status", text("ending")),
+        ("group_id", text(&connection.group_id)),
+        ("identity", text(&connection.identity)),
+        ("status", text(status)),
         ("rules_still_matching", names(still)),
-        ("introduced", Json::Array(introduced_by(human, h, &chosen)?)),
+        ("introduced", Json::Array(introduced)),
     ]))
 }
 
@@ -336,6 +364,9 @@ pub fn revoke_introduced(
         for c in &live {
             connections::end_now(h, tx, c, "revoked", false)?;
         }
+        membership::end_marked(tx, "revoked", &|c| {
+            c.introducer.as_deref() == Some(introducer)
+        })?;
         h.void_introductions(tx, introducer)
     })?;
     let ending = live

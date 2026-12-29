@@ -169,7 +169,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     /// through the trust routes' host, as one store step: all of it or
     /// nothing, even if the caller goes on. A seam that host hit is this
     /// host's.
-    fn connections<R>(
+    pub(super) fn connections<R>(
         &self,
         f: impl FnOnce(&dyn ConnectionsHost, &mut dyn crate::platform::Tx) -> Result<R, StorageError>,
     ) -> Result<R, GroupError> {
@@ -179,6 +179,41 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             Some(port) => Err(self.hit(port)),
             None => out,
         }
+    }
+
+    /// The group that this instance came back to by the answer to `request`
+    /// (`None` if the core confirmed it already) is confirmed: what waited for
+    /// that is done now, in this transaction.
+    pub(super) fn confirm(
+        &self,
+        group_id: &str,
+        request: Option<&[u8; 32]>,
+        by_word: bool,
+    ) -> Result<(), GroupError> {
+        use super::way_back::{by_word as word, removal};
+        let failed = |f: crate::inbound::Failure| GroupError::Failed(f.reason);
+        let returned_at = self.with_group(group_id, |g, client| {
+            Ok(g.unconfirmed(client)?.map(|last| last.returned_at))
+        })?;
+        word::resume(self.t, group_id, returned_at).map_err(failed)?;
+        let before = word::live(self.t, group_id).map_err(failed)?;
+        if let Some(request) = request {
+            self.in_core_mut(group_id, |g, client| g.confirm_resync(client, request))
+                .map_err(|e| Self::core(&e))?;
+        }
+        let now = self.t.now_secs();
+        self.stored(|tx| {
+            crate::store::admissions::drop_confirmed(tx, group_id)?;
+            membership::clear_unconfirmed(tx, group_id, now)
+        })?;
+        // What waited goes now.
+        self.t.wake_outbox();
+        FreshTx::new(self.t)
+            .owe_beacon(group_id)
+            .map_err(|_| GroupError::Failed("beacon".into()))?;
+        crate::groups::rejoin::confirmed(self, group_id)?;
+        word::mark(self.t, group_id, &before, by_word).map_err(failed)?;
+        removal::goes_first(self.t, group_id).map_err(failed)
     }
 
     /// The groups' error for where a service of the node's stopped: a seam
@@ -449,6 +484,10 @@ impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '
         self.stored(|tx| groups::get(tx, group_id))
     }
 
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
+        self.stored(|tx| membership::is_unconfirmed(tx, group_id))
+    }
+
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
         let text: Vec<u8> = self.with_group(group_id, |g, _| g.policy()?.to_json())?;
         pyjson::loads(&text, crate::limits::MAX_DEPTH)
@@ -549,11 +588,17 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
         group_id: &str,
         members: &[(&str, &str, &Json)],
     ) -> Result<(Vec<String>, Vec<String>), GroupError> {
-        self.stored(|tx| {
+        // The core's: after a return the store still has the one from before.
+        let epoch = MemberHost::epoch(self, group_id)?;
+        let changed = self.stored(|tx| {
             let changed = membership::set_members(tx, group_id, members)?;
-            admissions::follow(tx, group_id, &self.mailbox)?;
+            admissions::follow(tx, group_id, &self.mailbox, epoch)?;
             Ok(changed)
-        })
+        })?;
+        super::way_back::removal::settle(self.t, group_id)
+            .and_then(|()| super::way_back::by_word::added(self.t, group_id))
+            .map_err(|f| GroupError::Failed(f.reason))?;
+        Ok(changed)
     }
 
     fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError> {
@@ -706,6 +751,16 @@ const LEAVE_BLOCKED_NOTE: &str =
     "Your agent gets nothing new of this group and can't send to it, also while the leave waits.";
 
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
+    fn confirmed_policy(&self, group_id: &str) -> Result<Json, GroupError> {
+        let text: Vec<u8> =
+            self.with_group(group_id, |g, client| match g.unconfirmed(client)? {
+                Some(last) => last.policy.to_json(),
+                None => g.policy()?.to_json(),
+            })?;
+        pyjson::loads(&text, crate::limits::MAX_DEPTH)
+            .map_err(|_| GroupError::Failed("core: policy".into()))
+    }
+
     fn emit<'r>(
         &'r self,
         group_id: &'r str,

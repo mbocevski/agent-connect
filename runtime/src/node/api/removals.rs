@@ -10,6 +10,7 @@ use agentconnect_core::{Client, Group, SqliteStore};
 
 use super::super::Node;
 use super::super::tx::InTx;
+use super::super::way_back;
 use super::Stop;
 use crate::errors::ApiError;
 use crate::json_object;
@@ -191,7 +192,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 None,
             )
         })?;
-        let waits = self.route(|t| (self.end_note(t, group_id, &identity, mailbox), None))?;
+        let waits = self.route(|t| {
+            let ended = self.end_note(t, group_id, &identity, mailbox);
+            let ended = ended.and_then(|waits| {
+                way_back::removal::settle(t, group_id).map_err(failed)?;
+                Ok(waits)
+            });
+            (ended, None)
+        })?;
         Ok(json_object! {"status": "withdrawn", "succession_waits": waits})
     }
 
@@ -206,8 +214,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         active(t, group_id)?;
         let known = self.known(group_id)?;
         if known.unconfirmed {
-            let message = "this device came back to the group, and the group isn't confirmed yet";
-            return Err(refused(409, "resync_unconfirmed", message));
+            return Err(Stop::Refused(crate::groups::resync_unconfirmed()));
         }
         let has = |mailbox: Option<&str>| {
             let mut noted = known.noted.iter();

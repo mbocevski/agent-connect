@@ -291,6 +291,15 @@ def _failed_change(data: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+# What was said to be over, and isn't.
+_AFTER_ALL = {
+    "auto_connection_resumed": [
+        "This connection had not ended after all: the member is still in the group."
+    ],
+    "change_landed": ["This change was reported as failed. It has taken effect after all."],
+}
+
+
 def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
     if kind == "send_failed" and data.get("sent") is False:
         return ["This message was never sent: nobody has it."]
@@ -300,12 +309,57 @@ def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
         return _still_held(data)
     if kind == "changes_unseen":
         return _unseen(data)
-    if kind == "change_landed":
-        return ["This change was reported as failed. It has taken effect after all."]
-    return _waiting(data) if kind == "change_waiting" else []
+    if kind in ("change_waiting", "messages_waiting", "group_unconfirmed"):
+        return _waiting(kind, data)
+    return _AFTER_ALL.get(str(kind), [])
 
 
-def _waiting(data: Mapping[str, Any]) -> list[str]:
+def _unconfirmed(data: Mapping[str, Any]) -> list[str]:
+    ways = data.get("ways")
+    ways = ways if isinstance(ways, list) else []
+    lines = [
+        "This device lost track of the group and came back to it. Nobody has confirmed yet "
+        "that it is the real group, so what you and your agent send there waits.",
+    ]
+    if "confirm" not in ways:
+        lines.append(
+            "Short codes don't help here: the devices of those who are left are ones that you "
+            "were removing, or were let in by one."
+        )
+        if "wait" in ways:
+            lines.append("The members who are there can still confirm it by themselves.")
+    else:
+        if "wait" not in ways:
+            lines.append("The members who are there can't confirm it by themselves: it takes you.")
+        lines.append(f"You can {clean(data.get('hint'))}.")
+    if "leave" in ways:
+        lines.append("Or leave the group.")
+    if "new_group" in ways:
+        lines.append("Or start a new group: you own this one, so you can't just leave it.")
+    if data.get("others_wait") is True:
+        lines.append(
+            "Don't leave it for long: what the other members' agents send may be waiting for you."
+        )
+    return lines
+
+
+def _waiting(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind == "group_unconfirmed":
+        return _unconfirmed(data)
+    if kind == "messages_waiting" and data.get("reason") == "removal_first":
+        return [
+            "What you and your agent send to this group is waiting and has not been sent.",
+            "This device came back to the group, and somebody you were removing is still in it. "
+            "The removal goes first. If it fails, the rest waits until you remove them "
+            "again, no longer want them removed, or leave the group.",
+        ]
+    if kind == "messages_waiting":
+        return [
+            "What you and your agent send to this group, and changes to it, are waiting and "
+            "have not been sent.",
+            "This device lost track of the group and came back to it. Until it is "
+            "confirmed that this is the real group, nothing goes out. Then it goes in order.",
+        ]
     if not data.get("messages_waiting"):
         return [
             "This change has not taken effect in 10 minutes: this node is offline, or "

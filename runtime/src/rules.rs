@@ -948,6 +948,7 @@ fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error
                 h.end_now(&c, "rule_disabled")?;
             }
         }
+        store::membership::end_marked(h.tx(), "rule_disabled", &|c| c.rule == name)?;
     }
     let (before_hash, after_hash) = (rule_hash(change.before), rule_hash(change.after));
     let opt = |h: &Option<String>| h.clone().map_or(Json::Null, Json::String);

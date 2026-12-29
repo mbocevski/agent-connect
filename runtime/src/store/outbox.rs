@@ -247,8 +247,50 @@ pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError
         .collect())
 }
 
+/// Whether something the agent or the human wants in the group waits after a
+/// return ([`super::membership::holds`]). A beacon is neither's. A row that
+/// can't be read is left out: it fails when its turn comes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn waits_after_return(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT seq, kind, group_id, payload, state FROM outbox \
+         WHERE state = 'queued' AND group_id = ? ORDER BY seq",
+        &[t(group_id)],
+    )?;
+    for row in found.iter().filter_map(|r| row(r).ok()) {
+        let own = row.payload.get("intent").and_then(|i| i.get("type")).is_some_and(
+            |kind| matches!(kind, Json::String(k) if crate::commit::OWN_INTENTS.contains(&k.as_str())),
+        );
+        if !own && !crate::resync::is_beacon(&row) && super::membership::holds(tx, group_id, &row)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a beacon waits in the outbox for the group. A row that can't be read
+/// is none.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn beacon_waits(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT seq, kind, group_id, payload, state FROM outbox \
+         WHERE state = 'queued' AND kind = 'app' AND group_id = ?",
+        &[t(group_id)],
+    )?;
+    let mut rows = found.iter().filter_map(|r| row(r).ok());
+    Ok(rows.any(|row| crate::resync::is_beacon(&row)))
+}
+
 /// Whether a leave of the group waits, or a change that isn't one the runtime
-/// makes by itself. A row that can't be read counts.
+/// makes by itself. A row that can't be read counts. Not one that waits for the
+/// group to be confirmed: nothing may wait for that one in turn.
 ///
 /// # Errors
 ///
@@ -259,7 +301,11 @@ pub fn asked_change(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
          AND kind IN ('commit', 'proposal')",
         &[t(group_id)],
     )?;
+    let unconfirmed = super::membership::is_unconfirmed(tx, group_id)?;
     Ok(found.iter().any(|r| {
+        if unconfirmed && matches!(&r[0], SqlValue::Text(kind) if kind == "commit") {
+            return false;
+        }
         let own = payload(&r[1]).is_ok_and(|p| {
             let kind = p.get("intent").and_then(|i| i.get("type"));
             matches!(kind, Some(Json::String(k)) if crate::commit::OWN_INTENTS.contains(&k.as_str()))

@@ -300,6 +300,33 @@ pub async fn returned<H: RejoinHost + ?Sized>(
     host.end_connections_again(group_id)
 }
 
+/// The group that this instance came back to is confirmed: the connections are
+/// settled by who is in it. A removal that waits for somebody whose connection
+/// has ended by that isn't needed any more.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub fn confirmed<H: RejoinHost + ?Sized>(host: &H, group_id: &str) -> Result<(), GroupError> {
+    let mut gone = super::ending(host, group_id)?;
+    host.end_connections_again(group_id)?;
+    let still = super::ending(host, group_id)?;
+    gone.retain(|identity| !still.contains(identity));
+    for row in host.outbox()? {
+        let of_gone = |i: &Json| {
+            ["remove", "remove_instances"]
+                .iter()
+                .any(|kind| removal_of(i, kind, &gone))
+        };
+        if row.group_id.as_deref() == Some(group_id)
+            && row.payload.get("intent").is_some_and(of_gone)
+        {
+            host.replace_later(row.seq)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `intent` is the removal `kind` of one of `identities`.
 fn removal_of(intent: &Json, kind: &str, identities: &[String]) -> bool {
     let is_of = |id: &Json| matches!(id, Json::String(id) if identities.contains(id));

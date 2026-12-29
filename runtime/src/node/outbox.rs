@@ -285,6 +285,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
         self.read(|tx| outbox::get(tx, seq))
     }
 
+    /// The groups that aren't confirmed are among them: they hold rows, too.
     /// Each group judged on its own ([`Node::is_stale_in`]): one whose
     /// freshness can't be judged is stale, and holds only its own content.
     /// Only a list of the groups the store can't give is the store's error.
@@ -293,7 +294,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
             Ok(store::groups::all(tx)?
                 .into_iter()
                 .map(|group| group.group_id)
-                .filter(|group_id| self.node.is_stale_in(tx, group_id))
+                .filter(|group_id| {
+                    self.node.is_stale_in(tx, group_id)
+                        || membership::is_unconfirmed(tx, group_id).unwrap_or(true)
+                        || membership::is_removal_first(tx, group_id).unwrap_or(true)
+                })
                 .collect())
         })
     }
@@ -1090,8 +1095,23 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     /// the one client lock. A group that a commit has just removed this
     /// instance from seals nothing any more: no later try would. Nor does
     /// one where a leave came since the run looked for one: MLS would refuse.
-    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
+    /// If this instance came back to the group since the row was chosen, the
+    /// row waits for the group to be confirmed, unless it goes before that, and
+    /// for a removal that goes first.
+    fn seal(
+        &mut self,
+        group_id: &str,
+        plaintext: &[u8],
+        row: &OutboxRow,
+    ) -> Result<(Vec<u8>, u64), Stop> {
+        let unconfirmed = crate::resync::goes_unconfirmed(row);
+        if membership::holds(&**self.t.lend(), group_id, row).map_err(retried)? {
+            return Err(Stop::Transient);
+        }
         let sealed = self.app.core(group_id, |client, g| {
+            if !unconfirmed && g.unconfirmed(client)?.is_some() {
+                return Ok(Err(Stop::Transient));
+            }
             if !g.is_active() {
                 return Ok(Err(Stop::LeftMeanwhile));
             }

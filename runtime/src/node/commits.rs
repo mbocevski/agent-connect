@@ -58,6 +58,7 @@ use crate::joins::add::AddError;
 use crate::outbox::Refused;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
+use crate::rules::connections::{Ended, ended};
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::Approval;
 use crate::store::outbox::OutboxRow;
@@ -279,6 +280,41 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
                 return Ok(built(out));
             }
         }
+    }
+
+    /// [`CommitHost::build`], unless this instance came back to the group since
+    /// the row was chosen: then the row waits for the group to be confirmed.
+    /// Whatever the building said was of a group that may be a false copy, and
+    /// nothing ends by that. A return after this makes the core drop the commit.
+    fn build_known(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        let waits = !crate::resync::commit_goes_unconfirmed(intent);
+        if !crate::resync::commit_goes_before_removal(intent) {
+            // The node may have come back and been confirmed since the row was
+            // chosen, with somebody to be removed first.
+            let first = |tx: &mut dyn Tx| crate::store::membership::is_removal_first(tx, group_id);
+            if self.stored(first).map_err(NotBuilt::Retry)? {
+                return Err(NotBuilt::Retry(Stop::Transient));
+            }
+        }
+        // Before too: building an Add may end a connection.
+        if waits && matches!(self.core(group_id, |c, g| g.unconfirmed(c)), Ok(Some(_))) {
+            return Err(NotBuilt::Retry(Stop::Transient));
+        }
+        let built = self.build(group_id, intent);
+        if waits {
+            let unconfirmed = self.core(group_id, |c, g| {
+                let unconfirmed = g.unconfirmed(c)?.is_some();
+                if unconfirmed && built.is_ok() {
+                    g.discard_pending_commit(c)?;
+                }
+                Ok(unconfirmed)
+            });
+            // A group that the core can't tell of has its answer from the building.
+            if matches!(unconfirmed, Ok(true)) {
+                return Err(NotBuilt::Retry(Stop::Transient));
+            }
+        }
+        built
     }
 
     /// The policy `intent` sets, planned in a node transaction through the
@@ -522,7 +558,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         payload: &mut dyn FnMut(Built) -> Json,
     ) -> Result<(), NotBuilt> {
         if !matches!(text(intent, "type"), Some("remove" | "remove_instances")) {
-            let out = self.build(group_id, intent)?;
+            let out = self.build_known(group_id, intent)?;
             return self
                 .store_payload(seq, &payload(out))
                 .map_err(NotBuilt::Retry);
@@ -536,7 +572,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 // Its next turn reads what it is now.
                 return Ok(Err(NotBuilt::Retry(Stop::Transient)));
             }
-            match self.build(group_id, intent) {
+            match self.build_known(group_id, intent) {
                 Ok(out) => outbox::update(tx, seq, Some(&payload(out)), None).map(Ok),
                 Err(why) => Ok(Err(why)),
             }
@@ -942,8 +978,11 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let now = self.node.now_secs();
         let queued = self.stored(|tx| {
             fail_add(tx, &approval.request_id)?;
-            store::trust::end_auto_of(tx, &group.group_id, identity, &approval.request_id, now)?;
-            let Some(instance) = instance.filter(|i| !i.is_empty()) else {
+            let instance = instance.filter(|i| !i.is_empty());
+            let brought: Vec<String> = instance.into_iter().map(str::to_owned).collect();
+            let why = Ended::TakenBack(&approval.request_id, &brought);
+            ended(tx, &group.group_id, identity, why, now)?;
+            let Some(instance) = instance else {
                 return Ok(false);
             };
             if removal_queued(&*tx, &group.group_id, identity, instance)? {
@@ -957,6 +996,23 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             // Removing the identity would take its human-approved instances
             // too: the human removes it, if need be.
             tracing::warn!("join_withdrawn_no_instance");
+            // One that is held, in a group that isn't confirmed, stays so until
+            // the human acts: they hear it.
+            self.node
+                .transact(None, |t| {
+                    let host = super::api::hosts::ApiHost::new(t);
+                    t.stored(|tx| {
+                        let id = &group.group_id;
+                        crate::rules::connections::removal_failed(
+                            &host,
+                            tx,
+                            id,
+                            identity,
+                            "no_instance",
+                        )
+                    })
+                })
+                .map_err(stop_of)?;
         }
         if queued {
             self.node.wake_outbox();
@@ -1049,6 +1105,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
 
     fn group(&self, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         self.stored(|tx| store::groups::get(tx, group_id))
+    }
+
+    fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError> {
+        self.stored(|tx| store::membership::is_unconfirmed(tx, group_id))
     }
 
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
@@ -3717,6 +3777,7 @@ mod tests {
             let row = reads.group(&group).unwrap().expect("the group is stored");
             assert_eq!(row.group_id, group);
             assert!(reads.group("AAAAAAAAAAAAAAAAAAAAAA").unwrap().is_none());
+            assert!(!reads.is_unconfirmed(&group).unwrap());
             let policy = reads.policy(&group).unwrap();
             let in_core = reads.core(&group, |_, g| g.policy()?.to_json()).unwrap();
             assert_eq!(policy, pyjson::loads(&in_core, crate::limits::MAX_DEPTH).unwrap());

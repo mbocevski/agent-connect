@@ -17,7 +17,7 @@ use crate::inbound::{Failure, Kind};
 use crate::introductions;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
-use crate::rules::connections;
+use crate::rules::connections::{self, Ended};
 use crate::store::knocks::{self, Decision, KnockRequestRow};
 use crate::store::membership::{self, NewGroup};
 use crate::store::trust::{self as trust_store, AutoConnection};
@@ -273,23 +273,46 @@ fn undo_add<H: KnockOwnerHost + ?Sized>(
         }
     }
     let now = host.now();
+    // Then who is in the group says nothing about the real one: a knocker who
+    // is known is removed whether they seem to be there or not.
+    let unconfirmed = membership::is_unconfirmed(tx, group_id)?;
     let everyone = members::identities(tx, group_id)?;
     let unread = everyone.iter().any(Option::is_none);
     let mut others: Vec<String> = everyone.into_iter().flatten().collect();
     others.retain(|other| *other != host.me());
     let knocker = match (knocks::knocker_of(tx, request_id)?, &others[..]) {
         (Some(identity), _) => identity,
-        (None, []) => return unknown(unread),
-        (None, [only]) if !unread && !invites::any_of(tx, group_id)? => only.clone(),
+        (None, []) if !unconfirmed => return unknown(unread),
+        (None, [only]) if !unread && !unconfirmed && !invites::any_of(tx, group_id)? => {
+            only.clone()
+        }
         (None, _) => return unknown(true),
     };
-    trust_store::end_auto_of(tx, group_id, &knocker, request_id, now)?;
-    if !others.contains(&knocker) {
+    let why = Ended::TakenBack(request_id, &[]);
+    connections::ended(tx, group_id, &knocker, why, now)?;
+    if !unconfirmed && !others.contains(&knocker) {
         return unknown(unread);
     }
     let queued =
         outbox::removes(tx, group_id, &knocker)? || remove(host, tx, group_id, &knocker, now)?;
     Ok((!queued).then_some(NOT_NOTED))
+}
+
+/// Withdraws the approved joins of `identity`, whom the human blocks; how many.
+/// Where the group isn't confirmed, the Add may be in the real one: what it
+/// brought in is held then, and its removal queued.
+pub(crate) fn withdraw_joins<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    identity: &str,
+) -> Result<i64, StorageError> {
+    let now = host.now();
+    let (withdrawn, held) = crate::approvals::withdraw_of(tx, identity, now)?;
+    for group in held {
+        // One that can't be noted stays held.
+        let _ = outbox::removes(tx, &group, identity)? || remove(host, tx, &group, identity, now)?;
+    }
+    Ok(withdrawn)
 }
 
 /// Queues the removal of `identity`, which an approval added; `false` if it
@@ -378,9 +401,12 @@ fn fail<H: KnockOwnerHost + ?Sized>(
     let mut code = code;
     let mut gone = None;
     if let Some(g) = &group {
-        trust_store::end_auto_of(tx, &g.group_id, &req.identity, request_id, now)?;
+        let why = Ended::TakenBack(request_id, &[]);
+        connections::ended(tx, &g.group_id, &req.identity, why, now)?;
         if g.status == "active" {
-            if added {
+            // In a group that isn't confirmed, they may be missing from this copy
+            // only.
+            if added || membership::is_unconfirmed(tx, &g.group_id)? {
                 if !remove(host, tx, &g.group_id, &req.identity, now)? {
                     code = NOT_NOTED;
                 }

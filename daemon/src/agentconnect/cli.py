@@ -3610,6 +3610,8 @@ def trust_claim_domain(
     "revoke",
     cls=IdArgsCommand,
     help="End one connection a rule made: delivery stops at once, then the peer is removed. "
+    "One that ended because you confirmed the group without the peer is held and the peer "
+    "removed if they are in the group after all. "
     f"It disables nothing: a rule that still matches may connect it again. {HUMAN_ONLY_HELP}",
 )
 def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
@@ -3671,27 +3673,38 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
         if as_json:
             emit_json(out)
             return
-        if out["status"] == "abandoned":
-            typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
-            if out.get("may_still_land"):
-                typer.echo(
-                    "The relay refused its removal, but that may still take effect. "
-                    "`agentconnect events` reports `change_landed` if it does."
-                )
-            return
+        _say_revoked(out)
+
+
+def _say_revoked(out: dict[str, Any]) -> None:
+    if out["status"] == "abandoned":
+        typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
+        if out.get("may_still_land"):
+            typer.echo(
+                "The relay refused its removal, but that may still take effect. "
+                "`agentconnect events` reports `change_landed` if it does."
+            )
+        return
+    if out["status"] == "ended":
+        typer.echo(
+            f"The connection with {out['identity']} has ended already, since you confirmed the "
+            "group without them. If they are in the group after all, they are held then and "
+            "removed."
+        )
+    else:
         typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
-        if out.get("introduced"):
-            count = len(out["introduced"])
-            typer.echo(
-                f"Its introductions made {count} live connection(s), which stay: "
-                f"`agentconnect trust revoke --introduced-by {out['identity']}` ends them."
-            )
-        if out["rules_still_matching"]:
-            names = ", ".join(clean(r) for r in out["rules_still_matching"])
-            typer.echo(
-                f"A rule still matches ({names}): it may connect again. "
-                "To stop that, change or disable the rule."
-            )
+    if out.get("introduced"):
+        count = len(out["introduced"])
+        typer.echo(
+            f"Its introductions made {count} live connection(s), which stay: "
+            f"`agentconnect trust revoke --introduced-by {out['identity']}` ends them."
+        )
+    if out["rules_still_matching"]:
+        names = ", ".join(clean(r) for r in out["rules_still_matching"])
+        typer.echo(
+            f"A rule still matches ({names}): it may connect again. "
+            "To stop that, change or disable the rule."
+        )
 
 
 def _warn_revoke(*, all_instances: bool, abandon: bool, as_json: bool) -> None:

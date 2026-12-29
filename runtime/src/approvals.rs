@@ -50,6 +50,7 @@ use crate::evaluation::still_approves;
 use crate::groups::{GroupError, role_of};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::rules::connections::{Ended, ended};
 use crate::store::invites::{self, Approval, InviteRow};
 use crate::store::{self, inbox, open_times, outbox, savepoint};
 use crate::tokens::Human;
@@ -310,6 +311,10 @@ fn approved(
             let msg = "the request didn't come from the mailbox it names";
             return Ok(Err(refuse("expired", msg)));
         }
+        if store::membership::is_unconfirmed(&*tx, &approval.group_id)? {
+            // The request stays: it can be approved once the group is confirmed.
+            return Ok(Err(crate::groups::resync_unconfirmed().into()));
+        }
         let now = h.now();
         if join_request_lapsed(&*tx, now, &approval)? {
             invites::set_approval_status(tx, request_id, "expired")?;
@@ -514,7 +519,7 @@ pub(crate) fn role_needs_human(
         invites::set_approval_status(tx, request_id, "pending")?;
         let auto = store::trust::autos(&*tx, group_id)?.remove(identity.as_str());
         if auto.is_some_and(|a| &a.request_id == request_id && a.ended_at.is_none()) {
-            store::trust::end_auto(tx, group_id, identity, h.now())?;
+            ended(tx, group_id, identity, Ended::NotAdded, h.now())?;
         }
         outbox::fail_queued_add(tx, request_id)?;
         tracing::info!("join_needs_human");
@@ -583,13 +588,19 @@ pub(crate) fn end_requests_of(
 /// Withdraw the approved joins of `identity` whose Add isn't in yet, whoever
 /// approved them; how many. Each approval expires, which gives its use of the
 /// invite back, and a rule's connection ends. An Add that is on its way is
-/// undone once it lands ([`join_withdrawn`]).
+/// undone once it lands ([`join_withdrawn`]). The groups too in which the
+/// connection is held instead of ended, as they aren't confirmed and the Add may
+/// be in the real one: the caller queues the removal there.
 ///
 /// # Errors
 ///
 /// The store's.
-pub(crate) fn withdraw_of(tx: &mut dyn Tx, identity: &str, now: i64) -> Result<i64, StorageError> {
-    let mut withdrawn = 0;
+pub(crate) fn withdraw_of(
+    tx: &mut dyn Tx,
+    identity: &str,
+    now: i64,
+) -> Result<(i64, Vec<String>), StorageError> {
+    let (mut withdrawn, mut held) = (0, Vec::new());
     for a in invites::approvals(&*tx, "approving")? {
         if a.identity != identity {
             continue;
@@ -597,12 +608,15 @@ pub(crate) fn withdraw_of(tx: &mut dyn Tx, identity: &str, now: i64) -> Result<i
         invites::set_approval_status(tx, &a.request_id, "expired")?;
         let auto = store::trust::autos(&*tx, &a.group_id)?.remove(identity);
         if auto.is_some_and(|c| c.request_id == a.request_id && c.ended_at.is_none()) {
-            store::trust::end_auto(tx, &a.group_id, identity, now)?;
+            let why = Ended::TakenBack(&a.request_id, &[]);
+            if !ended(tx, &a.group_id, identity, why, now)? {
+                held.push(a.group_id.clone());
+            }
         }
         outbox::fail_queued_add(tx, &a.request_id)?;
         withdrawn += 1;
     }
-    Ok(withdrawn)
+    Ok((withdrawn, held))
 }
 
 /// Whether the Add of an approved request isn't waiting to be built any
@@ -713,7 +727,7 @@ pub(crate) fn rule_still_approves(
             return Ok(Ok(()));
         }
         invites::set_approval_status(tx, request_id, "pending")?;
-        store::trust::end_auto(tx, group_id, identity, now)?;
+        ended(tx, group_id, identity, Ended::NotAdded, now)?;
         // In the same step: the intent can't stay queued for a retry to
         // build.
         outbox::fail_queued_add(tx, request_id)?;

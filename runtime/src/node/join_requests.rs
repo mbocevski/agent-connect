@@ -812,6 +812,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
         crate::approvals::approve_join(self, tx, request_id)
     }
 
+    fn is_unconfirmed(&self, tx: &dyn Tx, group_id: &str) -> Result<bool, GroupError> {
+        Ok(crate::store::membership::is_unconfirmed(tx, group_id)?)
+    }
+
     /// The node transaction under way is the request's.
     fn transact(
         &self,

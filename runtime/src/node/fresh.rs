@@ -28,13 +28,13 @@ use super::send::Queued;
 use super::tx::InTx;
 use crate::after_commit;
 use crate::backoff::Backoff;
-use crate::freshness::{self, FreshHost, FreshRead, SendError, TimerHost};
+use crate::freshness::{self, BEACON, FreshHost, FreshRead, SendError, TimerHost};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::send::Message;
 use crate::store::outbox::{self, OutboxRow};
-use crate::store::{GroupRow, MemberRow, groups, kv, members};
+use crate::store::{GroupRow, MemberRow, groups, kv, members, membership};
 
 /// Freshness's view of the store, through a transaction.
 pub(super) struct View<'t> {
@@ -114,7 +114,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Whether the outbox holds `row` of `group` back while the group is
+    /// Whether the outbox holds `row` of `group` back while the group isn't
+    /// confirmed or a removal goes first ([`membership::holds`]), or is
     /// stale (`Freshness.holds`), in the caller's transaction `tx`, judged
     /// by the group as `tx` reads it, never the row the caller read before
     /// (`freshness` may have been turned on since). Fails closed: a group this
@@ -122,6 +123,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// store can't give, holds it.
     #[must_use]
     pub fn holds_in(&self, tx: &dyn Tx, row: &OutboxRow, group: &GroupRow) -> bool {
+        if membership::holds(tx, &group.group_id, row).unwrap_or(true) {
+            return true;
+        }
         let view = self.fresh_view(tx);
         match view.group(&group.group_id) {
             Ok(Some(now)) => freshness::holds(&view, row, &now).unwrap_or(true),
@@ -209,11 +213,35 @@ impl<T: Transport + 'static, M: Timer + 'static> FreshHost for FreshTx<'_, '_, T
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> FreshTx<'_, '_, T, M> {
+    /// The group is confirmed: this instance says so with a beacon, which others
+    /// who came back may be waiting for, whether or not the policy sets
+    /// `freshness`. Queued in the transaction that confirms, so it isn't lost.
+    /// One that waits already does.
+    pub(super) fn owe_beacon(&self, group_id: &str) -> Result<(), Failure> {
+        if self.t.stored(|tx| outbox::beacon_waits(tx, group_id))? {
+            return Ok(());
+        }
+        match self.send_internal(group_id, BEACON, &freshness::unsealed_beacon()) {
+            Ok(_) => Ok(()),
+            Err(SendError::Refused(code)) => {
+                tracing::info!(code = %code, "beacon_not_sent");
+                Ok(())
+            }
+            Err(SendError::Failed(failure)) => Err(failure),
+        }
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T, M> {
     /// Once the transaction commits: one rolled back wakes nothing.
     fn wake(&self) {
         let wake = Arc::clone(&self.t.node.fresh.wake);
         after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
+
+    fn anchor_seen(&self, group_id: &str) -> Result<(), Failure> {
+        super::way_back::settle_unconfirmed(self.t, group_id)
     }
 
     fn outbox_state_of(&self, msg_id: &str) -> Result<Option<String>, StorageError> {
@@ -223,8 +251,13 @@ impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T
     /// The node's send path, on this transaction, as the daemon's own
     /// message (`send_message(..., internal=True)`): the policy clears it
     /// as it does any internal message. A refusal is its code; anything
-    /// else fails the group's step.
+    /// else fails the group's step. No beacon goes to a group that this
+    /// instance came back to and that isn't confirmed.
     fn send_internal(&self, group_id: &str, kind: &str, body: &Json) -> Result<String, SendError> {
+        let unconfirmed = self.t.stored(|tx| membership::is_unconfirmed(tx, group_id));
+        if kind == BEACON && unconfirmed.map_err(SendError::Failed)? {
+            return Err(SendError::Refused("resync_unconfirmed".to_owned()));
+        }
         let m = Message {
             group_id: group_id.to_owned(),
             body: body.clone(),
@@ -605,7 +638,7 @@ mod tests {
 
     // -- the timer -----------------------------------------------------------
 
-    use crate::freshness::{BEACON, State};
+    use crate::freshness::State;
     use crate::node::test_support::node_on;
     use crate::platform::{ManualTimer, TokioSpawn};
 

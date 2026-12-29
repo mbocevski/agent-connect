@@ -10,7 +10,11 @@ use super::*;
 use crate::journal::step;
 use crate::platform::Action;
 
+mod confirming;
 mod decided;
+mod leaving;
+mod removing;
+mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time
 /// would be refused.
@@ -25,6 +29,7 @@ struct Trip {
     _dir: tempfile::TempDir,
     node: Memory,
     clock: Arc<FakeClock>,
+    incoming: Incoming,
     group: String,
     ann: Member,
     cat: Member,
@@ -71,7 +76,8 @@ fn let_in<S: Store>(
 /// The node, Ann, who made the group, and Cat. All keep what a way back needs.
 fn trip() -> Trip {
     let clock = Arc::new(FakeClock::new(Duration::from_secs(NOW)));
-    let (transport, _) = MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
     let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
     let (ann, cat) = (member(&clock, "ann"), member(&clock, "cat"));
@@ -98,6 +104,7 @@ fn trip() -> Trip {
         _dir: dir,
         node,
         clock,
+        incoming,
         group: id,
         ann: Member { client: ann, group },
         cat: Member {
@@ -116,8 +123,9 @@ fn saying(from: &Instance) -> Vec<u8> {
 }
 
 impl Trip {
-    /// The group moves on, and the node learns that it missed something.
-    fn missed(&mut self) {
+    /// The group moves on, and the node learns that it missed something. The
+    /// commit.
+    fn missed(&mut self) -> Vec<u8> {
         let ann = &mut self.ann;
         let out = ann.group.update(&ann.client).unwrap();
         ann.group
@@ -127,6 +135,7 @@ impl Trip {
         self.node
             .out_of_sync(&self.group, "queue_overflow", None, Vec::new())
             .unwrap();
+        out.commit
     }
 
     /// Cat follows the group while she is in it.
@@ -209,6 +218,28 @@ impl Trip {
                 other => panic!("{other:?}"),
             })
             .collect()
+    }
+
+    /// The group that the node came back to is confirmed.
+    fn confirmed(&self) {
+        self.confirmed_by(false);
+    }
+
+    /// The same, by the person's word alone or by the members.
+    fn confirmed_by(&self, word: bool) {
+        let gid = b64_decode(&self.group, "group_id").unwrap();
+        let request = {
+            let databases = self.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let group = core.load_group(&gid).unwrap().unwrap();
+            group.unconfirmed(&core).unwrap().unwrap().request
+        };
+        let confirm = |t: &InTx<'_, _, _>| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            host.confirm(&self.group, Some(&request), word).unwrap();
+            Ok(())
+        };
+        self.node.transact(None, confirm).unwrap();
     }
 
     fn core_holds_it(&self) -> bool {
@@ -588,10 +619,11 @@ async fn what_the_group_sent_is_held_while_it_can_answer() {
 }
 
 /// A group that this instance left isn't joined again, whether it ended before
-/// the Welcome came or after the core joined by it.
+/// the Welcome came or after the core joined by it, and not either if that
+/// can't be recorded.
 #[tokio::test]
 async fn a_group_that_ended_isnt_brought_back() {
-    for cut_off in [false, true] {
+    for (cut_off, fails) in [(false, false), (true, false), (true, true)] {
         let mut w = trip();
         w.missed();
         let asked = w.asks();
@@ -610,6 +642,10 @@ async fn a_group_that_ended_isnt_brought_back() {
             w.node.erase_step();
             assert!(w.core_holds_it());
             for entry in w.node.journal_pending().unwrap() {
+                if fails {
+                    assert!(crate::journal::fail_entry_bare(&w.node, &entry).await);
+                    continue;
+                }
                 let step = step(&entry.key, &entry.context, entry.welcome);
                 w.node.finish_entry(&entry, step).await.unwrap();
             }
@@ -617,7 +653,11 @@ async fn a_group_that_ended_isnt_brought_back() {
             let ct = b64_decode(welcome["ct"].as_str().unwrap(), "ct").unwrap();
             assert_eq!(w.node.welcome_back(&welcome, &ct).unwrap(), None);
         }
-        assert_eq!(w.texts("SELECT status FROM groups"), ["left"], "{cut_off}");
+        assert_eq!(
+            w.texts("SELECT status FROM groups"),
+            ["left"],
+            "{cut_off}, {fails}"
+        );
         assert_eq!(w.node.journal_pending().unwrap().len(), 0, "{cut_off}");
         let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
         assert_eq!(w.texts(gaps), ["0"], "{cut_off}");

@@ -272,6 +272,14 @@ pub trait RecordHost: ApproveHost {
     /// Its refusal, which rolls the request back.
     fn approve_join(&self, tx: &mut dyn Tx, request_id: &str) -> Result<(), GroupError>;
 
+    /// Whether this instance came back to the group, and it isn't confirmed yet
+    /// that it is the real one (ADR-014): only the human lets anybody in then.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn is_unconfirmed(&self, tx: &dyn Tx, group_id: &str) -> Result<bool, GroupError>;
+
     /// Run `f` as the request's transaction (`_apply`): its events are told
     /// once it commits.
     ///
@@ -656,6 +664,9 @@ fn rule_approves<H: RecordHost + ?Sized>(
         return Ok(false);
     };
     let group_id = r.invite.group_id.as_str();
+    if host.is_unconfirmed(&*tx, group_id)? {
+        return Ok(false);
+    }
     let verified = r.verified;
     let mut kept = None;
     if approval.anchor == "introduction" {
@@ -690,14 +701,14 @@ fn rule_approves<H: RecordHost + ?Sized>(
 }
 
 /// `policy.auto_approve` (`_auto_approve`): approve at once, unless the
-/// group is full, when the request waits for the human.
+/// group is full or isn't confirmed, when the request waits for the human.
 fn auto_approve<H: RecordHost + ?Sized>(
     host: &H,
     tx: &mut dyn Tx,
     group_id: &str,
     request_id: &str,
 ) -> Result<(), GroupError> {
-    if host.room(tx, group_id)?.is_some_and(|r| r < 1) {
+    if host.room(tx, group_id)?.is_some_and(|r| r < 1) || host.is_unconfirmed(&*tx, group_id)? {
         return Ok(());
     }
     host.approve_join(tx, request_id)

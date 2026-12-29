@@ -8,7 +8,9 @@
 //! member's `instances`, a card) is written as `json.dumps` writes it,
 //! keys in the order given, so both runtimes leave the same text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::json;
 
 use super::{SqlValue, StorageError, Tx, groups, t};
 use crate::pyjson::{self, Json};
@@ -16,7 +18,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 23] = [
+pub const GROUP_KEYS: [&str; 27] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -40,7 +42,264 @@ pub const GROUP_KEYS: [&str; 23] = [
     "owner-in-browser",
     "changes-unseen",
     "resync-waits",
+    UNCONFIRMED,
+    CONFIRMED_AT,
+    REMOVAL_FIRST,
+    ENDED_BY_WORD,
 ];
+
+/// The `kv` key of a group that this instance came back to by re-sync and that
+/// isn't confirmed yet: when it came back. It may be a false copy (ADR-014), so
+/// nothing the human decided ends by who is missing from it.
+const UNCONFIRMED: &str = "unconfirmed";
+
+/// The `kv` key of when a group was confirmed last: what waited for that waits
+/// for the relay from then on.
+const CONFIRMED_AT: &str = "confirmed-at";
+
+/// The `kv` key of a group that was confirmed while somebody was in it whom the
+/// human was removing: everything else waits until they are out.
+const REMOVAL_FIRST: &str = "removal-first";
+
+/// The `kv` key of the connections that ended because their peer was missing from
+/// a group that only the human confirmed.
+const ENDED_BY_WORD: &str = "ended-by-word";
+
+/// What is kept while the group isn't confirmed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unconfirmed {
+    /// When this instance came back, in unix seconds.
+    pub since: i64,
+    /// The identities that were heard since and whose word counts.
+    pub heard: BTreeSet<String>,
+    /// The messages that were opened before this return and still wait here, by
+    /// sender and `msg_id`: they say nothing for the group it is in now.
+    pub older: BTreeSet<(String, String)>,
+    /// The identities whose short codes matched since, on a device that this
+    /// instance didn't try to remove.
+    #[serde(default)]
+    pub compared: BTreeSet<String>,
+}
+
+/// Whether the group isn't confirmed yet ([`set_unconfirmed`]).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn is_unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    Ok(super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?.is_some())
+}
+
+/// What is kept of the group, if it isn't confirmed.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and [`StorageError::Corrupt`] if it can't be read.
+pub fn unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<Option<Unconfirmed>, StorageError> {
+    super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(UNCONFIRMED.into()))
+        })
+        .transpose()
+}
+
+/// This instance came back to the group by re-sync, or heard somebody since.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_unconfirmed(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    kept: &Unconfirmed,
+) -> Result<(), StorageError> {
+    let text = json!(kept).to_string();
+    super::kv::set(tx, &format!("{UNCONFIRMED}/{group_id}"), &text)
+}
+
+/// When this instance came back to a group that isn't confirmed yet.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unconfirmed_since(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    Ok(unconfirmed(tx, group_id)?.map(|kept| kept.since))
+}
+
+/// The group is confirmed, `now`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str, now: i64) -> Result<(), StorageError> {
+    delete_keys(tx, group_id, &[UNCONFIRMED])?;
+    super::kv::set(tx, &format!("{CONFIRMED_AT}/{group_id}"), &now.to_string())
+}
+
+/// Whether everything else waits for a removal ([`set_removal_first`]).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn is_removal_first(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    Ok(super::kv::get(tx, &format!("{REMOVAL_FIRST}/{group_id}"))?.is_some())
+}
+
+/// Whether a removal goes before everything else in the group from now on.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_removal_first(tx: &mut dyn Tx, group_id: &str, first: bool) -> Result<(), StorageError> {
+    if first {
+        super::kv::set(tx, &format!("{REMOVAL_FIRST}/{group_id}"), "1")
+    } else {
+        delete_keys(tx, group_id, &[REMOVAL_FIRST])
+    }
+}
+
+/// A connection that ended because its peer was missing from a group that only
+/// the human confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EndedByWord {
+    /// The request that made it.
+    pub request_id: String,
+    /// When it ended.
+    pub at: i64,
+    /// Why it is to end if it goes on, by what the human decided since.
+    pub then: Option<String>,
+    /// And whether that is for every instance of the peer.
+    pub whole: bool,
+}
+
+/// Those of the group, by identity.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and [`StorageError::Corrupt`] if it can't be read.
+pub fn ended_by_word(
+    tx: &dyn Tx,
+    group_id: &str,
+) -> Result<BTreeMap<String, EndedByWord>, StorageError> {
+    let kept = super::kv::get(tx, &format!("{ENDED_BY_WORD}/{group_id}"))?;
+    let kept = kept.map(|text| {
+        serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(ENDED_BY_WORD.into()))
+    });
+    Ok(kept.transpose()?.unwrap_or_default())
+}
+
+/// The human ends, for `reason`, what `which` picks of all connections: those
+/// that are marked are to end as well, if they go on.
+///
+/// # Errors
+///
+/// [`ended_by_word`]'s, or a corrupt connection row's.
+pub fn end_marked(
+    tx: &mut dyn Tx,
+    reason: &str,
+    which: &dyn Fn(&super::trust::AutoConnection) -> bool,
+) -> Result<(), StorageError> {
+    let ids = tx.query("SELECT group_id FROM groups", &[])?;
+    for id in ids {
+        let group_id = super::text(&id[0], "groups.group_id")?;
+        let mut marked = ended_by_word(tx, &group_id)?;
+        if marked.is_empty() {
+            continue;
+        }
+        let autos = super::trust::autos(tx, &group_id)?;
+        for (identity, mark) in &mut marked {
+            let same = autos.get(identity);
+            if mark.then.is_none()
+                && same.is_some_and(|c| c.request_id == mark.request_id && which(c))
+            {
+                mark.then = Some(reason.to_owned());
+            }
+        }
+        set_ended_by_word(tx, &group_id, &marked)?;
+    }
+    Ok(())
+}
+
+/// The human revokes the connection with `identity` in the group, which ended by
+/// their word alone (`None`: the only one that did), with every instance of the
+/// peer if `whole`. It is kept until the connection goes on. The connection, if
+/// there is such a one.
+///
+/// # Errors
+///
+/// [`ended_by_word`]'s, or a corrupt connection row's.
+pub fn revoke_marked(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: Option<&str>,
+    whole: bool,
+) -> Result<Option<super::trust::AutoConnection>, StorageError> {
+    let mut marked = ended_by_word(tx, group_id)?;
+    let only = marked.keys().next().filter(|_| marked.len() == 1);
+    let Some(identity) = identity.map(str::to_owned).or_else(|| only.cloned()) else {
+        return Ok(None);
+    };
+    let Some(mark) = marked.get_mut(&identity) else {
+        return Ok(None);
+    };
+    let mut autos = super::trust::autos(tx, group_id)?;
+    let same = autos.remove(&identity);
+    let Some(connection) = same.filter(|c| c.request_id == mark.request_id) else {
+        return Ok(None);
+    };
+    mark.then.get_or_insert_with(|| "revoked".to_owned());
+    mark.whole |= whole;
+    set_ended_by_word(tx, group_id, &marked)?;
+    Ok(Some(connection))
+}
+
+/// Keep [`ended_by_word`].
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_ended_by_word(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    ended: &BTreeMap<String, EndedByWord>,
+) -> Result<(), StorageError> {
+    if ended.is_empty() {
+        return delete_keys(tx, group_id, &[ENDED_BY_WORD]);
+    }
+    let text = json!(ended).to_string();
+    super::kv::set(tx, &format!("{ENDED_BY_WORD}/{group_id}"), &text)
+}
+
+/// Whether the outbox `row` of the group waits after this instance came back to
+/// it: for the group to be confirmed, or for a removal to land first. The one
+/// place that says so.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn holds(
+    tx: &dyn Tx,
+    group_id: &str,
+    row: &super::outbox::OutboxRow,
+) -> Result<bool, StorageError> {
+    use crate::resync::{goes_before_removal, goes_unconfirmed};
+    Ok(is_unconfirmed(tx, group_id)? && !goes_unconfirmed(row)
+        || is_removal_first(tx, group_id)? && !goes_before_removal(row))
+}
+
+/// When the group was confirmed last, if this instance ever came back to it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn confirmed_at(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    let kept = super::kv::get(tx, &format!("{CONFIRMED_AT}/{group_id}"))?;
+    let read = |at: String| {
+        at.parse()
+            .map_err(|_| StorageError::Corrupt(CONFIRMED_AT.into()))
+    };
+    kept.map(read).transpose()
+}
 
 /// The `kv` key, with the group and the identity, of the last message (its
 /// `inbox.seq`) that a member had sent before it returned to the group, if one
@@ -564,12 +823,18 @@ pub fn drop_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErr
              (SELECT invite_id FROM invites WHERE group_id = ?1 AND status = 'revoking')",
             &[t(group_id)],
         )?;
-        tx.execute(
-            "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?",
-            &[t(group_id)],
-        )
-        .map(drop)
+        unverify(tx, group_id)
     })
+}
+
+/// Nobody in the group counts as verified.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unverify(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let sql = "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?";
+    tx.execute(sql, &[t(group_id)]).map(drop)
 }
 
 /// Replace the group's member set with `members`, `(identity, role,

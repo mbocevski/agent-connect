@@ -151,7 +151,14 @@ pub trait SealTx {
     /// # Errors
     ///
     /// The core's; [`Stop::ProposalPending`] if a leave waits for its commit.
-    fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop>;
+    /// [`Stop::Transient`] if the `row` waits after a return
+    /// ([`crate::store::membership::holds`]).
+    fn seal(
+        &mut self,
+        group_id: &str,
+        plaintext: &[u8],
+        row: &OutboxRow,
+    ) -> Result<(Vec<u8>, u64), Stop>;
 
     /// Store the row's payload, its envelope included.
     ///
@@ -606,7 +613,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     .ok_or_else(|| Stop::Error("inner".into()))?;
                 tx.freshness_seal(&mut inner, epoch);
                 set(&mut p, "inner", inner.clone());
-                let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner)) {
+                let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner), row) {
                     Err(Stop::ProposalPending) => {
                         // A leave came since the run looked for one. Nothing
                         // is sealed or stored, and the next look finds it.

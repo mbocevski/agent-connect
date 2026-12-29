@@ -1926,6 +1926,43 @@ def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
     assert "in order" in lines[2]
 
 
+def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
+    data = {"reason": "group_unconfirmed", "since": 0}
+    lines, _ = shown_event(fake, "messages_waiting", data)
+    assert "have not been sent" in lines[1]
+    assert "Until it is confirmed that this is the real group" in lines[2]
+    lines, _ = shown_event(fake, "messages_waiting", {**data, "reason": "removal_first"})
+    assert "has not been sent" in lines[1]
+    assert "The removal goes first" in lines[2]
+
+
+def test_events_say_that_a_connection_goes_on(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "auto_connection_resumed", {"held": False})
+    assert "had not ended after all" in lines[1]
+
+
+def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:
+    hint = "confirm the group yourself: compare short codes with bob"
+    data = {"since": 0, "ways": ["wait", "confirm", "leave"], "hint": hint, "others_wait": False}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "Nobody has confirmed yet" in lines[1]
+    assert [line.strip() for line in lines[2:]] == [f"You can {hint}.", "Or leave the group."]
+    data = {**data, "ways": ["confirm", "new_group"], "others_wait": True}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "it takes you" in lines[2]
+    assert "start a new group" in lines[4]
+    assert "may be waiting for you" in lines[5]
+    # Nobody is left whose codes would say anything.
+    lines, _ = shown_event(fake, "group_unconfirmed", {**data, "ways": ["leave"], "hint": None})
+    assert "Short codes don't help here" in lines[2]
+    assert [line.strip() for line in lines[3:4]] == ["Or leave the group."]
+    data = {**data, "ways": ["wait", "leave"], "hint": None}
+    lines, _ = shown_event(fake, "group_unconfirmed", data)
+    assert "can still confirm it by themselves" in lines[3]
+    # From a runtime that says less.
+    assert len(shown_event(fake, "group_unconfirmed", {"ways": None})[0]) > 1
+
+
 def test_events_say_what_wasnt_done_and_that_it_may_have_landed(fake: Fake) -> None:
     data = {"code": "attempts_exhausted", "outcome": "unknown"}
     lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "policy"})
@@ -3222,6 +3259,15 @@ def test_trust_revoke_all_instances_warns_what_else_it_removes(fake: Fake) -> No
         {"group_id": GID, "identity": BOB, "all_instances": True},
     )
     assert fake.run("trust", "revoke", GID, BOB, "--all-instances", input="n\n").exit_code == 3
+
+
+def test_trust_revoke_of_one_that_ended_says_when_it_counts(fake: Fake) -> None:
+    answer = {"group_id": GID, "identity": BOB, "status": "ended", "rules_still_matching": []}
+    fake.routes["POST /v0/trust/connections/revoke"] = answer
+    result = fake.run("trust", "revoke", GID, BOB, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "has ended already" in result.output
+    assert "removed next" not in result.output
 
 
 def test_trust_revoke_abandon_says_the_peer_stays(fake: Fake) -> None:

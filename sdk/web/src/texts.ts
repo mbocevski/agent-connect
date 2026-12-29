@@ -41,12 +41,16 @@ const KINDS: Readonly<Record<string, string>> = {
   delivery_stalled: "Too many messages of this group wait for the app. Newer ones wait at the relay until it has handled some.",
   devices_unverified: "Somebody was removed from the group, so devices that they let in don't count as confirmed any more. Compare codes with them again.",
   group_rejoined: "This member joined the group anew. Nobody in it is confirmed any more: compare codes again.",
+  group_unconfirmed:
+    "This device lost track of the group and came back to it. Nobody has confirmed yet that it is the real group, so what is sent there waits. The other members' devices may still confirm it. If they don't, leave the group and ask a member you trust, on a call or in person, for a new invite.",
   held_dropped: "Messages that waited for approval were dropped: there were too many, or their sender's device is gone from the group.",
   held_expired: "A message waited for approval for too long and was dropped.",
   held_set_aside: "A message that waited for approval can't be read any more. It is never delivered.",
   member_silent: "A device that was let into the group has sent nothing for a day. Ask its person whether it works.",
   message_failed: "A message couldn't be handled and is lost. Ask its sender to send it again.",
   message_held: "A message is held back until a person approves it. This app can't do that.",
+  messages_waiting:
+    "What is sent to the group waits here. Either nobody has confirmed yet that it is the real group, or somebody is being removed from it first. It goes out by itself after that.",
   mismatch_leave: "Leaving the group after different codes has ended.",
   owner_succeeded: "The group's admins chose a new owner.",
   queue_unserved: "Messages wait, and nothing has taken them for a while. Reload the page.",

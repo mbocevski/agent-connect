@@ -11,6 +11,8 @@
 //! - **Role**, **owner** and a member's **removal** are the human's alone;
 //!   the node's methods take its proof.
 
+use std::collections::BTreeSet;
+
 use crate::errors::{ApiError, status_for};
 use crate::groups::GroupError;
 use crate::pyjson::Json;
@@ -135,6 +137,31 @@ pub fn withdraw_request(body: &Json) -> Result<(String, Option<String>), ApiErro
         Some(_) => return Err(bad("mailbox_id must be a string")),
     };
     Ok((string(body, "identity", None)?, mailbox))
+}
+
+/// What the human confirms of a group that this instance came back to: what
+/// they were shown, and who they say has left it.
+///
+/// # Errors
+///
+/// `400 bad_request`.
+pub fn confirm_resync_request(body: &Json) -> Result<(String, BTreeSet<String>), ApiError> {
+    if matches!(body, Json::Object(fields) if fields.iter().any(|(k, _)| k != "shown" && k != "out"))
+    {
+        return Err(bad("only shown and out can be given"));
+    }
+    let shown = string(body, "shown", None)?;
+    let named = |i: &Json| match i {
+        Json::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    let out = match body.get("out") {
+        None | Some(Json::Null) => Some(BTreeSet::new()),
+        Some(Json::Array(all)) => all.iter().map(named).collect(),
+        Some(_) => None,
+    };
+    let out = out.ok_or_else(|| bad("out must be a list of identities"))?;
+    Ok((shown, out))
 }
 
 /// What a leave does (`GroupService.leave`).

@@ -27,6 +27,7 @@ pub mod knocks;
 mod listing;
 mod named;
 mod removals;
+mod resync;
 mod safety;
 mod send;
 #[cfg(any(test, not(feature = "native")))]

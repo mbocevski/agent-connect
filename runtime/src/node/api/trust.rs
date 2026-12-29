@@ -1,6 +1,8 @@
 //! The standing rules' routes (ADR-007), as `ApiServer` serves them from
 //! `RuleService`: the human's only.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use crate::errors::ApiError;
@@ -20,6 +22,7 @@ use super::super::Node;
 use super::super::introductions::IntroHost;
 use super::super::listing::ListingPort;
 use super::super::tx::InTx;
+use super::super::way_back;
 use super::Caller;
 use super::Stop;
 use super::hosts::{ApiHost, FloorNode, RulesNode, SuccessionNode};
@@ -44,6 +47,46 @@ fn withdrawal_failed(e: ListingError) -> ApiError {
         "the rule is disabled, but withdrawing its listing didn't finish, so whether it is \
          still published is unknown: check `agentconnect listing status`",
     )
+}
+
+/// A refusal to abandon an ending because the group isn't confirmed says what
+/// the human can do in that group ([`crate::resync::ways`]).
+fn held<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    host: &ApiHost<'_, '_, T, M>,
+    group_id: &str,
+    identity: Option<&str>,
+    stop: Stop,
+) -> Stop {
+    if !matches!(&stop, Stop::Refused(refusal) if refusal.code == "resync_unconfirmed") {
+        return stop;
+    }
+    let told = (|| {
+        let Some(view) = way_back::confirm::view(t, group_id, &BTreeSet::new())? else {
+            return Ok(None);
+        };
+        t.stored(|tx| {
+            let mut autos = store::autos(tx, group_id)?.into_values();
+            let ending = autos.find(|c| {
+                c.ending.is_some()
+                    && c.ended_at.is_none()
+                    && identity.is_none_or(|i| c.identity == i)
+            });
+            let Some(connection) = ending else {
+                return Ok(None);
+            };
+            let rules = revoke::still_matching(host, tx, &connection)?;
+            Ok(Some(view.ways.held(&connection.identity, &rules)))
+        })
+    })();
+    match told {
+        Ok(Some(message)) => Stop::Refused(ApiError::new(409, "resync_unconfirmed", message)),
+        Ok(None) => stop,
+        Err(e) => {
+            let failure: crate::inbound::Failure = e;
+            Stop::Storage(StorageError::Backend(failure.reason))
+        }
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -282,7 +325,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.route(|t| {
             let host = ApiHost::new(t);
             let answer = revoke::revoke(human, &host, group_id, identity, all_instances, abandon)
-                .map_err(Stop::from)
+                .map_err(|e| held(t, &host, group_id, identity, Stop::from(e)))
                 .and_then(|answer| {
                     t.failpoints("revoke")
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
@@ -713,7 +756,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 if let (false, Some(instance)) = (verified, instance) {
                     let of = (identity, instance);
                     let found = t
-                        .stored(|tx| crate::store::admissions::distrust(tx, group_id, &mailbox, of))
+                        .stored(|tx| {
+                            let was = way_back::confirm::not_compared(tx, group_id, identity)?;
+                            let there =
+                                crate::store::admissions::distrust(tx, group_id, &mailbox, of)?;
+                            Ok(was || there)
+                        })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such device of this member"));
@@ -721,12 +769,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 } else if verified {
                     let run =
                         run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
+                    let mut with = None;
                     self.sas_on_route(t, group_id, |h, runs| {
-                        sas::confirm(human, h, runs, group_id, run, identity).map(|()| Json::Null)
+                        sas::confirm(human, h, runs, group_id, run, identity)?;
+                        with = Some(sas::compared(human, h, runs, group_id, run)?);
+                        Ok(Json::Null)
                     })?;
+                    if let Some(with) = with {
+                        way_back::confirm::compared(t, group_id, (identity, &with.instance))
+                            .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    }
                 } else {
                     let found = t
-                        .stored(|tx| crate::store::admissions::mismatch(tx, group_id, identity))
+                        .stored(|tx| {
+                            let was = way_back::confirm::not_compared(tx, group_id, identity)?;
+                            let there = crate::store::admissions::mismatch(tx, group_id, identity)?;
+                            Ok(was || there)
+                        })
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such member"));

@@ -1,0 +1,198 @@
+//! A group that this instance came back to and that isn't confirmed (ADR-014):
+//! the human looks at what changed and confirms it. Both are the human's only:
+//! whoever let the instance back in may have led it into a false copy, and only
+//! people can tell.
+
+use std::collections::BTreeSet;
+
+use agentconnect_core::encoding::b64;
+use agentconnect_core::group::MemberInfo;
+
+use super::super::Node;
+use super::super::tx::InTx;
+use super::super::way_back::confirm::{self, View};
+use super::Stop;
+use crate::errors::ApiError;
+use crate::json_object;
+use crate::platform::{StorageError, Timer, Transport};
+use crate::pyjson::Json;
+use crate::store::{MemberRow, groups, members};
+use crate::tokens::Human;
+
+fn failed(failure: crate::inbound::Failure) -> Stop {
+    Stop::Storage(StorageError::Backend(failure.reason))
+}
+
+fn refused(status: u16, code: &str, message: impl Into<String>) -> Stop {
+    Stop::Refused(ApiError::new(status, code, message))
+}
+
+/// The names that the members gave themselves.
+struct Names(Vec<MemberRow>);
+
+impl Names {
+    fn of(&self, identity: &str) -> Json {
+        let member = self.0.iter().find(|m| m.identity == identity);
+        let name = member.and_then(|m| m.display_name.as_deref());
+        name.map_or(Json::Null, Json::from)
+    }
+
+    fn person(&self, identity: &str) -> Json {
+        json_object! {"identity": identity, "display_name": self.of(identity)}
+    }
+
+    fn device(&self, m: &MemberInfo) -> Json {
+        json_object! {
+            "identity": m.identity.as_str(),
+            "display_name": self.of(&m.identity),
+            "instance_id": m.instance_id_hex(),
+        }
+    }
+}
+
+fn list(all: &BTreeSet<String>) -> Json {
+    Json::Array(all.iter().map(|s| Json::from(s.as_str())).collect())
+}
+
+/// What the human confirms: this return, at this epoch. The number alone could
+/// be that of another copy, which a second return led into meanwhile.
+fn seen_as(view: &View) -> String {
+    format!("{}.{}", b64(&view.last.request), view.epoch)
+}
+
+fn shown(view: &View, names: &Names) -> Json {
+    let answered = &view.last.answered_by.identity;
+    let here = |identity: &str| view.members.iter().any(|m| m.identity == identity);
+    let open = view.open.iter().map(|identity| {
+        json_object! {
+            "identity": identity.as_str(),
+            "display_name": names.of(identity),
+            "in_group": here(identity),
+            "answered": identity == answered,
+            "codes_count": here(identity) && !view.ways.stuck.contains(identity),
+        }
+    });
+    let changes = &view.changes;
+    let devices = |all: &[MemberInfo]| Json::Array(all.iter().map(|m| names.device(m)).collect());
+    json_object! {
+        "status": "unconfirmed",
+        "shown": seen_as(view),
+        "since": view.kept.since,
+        "answered_by": names.person(answered),
+        "heard": list(&view.kept.heard),
+        "needed": view.needed as u64,
+        "ways": Json::Array(view.ways.names().into_iter().map(Json::from).collect()),
+        "hint": view.ways.by_hand().map_or(Json::Null, Json::from),
+        "any_of": Json::Array(view.ways.any_of.iter().map(|i| names.person(i)).collect()),
+        "compared": list(&view.kept.compared),
+        "removing": Json::Array(view.barred().iter().map(|i| names.person(i)).collect()),
+        "to_account_for": Json::Array(open.collect()),
+        "changes": json_object! {
+            "owner_before": view.last.policy.owner.as_str(),
+            "joined": devices(&changes.joined),
+            "gone": Json::Array(changes.gone.iter().map(|i| names.person(i)).collect()),
+            "devices": devices(&changes.devices),
+            "policy": list(&changes.policy),
+            "lost": list(&changes.lost),
+        },
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `GET /v0/groups/{gid}/resync`: whether the group is confirmed since this
+    /// instance came back to it, and if not, what changed and whom the human
+    /// has to account for before they can confirm it themselves.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, or `500 internal`.
+    pub fn resync_view(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let answer = (|| {
+                active(t, group_id)?;
+                let view = confirm::view(t, group_id, &BTreeSet::new()).map_err(failed)?;
+                let Some(view) = view else {
+                    return Ok(json_object! {"status": "confirmed"});
+                };
+                let names = t.stored(|tx| members::of(tx, group_id)).map_err(failed)?;
+                Ok(shown(&view, &Names(names)))
+            })();
+            (answer, None)
+        })
+    }
+
+    /// `POST /v0/groups/{gid}/resync/confirm`: the human says that this is the
+    /// real group. `shown` is what [`Node::resync_view`] gave them, and `out`
+    /// names those who told them, outside the group, that they left it.
+    ///
+    /// # Errors
+    ///
+    /// `bad_request`; `not_found`; `409 resync_changed` if the group changed since
+    /// it was shown; `409 resync_unaccounted` with somebody left to account
+    /// for; or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    /// use agentconnect_runtime::pyjson::Json;
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.confirm_resync("gA", &Json::Null);
+    /// }
+    /// ```
+    pub fn confirm_resync(
+        &self,
+        _human: &Human<'_>,
+        group_id: &str,
+        body: &Json,
+    ) -> Result<Json, ApiError> {
+        let (seen, out) = crate::group_routes::confirm_resync_request(body)?;
+        self.route(|t| {
+            let answer = (|| {
+                active(t, group_id)?;
+                let confirmed = json_object! {"status": "confirmed"};
+                let Some(view) = confirm::view(t, group_id, &out).map_err(failed)? else {
+                    return Ok(confirmed);
+                };
+                if seen_as(&view) != seen {
+                    let message = "the group changed since you looked at it: look again";
+                    return Err(refused(409, "resync_changed", message));
+                }
+                if let Some(here) = view.members.iter().find(|m| out.contains(&m.identity)) {
+                    let message = format!(
+                        "{} is in the group as this device sees it: compare codes with them",
+                        here.identity
+                    );
+                    return Err(refused(409, "resync_unaccounted", message));
+                }
+                if !view.open.is_empty() {
+                    let message = match view.ways.by_hand() {
+                        Some(how) => format!("not yet: {how}"),
+                        None => format!(
+                            "short codes with these members say nothing for the group, since \
+                             their devices here are being removed or were let in by one that is: {}",
+                            view.ways.stuck.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                    };
+                    return Err(refused(409, "resync_unaccounted", message));
+                }
+                confirm::by_hand(t, group_id, &view, &out).map_err(failed)?;
+                Ok(confirmed)
+            })();
+            (answer, None)
+        })
+    }
+}
+
+fn active<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Stop> {
+    let group = t.stored(|tx| groups::get(tx, group_id)).map_err(failed)?;
+    if group.is_some_and(|g| g.status == "active") {
+        return Ok(());
+    }
+    Err(refused(404, "not_found", "no such active group"))
+}
