@@ -320,7 +320,15 @@ async fn a_group_that_cant_answer_isnt_asked() {
         w.pass(&mut peer, true, accepted).await,
         (Some(24 * HOUR), None)
     );
-    assert_eq!(*events.lock().unwrap(), ["resync_not_possible", "event"]);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&"resync_not_possible".into())
+    );
+    let told = "SELECT type FROM events WHERE type LIKE 'resync%'";
+    let told = query(&w.node, told);
+    assert_eq!(told, [[SqlValue::Text("resync_unanswered".into())]]);
     assert_eq!(w.rows(), 0);
 }
 
