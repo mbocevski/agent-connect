@@ -55,5 +55,8 @@ here is the same list for `relay.example.org`.
   calls the package straight from its click.
 - **"The codes differ" and other labels** aren't done before they are recorded. The
   page says so in a line of its own, and warns if it is closed before.
+- **"Delete this member"** is there also when the member doesn't open. The first click
+  shows what is lost, and only the second one deletes. The page forgets nothing by
+  itself: your application has to forget the `identity` that it remembered.
 - **"Stop" loads the page anew,** so the next account finds nothing of the last one:
   no message, and not which notices were read.

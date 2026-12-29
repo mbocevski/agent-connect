@@ -2713,7 +2713,7 @@
   "...[\"OpenOptions\", \"Member\"].map((name) => names(declared(\"index\", name))),",
   "...[\"GroupSummary\", \"GroupInfo\", \"GroupMember\", \"Invite\", \"Sent\"].map((name) => names(declared(\"types\", name))),",
   "...[\"AnyMessage\", \"MessageSender\", \"TextMessage\"].map((name) => names(declared(\"types\", name))),",
-  "...[\"Person\", \"Comparison\", \"Code\", \"Confirmed\", \"Notice\"].map((name) => names(declared(\"types\", name))),",
+  "...[\"Person\", \"Deletion\", \"Comparison\", \"Code\", \"Confirmed\", \"Notice\"].map((name) => names(declared(\"types\", name))),",
   "for (const some of listed) assert.ok(some.length > 0);",
   "const outcomes = words(declared(\"types\", \"LabelsDiffer\"));",
   "assert.equal(outcomes.length, 5);",

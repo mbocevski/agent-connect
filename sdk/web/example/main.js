@@ -71,6 +71,7 @@ async function open(options) {
   const { relay, account, displayName, identity } = options;
   show("open", false);
   show("fresh", false);
+  show("sure", false);
   try {
     member = await openMember({
       relay,
@@ -86,10 +87,16 @@ async function open(options) {
       onPerson: (it) => {
         person = it;
         person.onNotices(() => act(showNotices));
+        // Now, and not once it is open: it may never open.
+        show("deletion");
       },
     });
   } catch (e) {
+    // The person deleted it before it was open, and has read what came of that.
+    if (deleting) return;
     show("open");
+    // There is nothing here that the person could delete, or it isn't theirs.
+    if (["gone", "another"].includes(e.code)) show("deletion", false);
     // Nothing is stored here any more. Only the person can say that they want a new
     // member, for this very account, whatever the form says by then. After
     // `another`, the same step would open somebody else's.
@@ -243,9 +250,9 @@ let recording = 0;
 addEventListener("beforeunload", (event) => {
   if (recording) event.preventDefault();
 });
-async function record(call) {
+async function record(call, what = "This is being recorded.") {
   const tell = () => {
-    say("recording", recording ? "This is being recorded. Don't close this page yet." : "");
+    say("recording", recording ? `${what} Don't close this page yet.` : "");
     show("stop", !recording);
   };
   recording += 1;
@@ -390,6 +397,36 @@ onClick("read-send", async () => {
     show("again");
   }
 });
+
+// -- deleting --------------------------------------------------------------------
+
+// The member is over from the click on, whatever comes of it. So the page has to be
+// loaded anew, and the next account finds nothing of this one.
+let deleting = false;
+onClick("delete", async () => {
+  const deletion = await person.deleteMember();
+  say("lost", deletion.text);
+  show("sure");
+  $("delete-yes").onclick = () => act(() => remove(deletion));
+});
+onClick("delete-no", () => show("sure", false));
+async function remove(deletion) {
+  deleting = true;
+  let end = "This member was deleted from this browser. Forget its identity too.";
+  try {
+    await record(() => deletion.confirm(), "This member is being deleted.");
+  } catch (e) {
+    // Nothing has begun: the text stays, for the next click.
+    if (e.code === "needs_click") deleting = false;
+    else end = "This member was stopped.";
+    throw e;
+  } finally {
+    if (deleting) {
+      for (const id of ["app", "open", "deletion"]) show(id, false);
+      say("state", `${end} Reload the page to go on.`);
+    }
+  }
+}
 
 // -- notices ---------------------------------------------------------------------
 
