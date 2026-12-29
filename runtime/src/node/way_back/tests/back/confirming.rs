@@ -2,7 +2,7 @@
 //! members send into it. The rules by themselves are tested in
 //! [`crate::resync::confirm`].
 
-use super::unconfirmed::{answer_of, back_online, message, queues, sends, sends_all};
+use super::unconfirmed::{answer_of, back_online, goes_online, message, queues, sends, sends_all};
 use super::*;
 use crate::node::sas::tests::shows_a_code;
 use crate::pyjson::{dumps, loads};
@@ -13,7 +13,7 @@ use agentconnect_core::policy::InvitePermission;
 const WAITS: &str = "SELECT key FROM kv WHERE key LIKE 'unconfirmed/%'";
 
 /// A beacon of `who`'s, sealed now, as the relay delivers it.
-fn beacon(who: &mut Member, group: &str) -> Value {
+pub(super) fn beacon(who: &mut Member, group: &str) -> Value {
     let mut inner: Value = serde_json::from_slice(&saying(who.client.instance())).unwrap();
     let epoch = who.group.epoch();
     inner["kind"] = "control.beacon".into();
@@ -142,7 +142,7 @@ impl Trip {
     }
 
     /// The person compares codes with `peer`, and they match.
-    fn compares(&self, peer: &Instance) {
+    pub(super) fn compares(&self, peer: &Instance) {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let run = shows_a_code(&self.node, &self.group, &human, peer, peer.identity());
@@ -179,7 +179,10 @@ async fn the_person_confirms_the_group_by_codes() {
     assert_eq!(shown["status"], "unconfirmed");
     assert_eq!(shown["answered_by"]["identity"], *ann);
     assert_eq!(shown["needed"], 2);
-    assert_eq!(shown["ways"], json!(["wait", "confirm", "leave"]));
+    assert_eq!(
+        shown["ways"],
+        json!(["wait", "confirm", "ask_again", "leave"])
+    );
     assert_eq!(named(&shown["any_of"]), [&cat]);
     let mut open = named(&shown["to_account_for"]);
     open.sort_unstable();
@@ -230,7 +233,7 @@ async fn who_is_missing_has_to_say_so() {
     assert!(!w.is_confirmed());
     w.compares(w.ann.client.instance());
     let shown = w.looks();
-    assert_eq!(shown["ways"], json!(["confirm", "leave"]));
+    assert_eq!(shown["ways"], json!(["confirm", "ask_again", "leave"]));
     assert_eq!(named(&shown["changes"]["gone"]), [&cat]);
     let open = json!([{"identity": cat, "display_name": null, "in_group": false,
         "answered": false, "codes_count": false}]);
@@ -608,7 +611,12 @@ async fn a_confirmation_that_the_store_lost_is_finished() {
 #[tokio::test]
 async fn an_anchor_confirms_its_group() {
     const ANCHOR: &str = "AAAAAAAAAAAAAAAAAAAAAA";
-    for (anchor_confirmed, fresh) in [(true, true), (false, true), (true, false)] {
+    for (anchor_confirmed, fresh, doubted) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
         let mut w = trip();
         w.both_read(|policy| {
             policy.freshness = Some(agentconnect_core::policy::Freshness {
@@ -653,13 +661,129 @@ async fn an_anchor_confirms_its_group() {
                 ),
             );
         }
+        if doubted {
+            w.is_refused();
+        }
         w.node.fresh_step().unwrap();
         let waits = format!("SELECT key FROM kv WHERE key = 'unconfirmed/{id}'");
-        let confirmed = anchor_confirmed && fresh;
+        let confirmed = anchor_confirmed && fresh && !doubted;
         assert_eq!(
             w.texts(&waits).is_empty(),
             confirmed,
-            "anchor confirmed: {anchor_confirmed}, fresh: {fresh}"
+            "anchor confirmed: {anchor_confirmed}, fresh: {fresh}, doubted: {doubted}"
         );
+    }
+}
+
+/// While the node is out of step with the group, nothing confirms it: the answer
+/// may lead elsewhere. The members of a copy could otherwise confirm it after the
+/// person had asked for another way back, which nothing would answer then.
+#[tokio::test]
+async fn nothing_confirms_a_group_that_the_node_is_asking_a_way_back_for() {
+    for (what, falls, asks) in [
+        ("the person asked", false, true),
+        ("it fell out again", true, false),
+        ("it fell out, and the person asked", true, true),
+    ] {
+        let mut w = trip();
+        let mut dan = w.dan_joins();
+        let missed = w.missed();
+        // Dan is where the group really is; Ann and Cat hold another.
+        dan.group.process(&dan.client, &missed).unwrap();
+        w.returns();
+        if falls {
+            w.node
+                .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+                .unwrap();
+        }
+        let shown = w.looks();
+        if asks {
+            assert_eq!(w.asks_again().unwrap()["status"], "asking", "{what}");
+        }
+        let asked = w.asks();
+        let group = w.group.clone();
+        for beacon in [beacon(&mut w.ann, &group), beacon(&mut w.cat, &group)] {
+            w.node.route_env(&beacon).await.unwrap();
+        }
+        let now = w.looks();
+        assert_eq!(now["status"], "unconfirmed", "{what}");
+        assert_eq!(now["ways"], json!(["ask_again", "leave"]), "{what}");
+        assert_eq!(now["hint"], Value::Null, "{what}");
+        // Nor does the person, who would shut out the answer.
+        let refused = w.confirms(&shown, &[]);
+        assert_eq!(refused, Err("out_of_sync".into()), "{what}");
+        assert!(!w.is_confirmed(), "{what}");
+
+        let welcome = answer_of(&mut dan, &w, &asked);
+        w.node.on_welcome_env(&welcome).unwrap();
+        assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
+        let by = w.looks()["answered_by"]["identity"].clone();
+        assert_eq!(by, *dan.client.instance().identity(), "{what}");
+    }
+}
+
+/// Where the relay sees to it that the node can't ask for another way back, the
+/// members of a copy still don't confirm it once the person had asked: by leaving
+/// a commit of the node without an answer, or by not naming the feature. Only the
+/// person does, as if nobody had been heard, until the node came back once more.
+#[tokio::test]
+async fn a_refused_request_leaves_the_group_to_the_person() {
+    for silent in [true, false] {
+        for by_hand in [true, false] {
+            let what = format!("silent: {silent}, by hand: {by_hand}");
+            let mut w = trip();
+            let mut dan = w.dan_joins();
+            let missed = w.missed();
+            dan.group.process(&dan.client, &missed).unwrap();
+            w.returns();
+            let code = if silent {
+                let sent = json!({"intent": {"type": "update"}, "env": {"epoch": 1}});
+                write(&w.node, "DELETE FROM outbox");
+                queues(&w, &[("commit", sent)]);
+                "change_in_flight"
+            } else {
+                goes_online(&mut w).await;
+                "resync_unsupported"
+            };
+            for _ in 0..2 {
+                let (said, text) = w.asks_again().unwrap_err();
+                assert_eq!(said, code, "{what}");
+                assert!(text.contains("Nobody but you can confirm"), "{what}");
+                let group = w.group.clone();
+                for beacon in [beacon(&mut w.ann, &group), beacon(&mut w.cat, &group)] {
+                    w.node.route_env(&beacon).await.unwrap();
+                }
+                w.clock.advance(Duration::from_hours(24));
+            }
+            assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
+            let shown = w.looks();
+            assert_eq!(
+                shown["ways"],
+                json!(["confirm", "ask_again", "leave"]),
+                "{what}"
+            );
+            // The beacons account for nobody.
+            let refused = w.confirms(&shown, &[]);
+            assert_eq!(refused, Err("resync_unaccounted".into()), "{what}");
+            assert!(!w.is_confirmed(), "{what}");
+
+            if by_hand {
+                w.compares(w.cat.client.instance());
+                assert_eq!(w.confirms(&w.looks(), &[]), Ok(()), "{what}");
+                assert!(w.is_confirmed(), "{what}");
+                continue;
+            }
+            // The doubt comes along on another way back, and nothing else.
+            write(&w.node, "DELETE FROM outbox");
+            w.node
+                .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+                .unwrap();
+            let asked = w.asks();
+            let welcome = answer_of(&mut dan, &w, &asked);
+            w.node.on_welcome_env(&welcome).unwrap();
+            let shown = w.looks();
+            assert_eq!(shown["ways"][0], "confirm", "{what}");
+            assert_eq!(shown["heard"], json!([]), "{what}");
+        }
     }
 }

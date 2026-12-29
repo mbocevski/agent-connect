@@ -31,7 +31,7 @@ use crate::limits::MAX_DEPTH;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::held::HeldRow;
-use crate::store::{groups, inbox, invites, knocks, kv, outbox, queue};
+use crate::store::{GroupRow, groups, inbox, invites, knocks, kv, membership, outbox, queue};
 
 use super::super::events::{flags, hidden};
 
@@ -185,10 +185,23 @@ pub fn status(
         ("held_messages".into(), n(held_count)),
         ("offline".into(), offline(tx, now, facts.connected)?),
     ];
+    status.extend(unconfirmed(tx, &shown)?);
     if unread > 0 {
         status.push(("mcp_queue_unread".into(), Json::Number(unread.into())));
     }
     Ok(Json::Object(status))
+}
+
+/// The groups that this instance came back to and that nobody confirmed yet
+/// (ADR-014), if there are any.
+fn unconfirmed(tx: &dyn Tx, shown: &[&GroupRow]) -> Result<Option<(String, Json)>, StorageError> {
+    let mut found = Vec::new();
+    for g in shown.iter().filter(|g| g.status == "active") {
+        if membership::is_unconfirmed(tx, &g.group_id)? {
+            found.push(Json::String(g.group_id.clone()));
+        }
+    }
+    Ok((!found.is_empty()).then(|| ("unconfirmed".into(), Json::Array(found))))
 }
 
 /// `status.offline` (ADR-005 Decision 3, `Engine.offline`): when this

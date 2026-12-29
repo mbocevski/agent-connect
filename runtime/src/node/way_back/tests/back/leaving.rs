@@ -81,7 +81,7 @@ impl Trip {
     }
 
     /// `leave/end`, by the person.
-    fn ends_leave(&self) -> Result<(), String> {
+    pub(super) fn ends_leave(&self) -> Result<(), String> {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let answer = self.node.end_own_leave(&human, &self.group);
@@ -89,7 +89,7 @@ impl Trip {
     }
 
     /// The leave's time is up.
-    fn times_out(&self) {
+    pub(super) fn times_out(&self) {
         self.node
             .transact(None, |t| {
                 let groups = GroupsHost::new(t);

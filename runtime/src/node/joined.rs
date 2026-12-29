@@ -161,18 +161,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if back {
                 let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
                 let older = NodeJoiner::new(self)?.opened_before_return(&gid)?;
-                let unconfirmed = Unconfirmed {
-                    since: t.now_secs(),
-                    older: older.into_iter().collect(),
-                    ..Unconfirmed::default()
-                };
+                let before = t.stored(|tx| store::membership::unconfirmed(tx, group_id))?;
+                let unconfirmed = Unconfirmed::returned(before, t.now_secs(), older);
                 t.stored(|tx| {
                     store::admissions::keep_confirmed(tx, group_id)?;
                     store::membership::set_unconfirmed(tx, group_id, &unconfirmed)?;
                     store::membership::unverify(tx, group_id)
                 })?;
             } else {
-                t.stored(|tx| store::admissions::forget(tx, group_id))?;
+                let now = t.now_secs();
+                t.stored(|tx| {
+                    // Whoever invited it is trusted for that, whatever it came
+                    // back to before.
+                    if invite_id.is_some() {
+                        store::membership::clear_unconfirmed(tx, group_id, now)?;
+                    }
+                    store::admissions::forget(tx, group_id)
+                })?;
                 // Who is in it now, none of them confirmed.
                 Self::refresh_joined(t, group_id)?;
             }

@@ -156,6 +156,11 @@
   },
   {
     "status": 409,
+    "code": "in_sync",
+    "meaning": "Ask for a way back into a group: this instance is in step with the group, and the group is confirmed."
+  },
+  {
+    "status": 409,
     "code": "invite_not_open",
     "meaning": "The invite was used up, revoked or never open."
   },
@@ -347,7 +352,7 @@
   {
     "status": 409,
     "code": "out_of_sync",
-    "meaning": "Create invite: the group is out of sync, so no one could join through it; start a new group."
+    "meaning": "Create an invite, or change the policy, a role or the owner: this instance lost track of the group, so nothing that it does there takes effect. The message says what brings it back. Also to confirm a group that this instance came back to, while it asks for another way back: it isn't in the group yet."
   },
   {
     "status": 409,
@@ -391,8 +396,18 @@
   },
   {
     "status": 409,
+    "code": "change_in_flight",
+    "meaning": "Ask for another way back out of a group that this instance came back to: a change that it sent has no answer yet. This instance stays in the group; ask again once the change has landed or failed. Until then only the human can confirm the group."
+  },
+  {
+    "status": 409,
+    "code": "resync_unsupported",
+    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, nobody in the group would answer it, or the instance had already confirmed the group and dropped the keys for it. The message says what helps. One that came back to the group stays there, and only the human can confirm it from then on."
+  },
+  {
+    "status": 409,
     "code": "resync_unaccounted",
-    "meaning": "Confirm a group that this instance came back to: somebody who was in it is left to account for. The message names them. Also if you say that somebody left who is in the group: compare short codes with them."
+    "meaning": "Confirm a group that this instance came back to: somebody who was in it is left to account for. The message names them. Also if you say that somebody left who is in the group: compare short codes with them. Or what this instance had kept of its return can't be read: ask for another way back, or leave."
   },
   {
     "status": 409,

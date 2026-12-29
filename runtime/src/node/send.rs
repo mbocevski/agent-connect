@@ -92,6 +92,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.send.wake.notified()
     }
 
+    /// Wake the watch over what waits, as [`Self::wake_outbox_after_commit`].
+    pub(super) fn wake_changes(&self) {
+        let send = Arc::clone(&self.send);
+        after_commit::after_commit(Box::new(move || send.changes.notify_one()));
+    }
+
     /// Resolves once a row was queued since the watch over the waiting
     /// changes last looked.
     pub(super) fn changes_woken(&self) -> tokio::sync::futures::Notified<'_> {

@@ -342,6 +342,23 @@ fn unkey(payload: &mut Json) {
     }
 }
 
+/// The status without what the relay lacks, if the recording is older than that
+/// key: none of these has a connection, so nothing is known to be missing.
+fn unmissed(payload: &mut Json, want: &str) {
+    let Json::Object(fields) = payload else {
+        return;
+    };
+    let relay = fields.iter_mut().find(|(k, _)| k == "relay");
+    if let Some((_, Json::Object(relay))) = relay
+        && !want.contains("\"missing_features\"")
+    {
+        let lacks = relay.iter().position(|(k, _)| k == "missing_features");
+        if let Some(lacks) = lacks {
+            assert_eq!(relay.remove(lacks).1, Json::Array(vec![]));
+        }
+    }
+}
+
 /// The answer without the names that nobody here has, if the recording is older
 /// than that key.
 fn unmark(payload: &mut Json, want: &str) {
@@ -410,6 +427,7 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
                 "same" => {
                     let want = &case["answer"];
                     unmark(&mut got.payload, want["body"].as_str().unwrap());
+                    unmissed(&mut got.payload, want["body"].as_str().unwrap());
                     let body = pyjson::dumps(&got.payload);
                     assert_eq!(
                         (u64::from(got.status), body.as_str()),

@@ -268,6 +268,9 @@ impl Return<'_> {
             missing,
             stuck,
             closed: false,
+            away: false,
+            settled: false,
+            unreadable: false,
             alone: self.alone(open),
             owner: [&self.last.policy, &self.last.own_policy]
                 .iter()
@@ -340,7 +343,7 @@ impl Return<'_> {
 }
 
 /// What the human looks at before they confirm the group ([`Return::changes`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     /// Every instance of an identity that wasn't there.
     pub joined: Vec<MemberInfo>,

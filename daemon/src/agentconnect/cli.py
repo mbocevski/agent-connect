@@ -75,6 +75,8 @@ from agentconnect.cli_support import when as _when
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError, KeystoreError
+from agentconnect.return_notices import to_account_for
+from agentconnect.return_notices import unconfirmed as unconfirmed_lines
 from agentconnect.role_notices import notice
 from agentconnect.runtime import SchemaTooNewError, SchemaTooOldError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
@@ -221,6 +223,13 @@ def _unread_queue(messages: object) -> str:
     )
 
 
+# By the names of SPEC 8.2: what it means for the person that the relay lacks it.
+_RELAY_LACKS = {
+    "resync_request": "This relay doesn't support returning to a group yet. "
+    "Ask its operator to update it.",
+}
+
+
 @app.command()
 def status(
     human: Annotated[
@@ -237,8 +246,8 @@ def status(
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
-    deliver, and warns of a database that can't be used: which file it is and
-    what helps."""
+    deliver, warns when the relay lacks something that this version uses, and
+    warns of a database that can't be used: which file it is and what helps."""
     with guard(as_json):
         try:
             info = connect(config, human=human).request("GET", "/v0/status")
@@ -252,17 +261,26 @@ def status(
             emit_json(info)
             return
         relay = "connected" if info["relay"]["connected"] else "disconnected"
+        unconfirmed = info.get("unconfirmed", [])
         typer.echo(f"identity     {info['identity']}")
         typer.echo(f"fingerprint  {info['fingerprint']}")
         if key := info.get("device_key"):  # a daemon from before the update has none
             typer.echo(f"device key   {key} (this device's, public)")
         typer.echo(f"relay        {info['relay']['url']} ({relay})")
         typer.echo(f"groups       {info['groups']} active, {len(info['out_of_sync'])} out of sync")
+        for gid in unconfirmed:
+            said = "came back to it, and nobody has confirmed that it is the real group"
+            typer.echo(f"warning      {gid}: this device {said}. What you send there waits:")
+            typer.echo(f"             `agentconnect resync {gid} --confirm`")
         typer.echo(
             f"queues       {info['outbox_queued']} outbound, {info['inbox_pending']} inbound"
         )
         typer.echo(f"approvals    {info['pending_approvals']} pending")
         typer.echo(f"held         {info.get('held_messages', 0)} message(s) waiting for approval")
+        # Known names only: what they mean, this command says.
+        for name in info["relay"].get("missing_features", []):
+            if (lacks := _RELAY_LACKS.get(name)) is not None:
+                typer.echo(f"warning      {lacks}")
         warning = (info.get("offline") or {}).get("warning")
         if warning:
             typer.echo(f"warning      {warning}")
@@ -2508,6 +2526,190 @@ def leave(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> Non
             typer.echo(WAITING)
         else:
             typer.echo("Leaving: the proposal is sent; the other members complete it.")
+
+
+@app.command(
+    cls=IdArgsCommand,
+    help="Ask the members for a way back into a group that this device lost track of. It "
+    "asks by itself for 30 days; this asks again. In a group that it came back to and that "
+    "nobody has confirmed yet, it shows what changed, and asks for another way back if you "
+    "think that it isn't the real group. With --confirm, you confirm that group yourself: it "
+    "names those you have to compare short codes with first, and asks about each one who is "
+    f"gone. {HUMAN_ONLY_HELP}",
+)
+def resync(  # noqa: PLR0913, PLR0917
+    group: str,
+    confirm: Annotated[
+        bool, typer.Option("--confirm", help="Confirm that this is the real group.")
+    ] = False,
+    left: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--left",
+            help="With --confirm: this identity, who is missing from the group, told you outside "
+            "the group that they left it (repeatable). --yes doesn't answer that.",
+        ),
+    ] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        if left is not None and not confirm:
+            raise CliError("bad_request", "--left goes with --confirm", EXIT_USAGE)
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        info = api.request("GET", f"/v0/groups/{gid}")
+        view = {} if info["out_of_sync"] else api.request("GET", f"/v0/groups/{gid}/resync")
+        unconfirmed = view.get("status") == "unconfirmed"
+        if unconfirmed:
+            _require_yes(as_json, yes, "go on")
+            for line in unconfirmed_lines(view, gid, info["policy"].get("owner")):
+                _say(line, as_json=as_json)
+        if confirm:
+            _confirm_group(api, gid, info, view, left or [], yes=yes, as_json=as_json)
+            return
+        # Where no other way back is possible, the refusal says why.
+        asks = unconfirmed and "ask_again" in view["ways"]
+        if asks and not _confirm("Ask for another way back?", yes=yes, as_json=as_json):
+            raise CliError("declined", "nothing was asked", EXIT_REFUSED)
+        out = api.request("POST", f"/v0/groups/{gid}/resync")
+        if as_json:
+            emit_json({"group_id": gid, "status": out["status"], "connected": out["connected"]})
+            return
+        if out["connected"]:
+            typer.echo("Asking the members for a way back.")
+        else:
+            typer.echo("The members are asked for a way back once the relay is connected.")
+        typer.echo("`agentconnect events` reports `group_resynced` once one of them answers.")
+
+
+def _who_left(gone: list[tuple[str, str]], left: list[str], *, yes: bool) -> list[str]:
+    """Those `gone` of whom the person says that they left, each by name."""
+    for identity, name in gone:
+        if identity in left:
+            continue
+        if yes:
+            msg = f"{name} is missing: ask them, then name them with --left"
+            raise CliError("missing_member", msg, EXIT_USAGE)
+        question = f"Did {name} tell you, outside the group, that they left it?"
+        if not typer.confirm(question, default=False):
+            msg = "not confirmed: whoever let this device in may have made a false copy"
+            raise CliError("declined", msg, EXIT_REFUSED)
+    return [identity for identity, _ in gone]
+
+
+def _confirm_group(  # noqa: PLR0913
+    api: ApiClient,
+    gid: str,
+    info: dict[str, Any],
+    view: dict[str, Any],
+    left: list[str],
+    *,
+    yes: bool,
+    as_json: bool,
+) -> None:
+    """The person says that this is the real group. Of each member who is gone,
+    they have to say so by name."""
+    if info["out_of_sync"]:
+        msg = "this device isn't back in the group yet, so there is nothing to confirm"
+        raise CliError("not_back", msg, EXIT_FAILED)
+    if view["status"] == "unconfirmed":
+        if "confirm" not in view["ways"]:
+            why = "what this device had kept of its return to it can't be read"
+            if view.get("to_account_for"):
+                why = "nobody is in it whose codes would say anything"
+            msg = f"you can't confirm this group: {why}"
+            raise CliError("cannot_confirm", msg, EXIT_REFUSED)
+        codes, gone = to_account_for(view, gid)
+        if codes:
+            for line in codes:
+                _say(line, as_json=as_json)
+            msg = "not confirmed: compare short codes first, then run this again"
+            raise CliError("compare_first", msg, EXIT_REFUSED)
+        if unknown := set(left) - {identity for identity, _ in gone}:
+            msg = f"{', '.join(sorted(unknown))} isn't missing from the group"
+            raise CliError("bad_request", msg, EXIT_USAGE)
+        out = _who_left(gone, left, yes=yes)
+        if not _confirm("Confirm that this is the real group?", yes=yes, as_json=as_json):
+            raise CliError("declined", "not confirmed", EXIT_REFUSED)
+        body = {"shown": view["shown"], "out": out}
+        api.request("POST", f"/v0/groups/{gid}/resync/confirm", body)
+    if as_json:
+        emit_json({"group_id": gid, "status": "confirmed"})
+        return
+    typer.echo("The group is confirmed.")
+    if view["status"] == "unconfirmed":
+        typer.echo("What waited goes out now.")
+
+
+@app.command(
+    cls=IdArgsCommand,
+    help="List the removals from a group that this device has noted and hasn't seen take "
+    f"effect. Whoever one is for can't let this device back in. {HUMAN_ONLY_HELP}",
+)
+def removals(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        noted = api.request("GET", f"/v0/groups/{gid}/removals")["removals"]
+        if as_json:
+            emit_json({"group_id": gid, "removals": noted})
+            return
+        if not noted:
+            typer.echo("No removal is noted.")
+        for r in noted:
+            who = f"{clean(r['display_name'] or '?')} ({clean(r['identity'])})"
+            if r["mailbox_id"] is None:
+                typer.echo(f"{who}  every device")
+            else:
+                typer.echo(
+                    f"{who}  device {clean(r['instance_id'] or '?')}, "
+                    f"mailbox {clean(r['mailbox_id'])}"
+                )
+
+
+@app.command(
+    "withdraw-removal",
+    cls=IdArgsCommand,
+    help="Take back a removal that `agentconnect removals` lists, so that the member stays "
+    f"and may let this device back into the group again. {HUMAN_ONLY_HELP}",
+)
+def withdraw_removal(  # noqa: PLR0913, PLR0917
+    group: str,
+    identity: str,
+    mailbox: Annotated[
+        str | None,
+        typer.Option("--mailbox", help="Only the removal of this one device, by its mailbox id."),
+    ] = None,
+    yes: YesOpt = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "take the removal back")
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        if not _confirm(f"Keep {identity} in the group?", yes=yes, as_json=as_json):
+            raise CliError("declined", "the removal goes on", EXIT_REFUSED)
+        body = {"identity": identity} | ({} if mailbox is None else {"mailbox_id": mailbox})
+        out = api.request("POST", f"/v0/groups/{gid}/removals/withdraw", body)
+        if as_json:
+            emit_json(
+                {
+                    "group_id": gid,
+                    "identity": identity,
+                    "status": out["status"],
+                    "succession_waits": out["succession_waits"],
+                }
+            )
+            return
+        typer.echo("The removal is taken back.")
+        if out["succession_waits"]:
+            typer.echo("Admins voted to replace this member as the owner, and that still goes on.")
+            typer.echo(
+                f"`agentconnect group succession withdraw {gid}` takes a vote of yours back."
+            )
 
 
 @app.command(

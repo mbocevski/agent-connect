@@ -50,6 +50,7 @@ use crate::evaluation::still_approves;
 use crate::groups::{GroupError, role_of};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::resync::lost::WayBack;
 use crate::rules::connections::{Ended, ended};
 use crate::store::invites::{self, Approval, InviteRow};
 use crate::store::{self, inbox, open_times, outbox, savepoint};
@@ -76,6 +77,17 @@ pub trait ApproveHost {
     ///
     /// The group service's.
     fn room(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, GroupError>;
+
+    /// How it stands with this instance's own way back into the group, by which
+    /// it knows whether there is one for others (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn way_back(&self, tx: &dyn Tx, group_id: &str) -> Result<WayBack, StorageError> {
+        let _ = (tx, group_id);
+        Ok(WayBack::Off)
+    }
 
     /// The role above a member's that the group's policy gives `identity`, if
     /// any: only the human lets in a new device of theirs (SPEC 6.2 step 4).
@@ -337,6 +349,11 @@ fn approved(
             return Ok(Err(if removal_pending(&*tx, &approval.group_id)? {
                 let msg = "the member's removal isn't merged yet: approve again once it is";
                 refuse("removal_pending", msg)
+            } else if is_owners(&*tx, &approval)? {
+                let way = h.way_back(&*tx, &approval.group_id)?;
+                let msg = crate::groups::owners_device(&approval.group_id, &way);
+                let msg = format!("this instance is still listed as a member, and {msg}");
+                refuse(ALREADY_MEMBER, &msg)
             } else {
                 let msg = "this instance is still listed as a member: if it can't use the \
                            group any more, someone who may remove members has to remove it \
@@ -372,6 +389,12 @@ fn approved(
         h.wake_outbox();
         Ok(Ok(approval))
     })
+}
+
+/// Whether the joiner is of the identity that owns the group.
+fn is_owners(tx: &dyn Tx, approval: &Approval) -> Result<bool, StorageError> {
+    let group = store::groups::get(tx, &approval.group_id)?;
+    Ok(group.is_some_and(|g| g.policy["owner"] == approval.identity.as_str()))
 }
 
 /// The refusal of an approval whose joiner is in the group already.

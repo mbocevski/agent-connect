@@ -12,6 +12,7 @@ use crate::node::outbox::tests::{Memory, held_since_now, next, query, say, write
 use crate::node::test_support::node_with;
 use crate::platform::{FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError};
 
+mod asking;
 mod back;
 
 type Incoming = tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>;
@@ -111,6 +112,12 @@ impl World {
         (due, sent)
     }
 
+    fn keeps_epoch_keys(&self, keeps: bool) {
+        let databases = self.node.databases().unwrap();
+        let mut client = databases.client().lock().unwrap();
+        client.keep_epoch_keys_for_testing(keeps);
+    }
+
     fn live(&self) -> Option<Live> {
         let kept = self.node.tx(|tx| resyncs::get(tx, &self.group)).unwrap();
         kept.and_then(|k| k.live)
@@ -194,14 +201,41 @@ async fn an_older_relay_is_sent_nothing() {
     assert_eq!(w.rows(), 0);
 }
 
+/// The status names what the connected relay lacks, for as long as that connection
+/// lasts, and nothing that the relay made up. What this node doesn't use isn't
+/// missing.
+#[tokio::test]
+async fn the_status_names_what_the_relay_lacks() {
+    let mut w = world();
+    let missing = |w: &World| {
+        let status = w.node.status(&crate::node::api::Caller::Agent).unwrap();
+        let status: Value = serde_json::from_str(&crate::pyjson::dumps(&status)).unwrap();
+        status["relay"]["missing_features"].clone()
+    };
+    assert_eq!(missing(&w), json!([]), "not connected");
+    let (_guard, logged) = logged();
+    let peer = w.connect(json!(["made\u{1b}[31m up"])).await;
+    assert_eq!(missing(&w), json!(["resync_request"]));
+    assert!(!format!("{logged:?}").contains("made"));
+    w.keeps_epoch_keys(false);
+    assert_eq!(missing(&w), json!([]), "it doesn't ask for a way back");
+    w.keeps_epoch_keys(true);
+
+    // Updated since: the next connection says so.
+    drop(peer);
+    while w.node.link.connected() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(missing(&w), json!([]), "not connected any more");
+    let _peer = w.connect(taken()).await;
+    assert_eq!(missing(&w), json!([]));
+}
+
 /// No version that is out keeps what a way back needs: it asks nobody.
 #[tokio::test]
 async fn an_instance_that_keeps_no_keys_asks_nobody() {
     let mut w = world();
-    let databases = w.node.databases().unwrap();
-    let mut client = databases.client().lock().unwrap();
-    client.keep_epoch_keys_for_testing(false);
-    drop(client);
+    w.keeps_epoch_keys(false);
     let mut peer = w.connect(taken()).await;
     assert_eq!(w.pass(&mut peer, true, accepted).await, (None, None));
     assert_eq!(w.rows(), 0);
@@ -286,7 +320,15 @@ async fn a_group_that_cant_answer_isnt_asked() {
         w.pass(&mut peer, true, accepted).await,
         (Some(24 * HOUR), None)
     );
-    assert_eq!(*events.lock().unwrap(), ["resync_not_possible"]);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&"resync_not_possible".into())
+    );
+    let told = "SELECT type FROM events WHERE type LIKE 'resync%'";
+    let told = query(&w.node, told);
+    assert_eq!(told, [[SqlValue::Text("resync_unanswered".into())]]);
     assert_eq!(w.rows(), 0);
 }
 

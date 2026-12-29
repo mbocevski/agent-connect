@@ -668,7 +668,11 @@ async fn an_ending_is_not_abandoned_in_an_unconfirmed_group() {
     let parts = [
         format!("the connection with {cat} stays held"),
         "compare short codes with ".into(),
-        format!("leave the group, in which {cat} stays"),
+        format!(
+            "leave the group (`agentconnect leave {}`), in which {cat} stays",
+            w.group
+        ),
+        format!("`agentconnect resync {}`", w.group),
     ];
     for (n, part) in parts.iter().enumerate() {
         assert!(message.contains(part), "part {n}");
@@ -1100,7 +1104,7 @@ async fn the_person_is_reminded_of_an_unconfirmed_group() {
              WHERE type = 'group_unconfirmed' ORDER BY seq",
         )
     };
-    let others = r#"["wait","confirm","leave"]"#;
+    let others = r#"["wait","confirm","ask_again","leave"]"#;
     let mut w = trip();
     w.missed();
     w.returns();
@@ -1134,7 +1138,7 @@ async fn the_person_is_reminded_of_an_unconfirmed_group() {
     w.missed();
     w.cat_goes();
     w.returns();
-    let only_they = r#"["confirm","leave"]"#;
+    let only_they = r#"["confirm","ask_again","leave"]"#;
     assert_eq!(told(&w), [only_they]);
     w.clock.advance(Duration::from_hours(1));
     assert_eq!(told(&w), [only_they], "they know");

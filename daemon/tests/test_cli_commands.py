@@ -1574,6 +1574,148 @@ def test_end_leave_takes_a_whole_id_or_a_name_of_one_group(fake: Fake) -> None:
     assert fake.run("end-leave", "Trip\x1b[2J", "--yes").exit_code == 0
 
 
+def _back(fake: Fake, **more: Any) -> dict[str, Any]:
+    """This device is back in a group that nobody has confirmed."""
+    view: dict[str, Any] = {
+        "status": "unconfirmed",
+        "shown": "seen.1",
+        "answered_by": {"identity": BOB, "display_name": "Bob\x1b[2J"},
+        "ways": ["wait", "confirm", "ask_again", "leave"],
+        "hint": "confirm the group yourself: compare short codes with bob",
+        "removing": [],
+        "to_account_for": [],
+        "changes": {"owner_before": None, "gone": []},
+        **more,
+    }
+    fake.routes[f"GET /v0/groups/{GID}/resync"] = view
+    fake.routes[f"POST /v0/groups/{GID}/resync"] = {"status": "asking", "connected": True}
+    fake.routes[f"POST /v0/groups/{GID}/resync/confirm"] = {"status": "confirmed"}
+    return view
+
+
+def _missing(identity: str, *, here: bool = False, counts: bool = False) -> dict[str, Any]:
+    who = {"identity": identity, "display_name": None, "answered": False}
+    return {**who, "in_group": here, "codes_count": counts}
+
+
+def test_resync_asks_again_from_a_group_that_was_lost(fake: Fake) -> None:
+    _back(fake)
+    fake.routes[f"GET /v0/groups/{GID}"] = {**group_info(), "out_of_sync": True}
+    assert "Asking the members for a way back." in fake.run("resync", GID).stdout
+    out = fake.json("resync", GID)
+    assert out == (0, {"group_id": GID, "status": "asking", "connected": True})
+    assert conforms(out[1], SCHEMAS["resync"])
+    assert {human for human, _ in fake.posts("/resync")} == {True}
+    fake.routes[f"POST /v0/groups/{GID}/resync"] = {"status": "asking", "connected": False}
+    assert "once the relay is connected" in fake.run("resync", GID).stdout
+    # Nothing to confirm yet.
+    status, said = fake.json("resync", GID, "--confirm", "--yes")
+    assert (status, said["error"]["code"]) == (1, "not_back")
+    # The reason in the runtime's words.
+    refused = ApiClientError(409, "resync_unsupported", "this relay doesn't support returning")
+    fake.routes[f"POST /v0/groups/{GID}/resync"] = refused
+    assert "this relay doesn't support returning" in fake.run("resync", GID).output
+
+
+def test_resync_shows_the_ways_before_it_asks_again(fake: Fake) -> None:
+    _back(fake, removing=[{"identity": "ac:v0:eve", "display_name": "Eve"}])
+    declined = fake.run("resync", GID, input="n\n")
+    assert declined.exit_code == 3
+    said = declined.stdout
+    for part in (
+        "Let in by: Bob",
+        "You were removing: Eve (ac:v0:eve)",
+        "other members' devices can confirm it",
+        f"`agentconnect resync {GID} --confirm`",
+        "(not Eve (ac:v0:eve), whom you were removing)",
+        f"`agentconnect leave {GID}`",
+        f"`agentconnect end-leave {GID}`",
+    ):
+        assert part in said
+    assert "\x1b" not in said
+    asked = (True, f"POST /v0/groups/{GID}/resync", None)
+    assert asked not in fake.calls
+    assert fake.run("resync", GID, "--json").exit_code == 2  # it can't ask
+    assert fake.run("resync", GID, input="y\n").exit_code == 0
+    assert fake.calls.count(asked) == 1
+    # It isn't offered where it isn't possible: the runtime says why.
+    view = _back(fake, ways=["confirm", "leave"])
+    for key in ("answered_by", "changes"):
+        del view[key]
+    refused = ApiClientError(409, "resync_unsupported", "had already confirmed the group")
+    fake.routes[f"POST /v0/groups/{GID}/resync"] = refused
+    said = fake.run("resync", GID).output
+    assert "had already confirmed the group" in said
+    assert "another way back" not in said
+    # An owner's last way is a new group.
+    _back(fake, ways=["new_group"])
+    said = fake.run("resync", GID, input="n\n").stdout
+    assert "start a new group" in said
+    assert "agentconnect leave" not in said
+
+
+def test_resync_confirms_by_the_persons_word_only(fake: Fake) -> None:
+    def confirm(*args: str, input: str | None = None) -> Any:
+        return fake.run("resync", GID, "--confirm", *args, input=input)
+
+    # Codes first, by name.
+    _back(fake, to_account_for=[_missing(BOB, here=True, counts=True)])
+    refused = confirm("--yes")
+    assert refused.exit_code == 3
+    assert f"`agentconnect verify {GID} {BOB}`" in refused.stdout
+    # Whoever is gone is asked about by name, which --yes doesn't answer.
+    _back(fake, to_account_for=[_missing("ac:v0:eve")])
+    assert confirm("--yes").exit_code == 2
+    assert "Did ac:v0:eve tell you" in confirm(input="n\n").stdout
+    assert confirm("--left", BOB, "--left", "ac:v0:eve", "--yes").exit_code == 2
+    assert confirm(input="y\nn\n").exit_code == 3
+    assert fake.posts("/resync/confirm") == []
+    assert "What waited goes out now." in confirm(input="y\ny\n").stdout
+    out = fake.json("resync", GID, "--confirm", "--left", "ac:v0:eve", "--yes")
+    assert out == (0, {"group_id": GID, "status": "confirmed"})
+    assert conforms(out[1], SCHEMAS["resync"])
+    body = {"shown": "seen.1", "out": ["ac:v0:eve"]}
+    assert fake.posts("/resync/confirm") == [(True, body)] * 2
+    # Nobody's codes would say anything, or nothing is known of the return.
+    for left, why in (([_missing(BOB, here=True)], "whose codes"), ([], "can't be read")):
+        _back(fake, ways=["ask_again", "leave"], hint=None, to_account_for=left)
+        said = confirm("--yes").output
+        assert "you can't confirm this group" in said
+        assert why in said
+    # Somebody else's word was enough meanwhile.
+    fake.routes[f"GET /v0/groups/{GID}/resync"] = {"status": "confirmed"}
+    assert confirm().stdout == "The group is confirmed.\n"
+    assert fake.run("resync", GID, "--left", BOB).exit_code == 2
+    assert len(fake.posts("/resync/confirm")) == 2
+
+
+def test_removals_are_listed_and_taken_back(fake: Fake) -> None:
+    one = {"identity": BOB, "display_name": "Bob\x1b[2J", "mailbox_id": None, "instance_id": None}
+    other = {**one, "mailbox_id": "mb-1", "instance_id": "1" * 16}
+    fake.routes[f"GET /v0/groups/{GID}/removals"] = {"removals": [one, other]}
+    said = fake.run("removals", GID).stdout
+    assert "every device" in said
+    assert f"device {'1' * 16}, mailbox mb-1" in said
+    assert "\x1b" not in said
+    status, out = fake.json("removals", GID)
+    assert (status, len(out["removals"])) == (0, 2)
+    assert conforms(out, SCHEMAS["removals"])
+    fake.routes[f"GET /v0/groups/{GID}/removals"] = {"removals": []}
+    assert "No removal is noted." in fake.run("removals", GID).stdout
+
+    back = {"status": "withdrawn", "succession_waits": True}
+    fake.routes[f"POST /v0/groups/{GID}/removals/withdraw"] = back
+    assert fake.run("withdraw-removal", GID, BOB, input="n\n").exit_code == 3
+    assert fake.posts("/withdraw") == []
+    said = fake.run("withdraw-removal", GID, BOB, input="y\n").stdout
+    assert "that still goes on" in said
+    status, out = fake.json("withdraw-removal", GID, BOB, "--mailbox", "mb-1", "--yes")
+    assert conforms(out, SCHEMAS["withdraw-removal"])
+    assert (status, out["succession_waits"]) == (0, True)
+    sent = [body for _, body in fake.posts("/withdraw")]
+    assert sent == [{"identity": BOB}, {"identity": BOB, "mailbox_id": "mb-1"}]
+
+
 @pytest.mark.parametrize("code", ["not_leaving", "not_found"])
 def test_end_leave_shows_the_status_if_the_leave_is_over(fake: Fake, code: str) -> None:
     _leaving(fake)
@@ -1936,6 +2078,112 @@ def test_events_say_why_messages_wait_after_a_return(fake: Fake) -> None:
     assert "The removal goes first" in lines[2]
 
 
+def test_events_say_what_became_of_the_way_back(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "resync_requested", {"since": 0})
+    assert "asked the members for a way back" in lines[1]
+    data = {"since": 0, "owner": False, "reason": "no_answer", "members": []}
+    said = {}
+    for reason in ("no_answer", "given_up", "not_member", "old_member", "no_room", "other"):
+        lines, _ = shown_event(fake, "resync_unanswered", {**data, "reason": reason})
+        said[reason] = " ".join(lines[1:])
+    assert "It keeps asking" in said["no_answer"]
+    assert "has stopped asking" in said["given_up"]
+    # Out of the group already, by the relay: nobody has to remove it first.
+    assert "remove this device" not in said["not_member"]
+    assert "A new invite" in said["not_member"]
+    for reason in ("no_answer", "given_up", "old_member", "no_room", "other"):
+        assert "remove this device from the group" in said[reason]
+        asks = f"`agentconnect resync {GID}`" in said[reason]
+        assert asks == (reason in {"no_answer", "given_up"})
+    # Nobody but the owner's other devices can remove an owner's.
+    owner = {**data, "owner": True, "reason": "given_up"}
+    lines, _ = shown_event(fake, "resync_unanswered", owner)
+    assert "start a new group" in lines[3]
+    assert not any("admin" in line for line in lines)
+    old = {**data, "reason": "old_member", "members": ["ac:v0:bob", "ac:v0:\x1b[31m"]}
+    lines, _ = shown_event(fake, "resync_unanswered", old)
+    assert lines[2].strip().startswith("Ask them to update first: ac:v0:bob, ")
+    assert "\x1b" not in lines[2]
+    assert f"group succession present {GID}`" in lines[3]
+    lines, _ = shown_event(fake, "resync_unanswered", {**old, "owner": True})
+    assert not any("succession" in line for line in lines)
+    own = {**data, "reason": "not_possible", "members": ["ac:v0:me"]}
+    lines, _ = shown_event(fake, "resync_unanswered", own)
+    assert "another device of yours" in lines[2]
+
+
+def test_events_say_that_an_unfinished_join_needs_a_new_invite(fake: Fake) -> None:
+    data = {"code": "rejoined", "outcome": "unknown"}
+    lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "add"})
+    assert "once they are removed, send a new invite" in lines[-1]
+    lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "policy"})
+    assert "invite" not in " ".join(lines)
+
+
+def test_events_say_what_a_return_changed(fake: Fake) -> None:
+    ann, dan = (
+        {"identity": f"ac:v0:{name}", "display_name": name.title()} for name in ("ann", "dan")
+    )
+    changes: dict[str, Any] = {"owner_before": "ac:v0:ann", "joined": [], "gone": []}
+    data = {
+        "answered_by": ann,
+        "confirmed": True,
+        "owner_after": "ac:v0:ann",
+        "changes": changes,
+        "invites_closed": [],
+    }
+    lines = [line.strip() for line in shown_event(fake, "group_resynced", data)[0][1:]]
+    assert lines == [
+        "This device lost track of the group and is back in it. Ann (ac:v0:ann) let it in.",
+        "Nobody in it shows as verified any more: compare short codes again.",
+    ]
+    data = {
+        **data,
+        "confirmed": False,
+        "ways": ["wait", "confirm"],
+        "hint": "compare with ann",
+        "owner_after": "ac:v0:dan",
+        "changes": {
+            **changes,
+            "joined": [dan, dan],
+            "gone": [{"identity": "ac:v0:eve", "display_name": None}],
+            "devices": [ann],
+            "policy": ["admins", "\x1b[31m"],
+            "lost": ["invite"],
+        },
+        "invites_closed": [{"invite_id": "i1", "requests": 2}, {"invite_id": "i2", "requests": 0}],
+    }
+    said = " ".join(shown_event(fake, "group_resynced", data)[0][1:])
+    for part in (
+        "The owner is now ac:v0:dan. It was ac:v0:ann.",
+        "New in the group: Dan (ac:v0:dan).",
+        "Not in the group any more: ac:v0:eve.",
+        "a device that is new to this one: Ann (ac:v0:ann).",
+        "Changed in the group's policy: admins, ",
+        "may be lost, so look at it again: invite.",
+        "Nobody has confirmed yet",
+        "can confirm it by themselves",
+        "don't work any more: i1, i2.",
+        "ended 2 request(s)",
+        "`agentconnect invite create --group",
+    ):
+        assert part in said
+    assert "\x1b" not in said
+    said = " ".join(shown_event(fake, "group_resynced", {**data, "ways": ["confirm"]})[0])
+    assert "You can compare with ann." in said
+    # The same member once more: an owner's last way is a new group, and nobody whom
+    # the person was removing is one to ask.
+    data = {**data, "answered_again": True, "removing": [dan]}
+    lines, _ = shown_event(fake, "group_resynced", {**data, "ways": ["confirm", "leave"]})
+    said = " ".join(lines)
+    assert "It is the same member as before" in said
+    assert "for a new invite (not Dan (ac:v0:dan), whom you were removing)." in said
+    lines, _ = shown_event(fake, "group_resynced", {**data, "ways": ["new_group"]})
+    assert "If you don't trust that, start a new group." in " ".join(lines)
+    # From a runtime that says less.
+    assert len(shown_event(fake, "group_resynced", {"changes": None})[0]) > 1
+
+
 def test_events_say_that_a_connection_goes_on(fake: Fake) -> None:
     lines, _ = shown_event(fake, "auto_connection_resumed", {"held": False})
     assert "had not ended after all" in lines[1]
@@ -1946,16 +2194,23 @@ def test_events_name_the_ways_out_of_an_unconfirmed_group(fake: Fake) -> None:
     data = {"since": 0, "ways": ["wait", "confirm", "leave"], "hint": hint, "others_wait": False}
     lines, _ = shown_event(fake, "group_unconfirmed", data)
     assert "Nobody has confirmed yet" in lines[1]
-    assert [line.strip() for line in lines[2:]] == [f"You can {hint}.", "Or leave the group."]
+    assert [line.strip() for line in lines[2:]] == [
+        f"You can {hint}.",
+        f"`agentconnect resync {GID} --confirm` shows what to look at first.",
+        f"Or leave the group: `agentconnect leave {GID}`.",
+    ]
+    again = {**data, "ways": ["confirm", "ask_again", "leave"]}
+    lines, _ = shown_event(fake, "group_unconfirmed", again)
+    assert f"ask for another way back: `agentconnect resync {GID}`." in " ".join(lines)
     data = {**data, "ways": ["confirm", "new_group"], "others_wait": True}
     lines, _ = shown_event(fake, "group_unconfirmed", data)
     assert "it takes you" in lines[2]
-    assert "start a new group" in lines[4]
-    assert "may be waiting for you" in lines[5]
+    assert "start a new group" in lines[5]
+    assert "may be waiting for you" in lines[6]
     # Nobody is left whose codes would say anything.
     lines, _ = shown_event(fake, "group_unconfirmed", {**data, "ways": ["leave"], "hint": None})
     assert "Short codes don't help here" in lines[2]
-    assert [line.strip() for line in lines[3:4]] == ["Or leave the group."]
+    assert lines[3].strip() == f"Or leave the group: `agentconnect leave {GID}`."
     data = {**data, "ways": ["wait", "leave"], "hint": None}
     lines, _ = shown_event(fake, "group_unconfirmed", data)
     assert "can still confirm it by themselves" in lines[3]
@@ -2168,6 +2423,15 @@ def test_status_over_fake(fake: Fake) -> None:
     assert "device key   device:v0:key (this device's, public)" in fake.run("status").stdout
     assert "warning" not in fake.run("status").stdout
     assert fake.json("status")[1]["identity"] == ME
+    # What the relay lacks, and nothing that this version doesn't know.
+    status = fake.routes["GET /v0/status"]
+    lacks = {"url": "ws://r", "connected": True, "missing_features": ["other", "resync_request"]}
+    fake.routes["GET /v0/status"] = {**status, "relay": lacks}
+    out = fake.run("status").stdout
+    assert out.count("warning") == 1
+    assert "This relay doesn't support returning to a group yet. Ask its operator" in out
+    fake.routes["GET /v0/status"] = {**status, "relay": {**lacks, "missing_features": []}}
+    assert "warning" not in fake.run("status").stdout
     # Days offline (ADR-005 Decision 3): the warning is shown.
     fake.routes["GET /v0/status"] = {
         **fake.routes["GET /v0/status"],

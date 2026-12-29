@@ -325,6 +325,10 @@ impl InviteApiHost for Host<'_> {
         Ok(false)
     }
 
+    fn way_back(&self, _: &str) -> Result<agentconnect_runtime::resync::lost::WayBack, GroupError> {
+        Ok(agentconnect_runtime::resync::lost::WayBack::Off)
+    }
+
     fn add_invite(
         &self,
         i: &NewInvite<'_>,
@@ -636,6 +640,16 @@ fn invites_are_created_revoked_inspected_and_accepted_as_the_python_does() {
                 want["refused"][2] = "that is this host's device key: pin the replica's, which \
                                       `identity import` printed on its host"
                     .into();
+            }
+            // It says since what became of the group, and what helps there.
+            Some(m) if m.starts_with("the group is out of sync (") => {
+                let why = m.split(['(', ')']).nth(1).unwrap();
+                let why = if why == "None" { "unknown" } else { why };
+                let now = ended["refused"][2].as_str().unwrap();
+                let begins =
+                    format!("this device lost track of the group (out of sync: {why}), so ");
+                assert!(now.starts_with(&begins), "case {i}");
+                want["refused"][2] = now.into();
             }
             _ => {}
         }

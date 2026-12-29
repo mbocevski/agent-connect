@@ -20,6 +20,7 @@ use crate::groups::{GroupError, InviteRevokeHost, RELAY_RETRY, may_invite, may_r
 use crate::ledger::join_quota;
 use crate::pyjson::Json;
 use crate::relay::{RelayCode, RelayError};
+use crate::resync::lost::WayBack;
 use crate::send::BoxFuture;
 use crate::store::GroupRow;
 use crate::store::invites::{InviteRow, NewInvite};
@@ -130,6 +131,14 @@ pub trait InviteApiHost: InviteRevokeHost {
     ///
     /// The store's.
     fn is_unconfirmed(&self, group_id: &str) -> Result<bool, GroupError>;
+
+    /// How it stands with this instance's way back into the group that it lost
+    /// track of (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn way_back(&self, group_id: &str) -> Result<WayBack, GroupError>;
 
     /// Add an invite created now (`store.add_invite`), unless `allowed` refuses
     /// its group as it is stored in the same transaction, and whether that one
@@ -427,16 +436,17 @@ fn no_such_group() -> GroupError {
 /// another instance of its own, needs no permission (SPEC 9.2).
 fn takes_invites(
     group: &GroupRow,
-    unconfirmed: bool,
+    (unconfirmed, way_back): (bool, &WayBack),
     replica: bool,
     me: &str,
 ) -> Result<(), GroupError> {
     if group.out_of_sync {
         // Its commits can't land, so no one could join through it.
-        let reason = group.out_of_sync_reason.as_deref().unwrap_or("None");
+        let owner = group.policy["owner"] == me;
+        let reason = group.out_of_sync_reason.as_deref();
         return Err(refused(
             "out_of_sync",
-            format!("the group is out of sync ({reason}): start a new group"),
+            crate::resync::lost::refusal(&group.group_id, reason, owner, way_back),
         ));
     }
     if unconfirmed {
@@ -652,7 +662,8 @@ async fn create<H: InviteApiHost + ?Sized>(
     check_pinned_only(host, &group, new)?;
     let me = host.me();
     let unconfirmed = host.is_unconfirmed(&group.group_id)?;
-    takes_invites(&group, unconfirmed, new.replica, &me)?;
+    let way_back = host.way_back(&group.group_id)?;
+    takes_invites(&group, (unconfirmed, &way_back), new.replica, &me)?;
     check_reserve(host, new.max_uses)?;
     let invite = host.new_invite(new.ttl_secs)?;
     let members = host.member_count(&new.group_id)?;
@@ -715,7 +726,7 @@ async fn create<H: InviteApiHost + ?Sized>(
         let group = group.filter(|g| g.status == "active");
         takes_invites(
             group.ok_or_else(no_such_group)?,
-            unconfirmed,
+            (unconfirmed, &way_back),
             new.replica,
             &me,
         )

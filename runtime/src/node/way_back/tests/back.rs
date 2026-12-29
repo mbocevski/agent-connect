@@ -8,13 +8,18 @@ use agentconnect_core::{
 
 use super::*;
 use crate::journal::step;
+use crate::node::test_support::node_over;
 use crate::platform::Action;
+use crate::platform::{KeyStore, MemoryKeyStore};
 
 mod confirming;
 mod decided;
+mod doubt;
 mod heard;
 mod leaving;
 mod removing;
+mod steps;
+mod telling;
 mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time
@@ -27,8 +32,9 @@ struct Member {
 }
 
 struct Trip {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Memory,
+    keys: Arc<MemoryKeyStore>,
     clock: Arc<FakeClock>,
     incoming: Incoming,
     group: String,
@@ -80,7 +86,13 @@ fn trip() -> Trip {
     let (transport, incoming) =
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-    let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    let keys = Arc::new(MemoryKeyStore::new());
+    let (dir, node, fixture) = node_over(
+        Arc::clone(&clock),
+        timer,
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        Arc::new(transport),
+    );
     let (ann, cat) = (member(&clock, "ann"), member(&clock, "cat"));
     let mut group = ann.create_group("Trip", "Plan").unwrap();
     let (mut cats, _) = let_in(&ann, &mut group, &cat);
@@ -102,8 +114,9 @@ fn trip() -> Trip {
     node.transact(None, |t| crate::node::groups::refresh_view_in(t, &id))
         .unwrap();
     Trip {
-        _dir: dir,
+        dir,
         node,
+        keys,
         clock,
         incoming,
         group: id,

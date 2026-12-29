@@ -1111,6 +1111,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
         self.stored(|tx| store::membership::is_unconfirmed(tx, group_id))
     }
 
+    fn way_back(&self, group_id: &str) -> Result<crate::resync::lost::WayBack, GroupError> {
+        self.stored(|tx| self.committer.node.way_back(tx, group_id))
+    }
+
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
         let (epoch, text) = self.core(group_id, |_, g| Ok((g.epoch(), g.policy()?.to_json()?)))?;
         self.epoch.set(Some(epoch));
@@ -3763,6 +3767,7 @@ mod tests {
     #[tokio::test]
     async fn a_policy_builds_reads_come_from_the_core_and_the_store() {
         use crate::groups::PolicyHost as _;
+        use crate::resync::lost::WayBack;
         let (_dir, node, group, _peer) = connected().await;
         let committer = Committer::new(&node);
         node.transact(None, |t| {
@@ -3778,6 +3783,7 @@ mod tests {
             assert_eq!(row.group_id, group);
             assert!(reads.group("AAAAAAAAAAAAAAAAAAAAAA").unwrap().is_none());
             assert!(!reads.is_unconfirmed(&group).unwrap());
+            assert_eq!(reads.way_back(&group).unwrap(), WayBack::Off);
             let policy = reads.policy(&group).unwrap();
             let in_core = reads.core(&group, |_, g| g.policy()?.to_json()).unwrap();
             assert_eq!(policy, pyjson::loads(&in_core, crate::limits::MAX_DEPTH).unwrap());

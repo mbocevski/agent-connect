@@ -52,6 +52,8 @@ SPARSE = {
 
 # Fields that a route's answer got after the vectors were recorded.
 LATER = {"_status": {"device_key"}}
+# The same, in an object of the answer.
+LATER_WITHIN = {("_status", "relay"): {"missing_features"}}
 
 
 def test_every_answer_the_routes_recorded_has_its_declared_shape() -> None:
@@ -73,6 +75,11 @@ def test_every_answer_the_routes_recorded_has_its_declared_shape() -> None:
             later = LATER.get(route.handler, set())
             assert not later & body.keys(), (path.name, case["name"])
             shape = {k: v for k, v in route.response.items() if k not in later} if later else None
-            assert conforms(body, shape or route.response), (path.name, case["name"])
+            shape = dict(shape or route.response)
+            for (handler, name), new in LATER_WITHIN.items():
+                if handler == route.handler:
+                    assert not new & body[name].keys(), (path.name, case["name"])
+                    shape[name] = {k: v for k, v in shape[name].items() if k not in new}
+            assert conforms(body, shape), (path.name, case["name"])
             checked.add(route.handler)
     assert "_rule_preview" in checked

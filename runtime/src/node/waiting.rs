@@ -66,6 +66,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.tell_unconfirmed()?;
         let now = self.now_secs();
         let mut next = self.remind_unconfirmed(now)?;
+        next = next.into_iter().chain(self.look_at_asking(now)?).min();
         for change in self.waiting_changes()? {
             let due = change.since.saturating_add(WAITING_SECS);
             if due > now {

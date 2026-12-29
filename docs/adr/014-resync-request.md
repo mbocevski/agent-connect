@@ -880,11 +880,19 @@ neither among those that are kept nor among those that are dropped.
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_waits` | They own the group and `succession` is set: nobody can come back until they change something |
-| | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
+| | `resync_unanswered` | After 24 hours: no answer, with the other ways back. At once if the relay says that this instance isn't in the group any more, or if no request can be made. And after 30 days, when it [stops asking](#when-it-stops-asking) |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
 | Every other member's human | `member_resynced` | Whose instance came back, its role, who answered, and that it shows as not verified ([text](#what-member_resynced-says)) |
 | | `resync_repeated` | An instance came back 3 times in a day and asks again; it isn't answered |
 | The human of an instance that was replaced and didn't ask | `instance_replaced` | Someone else holds this instance's keys |
+
+#### When it stops asking
+
+After 30 days the instance makes no more requests, and what waited for the way back
+fails. Only the time in which the runtime runs counts, so a device that was off for
+a month still asks. The count outlasts a restart, and nothing that the relay says
+begins it again: otherwise a relay could keep an agent waiting for good. Only its
+human can have it ask again, or a new invite brings it back.
 
 #### What `member_resynced` says
 
@@ -918,8 +926,51 @@ cleaned, as in every notice.
 `instance_replaced` is raised when an instance merges a commit that replaces
 its own leaf with a KeyPackage it didn't make.
 
-`agentconnect resync <group>` asks at once, and `agentconnect resync <group>
---confirm` confirms the group. Both need the human token.
+`agentconnect resync <group>` asks at once, also after it had stopped, and
+`agentconnect resync <group> --confirm` confirms the group. Both need the human
+token. In a group that isn't confirmed, the first shows what changed and then asks
+for another way back, if the human thinks that it is a false copy. If the same
+member answers again, they are told.
+
+While the instance is out of step with an unconfirmed group, because the human asked
+again or because it fell out once more, nothing confirms that group. Otherwise the
+members of a false copy could confirm it after the human had decided against it, and
+the answer from the real group would be refused.
+
+If no request can be made, the instance stays in the group that it has. A relay can
+bring that about: it leaves a commit of the instance without an answer, or doesn't
+name the feature. So it is kept with the return that the human asked, before the
+request is tried. From then on neither beacons nor an anchor confirm the group, only
+the human, who has to account for the members as if nobody had been heard.
+
+**The doubt stays until the human confirms the group, leaves it or joins anew.** Until
+then nothing else confirms it, whatever became of the request:
+
+| What happens | The doubt |
+|---|---|
+| The human asks for another way back while the group isn't confirmed; the request goes out or is refused | Begins |
+| Beacons are heard, or the anchor is fresh | Stays |
+| Short codes match | Stays until the human confirms the group with them |
+| The instance is let in again, by whomever, or that can't be recorded | Stays. Nothing else comes along: who was heard and whose codes matched say nothing for the group after it |
+| It is let in again as one of two, and nothing changed | Stays, though such a pair needs nobody else otherwise |
+| The instance falls out of step again, nobody answers for 30 days, or it restarts | Stays |
+| The human confirms the group, leaves it, or joins it by an invite; or the instance is removed | Ends |
+| The human asks again in a confirmed group that the instance only fell out of | None begins |
+
+The instance can't tell whether the next answer leads into the real group or once
+more into a false copy, whose members would confirm it. So it stays the human's.
+
+The core and the store keep their records separately, and two cases follow from that:
+
+- The core has confirmed the group, and the store lost that. It is finished at the next
+  chance, but not once the human has asked for another way back. None is possible then,
+  since the core has dropped its old keys. So asking is refused, nothing that waits is
+  sent, and the group waits for the human. They leave, or confirm it on their word
+  alone, since nobody can say any more who is missing. If the instance falls out of step
+  after that, it doesn't ask by itself: only a member of that group could answer.
+- What was kept of the return can't be read. The group counts as doubted, and the human
+  can't confirm it, because nobody knows which beacons were from before the return. They
+  ask for another way back, or leave.
 
 ## Someone with a copy of the instance's key
 

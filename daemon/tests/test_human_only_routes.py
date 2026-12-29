@@ -64,6 +64,7 @@ HUMAN = {
     "POST /v0/groups/{gid}/removals/withdraw",
     # Only people can tell a false copy of the group from the real one.
     "GET /v0/groups/{gid}/resync",
+    "POST /v0/groups/{gid}/resync",
     "POST /v0/groups/{gid}/resync/confirm",
     "POST /v0/groups/{gid}/safety",
     "PUT /v0/groups/{gid}/adapters",

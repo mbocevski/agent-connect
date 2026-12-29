@@ -13,23 +13,24 @@
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
+use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::group::Group;
 use agentconnect_core::{Client, SqliteStore};
 use serde_json::Value;
 
 use super::Node;
-use super::inbound::stopped;
 use super::tx::InTx;
 use crate::after_commit;
 use crate::inbound::Failure;
 use crate::json_object;
-use crate::platform::{StorageError, Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::relay::Feature;
+use crate::resync::lost::WayBack;
 use crate::resync::{self, LIFETIME_SECS, Step};
 use crate::send::Stop;
 use crate::store::resyncs::{self, Live};
-use crate::store::{GroupRow, groups, outbox};
+use crate::store::{GroupRow, asking, groups, membership, outbox};
 
 /// How long until a commit that may be under way is looked at again.
 const COMMIT_SECS: i64 = 60;
@@ -58,6 +59,16 @@ enum Sent {
     NotNow,
 }
 
+/// Why no request can be made.
+enum Unable {
+    /// The core refused.
+    Core(CoreError),
+    /// The core has confirmed the group, and with that dropped what a way back
+    /// needs; the store lost that, and the human doubts the group. Only whoever
+    /// is in it could answer.
+    Settled,
+}
+
 /// The codes of [`Sent::NoMember`].
 const NO_MEMBER: [&str; 2] = ["not_member", "unknown_group"];
 
@@ -80,15 +91,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Whether this instance may still come back into `group_id`, which it is
     /// out of sync with: a request can be answered, or one will be made. Its
     /// messages wait for that. While the store can't say, they do too. Not once
-    /// the last try showed that nobody will answer.
+    /// the last try showed that nobody will answer, or it has given up.
     pub(super) fn may_return(&self, group_id: &str) -> bool {
         if super::lock(&self.unanswerable).contains(group_id) {
             return false;
         }
         let now = self.now_secs();
-        let live = self.tx(|tx| resyncs::live_groups(tx, now));
-        live.map_or(true, |live| live.iter().any(|g| g == group_id))
-            || self.link.supports(Feature::ResyncRequest) && self.keeps_a_way_back()
+        // Whether it has given up, and if not, whether a request is out.
+        let asked = self.tx(|tx| {
+            let over = asking::get(tx, group_id)?.is_some_and(|a| a.over);
+            let live = resyncs::live_groups(tx, now)?.iter().any(|g| g == group_id);
+            Ok((!over).then_some(live))
+        });
+        let Some(live) = asked.unwrap_or(Some(true)) else {
+            return false;
+        };
+        live || self.link.supports(Feature::ResyncRequest) && self.keeps_a_way_back()
     }
 
     /// Nobody will answer for `group_id`, as far as this node can tell: the
@@ -244,6 +262,78 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok((due, held_up))
     }
 
+    /// How it stands with the way back into `group_id`, for whom wants to change
+    /// that group from here.
+    pub(super) fn way_back(&self, tx: &dyn Tx, group_id: &str) -> Result<WayBack, StorageError> {
+        if !self.keeps_a_way_back() {
+            return Ok(WayBack::Off);
+        }
+        let asked = asking::get(tx, group_id)?;
+        if let Some(asked) = &asked {
+            if asked.over {
+                return Ok(WayBack::Over);
+            }
+            if let Some((why, who)) = &asked.unable {
+                return Ok(WayBack::Unable(why.clone(), who.clone()));
+            }
+        }
+        Ok(match asked {
+            _ if !self.missing_features().is_empty() => WayBack::OldRelay,
+            Some(asked) if asked.told.contains(told::REQUESTED) => WayBack::Asking(asked.ran),
+            _ => WayBack::Soon,
+        })
+    }
+
+    /// The human wants this instance to ask for a way back into `group_id` now, as
+    /// if it hadn't yet: the days it goes on for begin again. How it stands then;
+    /// `None` if a commit of this instance is on its way, which has to end first.
+    ///
+    /// The request is made at once, unless the relay is known to take none, so that
+    /// the caller can drop it all in the same transaction if none is possible.
+    ///
+    /// # Errors
+    ///
+    /// The store's or the core's.
+    pub(super) fn ask_again(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+    ) -> Result<Option<WayBack>, Failure> {
+        let now = self.now_secs();
+        t.stored(|tx| {
+            asking::forget(tx, group_id)?;
+            if let Some(mut kept) = resyncs::get(tx, group_id)? {
+                // The live one goes out again, if it can still be answered.
+                kept.asked.sent_at = None;
+                resyncs::put(tx, group_id, &kept)?;
+            }
+            asking::begin(tx, group_id, now).map(drop)
+        })?;
+        self.wake_asking(group_id);
+        if self.missing_features().is_empty() {
+            if t.stored(|tx| Ok(outbox::groups_with_a_commit(tx)?.contains(group_id)))? {
+                return Ok(None);
+            }
+            let (_, unable) = t.stored(|tx| self.due(tx, group_id, false))?;
+            self.wake_changes();
+            if let Some(why) = unable {
+                self.cannot_ask(t, group_id, why)?;
+            }
+        }
+        t.stored(|tx| self.way_back(tx, group_id)).map(Some)
+    }
+
+    /// What the connected relay lacks of what this node uses, by the names of
+    /// SPEC §8.2, for the human: they can ask its operator to update it. Not
+    /// [`Feature::Ping`], as the node does without it over an older relay.
+    pub(super) fn missing_features(&self) -> Vec<&'static str> {
+        let feature = Feature::ResyncRequest;
+        // In this order: a connection that ends meanwhile lacks nothing.
+        let lacks = !self.link.supports(feature) && self.link.connected();
+        let missing = (lacks && self.keeps_a_way_back()).then(|| feature.name());
+        missing.into_iter().collect()
+    }
+
     fn keeps_a_way_back(&self) -> bool {
         self.databases().is_some_and(|databases| {
             let client = databases.client().lock();
@@ -260,7 +350,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Found::Wait(at) => return Ok(Some(at)),
             Found::Send(live) => live,
         };
-        match self.send_ask(group_id, &live).await {
+        let sent = self.send_ask(group_id, &live).await;
+        match sent {
             Sent::NotNow => return Ok(None),
             Sent::Refused => {}
             Sent::Taken => {
@@ -270,16 +361,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Sent::NoMember => self.give_up_waiting(group_id),
         }
         let now = self.now_secs();
-        self.tx(|tx| {
-            let Some(mut kept) = resyncs::get(tx, group_id)? else {
-                return Ok(());
-            };
-            // Another request may have taken its place meanwhile.
-            if kept.live.as_ref() == Some(&live) {
-                kept.asked.sent_at = Some(now);
-                resyncs::put(tx, group_id, &kept)?;
+        self.transact(None, |t| {
+            let still = t.stored(|tx| {
+                let Some(mut kept) = resyncs::get(tx, group_id)? else {
+                    return Ok(false);
+                };
+                // Another request may have taken its place meanwhile.
+                if kept.live.as_ref() == Some(&live) {
+                    kept.asked.sent_at = Some(now);
+                    resyncs::put(tx, group_id, &kept)?;
+                }
+                Ok(true)
+            })?;
+            match sent {
+                Sent::Taken if still => told::requested(t, group_id),
+                Sent::NoMember if still => told::unanswered(t, group_id, "not_member", &[]),
+                _ => Ok(()),
             }
-            Ok(())
         })?;
         match self.look(group_id, false)? {
             Found::Wait(at) => Ok(Some(at)),
@@ -289,52 +387,115 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// What is due for the group, a new request made and recorded if one is.
     fn look(&self, group_id: &str, connecting: bool) -> Result<Found, Failure> {
+        let (found, unable) = self.tx(|tx| self.due(tx, group_id, connecting))?;
+        self.wake_changes();
+        if let Some(why) = unable {
+            self.transact(None, |t| self.cannot_ask(t, group_id, why))?;
+        }
+        Ok(found)
+    }
+
+    /// [`Self::look`] in the caller's transaction, and why no request could be made.
+    fn due(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        connecting: bool,
+    ) -> Result<(Found, Option<Unable>), StorageError> {
         let now = self.now_secs();
-        let databases = self.databases().ok_or_else(stopped)?;
-        self.tx(|tx| {
-            if !groups::get(tx, group_id)?.is_some_and(|g| fell_out(&g)) {
-                // It ended since it was listed, or is in step again.
-                return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
+        let wait = |at: i64| Ok((Found::Wait(at), None));
+        if !groups::get(tx, group_id)?.is_some_and(|g| fell_out(&g)) {
+            // It ended since it was listed, or is in step again.
+            return wait(now.saturating_add(UNABLE_SECS));
+        }
+        if asking::begin(tx, group_id, now)?.over {
+            return wait(now.saturating_add(UNABLE_SECS));
+        }
+        if self.is_settled(tx, group_id)? {
+            return Ok((
+                Found::Wait(now.saturating_add(UNABLE_SECS)),
+                Some(Unable::Settled),
+            ));
+        }
+        let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
+        // One that can't be answered any more isn't sent again.
+        let live = kept.live.clone().filter(|l| l.expires_at > now);
+        let early = match (resync::next(&kept.asked, now, connecting), live) {
+            (Step::Wait(at), _) => return wait(at),
+            (Step::Send, Some(live)) => return Ok((Found::Send(live), None)),
+            (Step::Send, None) => false,
+            (Step::Make { early }, _) => early,
+        };
+        if outbox::groups_with_a_commit(tx)?.contains(group_id) {
+            // Its answer may still be under way: it ends first.
+            return wait(now.saturating_add(COMMIT_SECS));
+        }
+        let made = {
+            let databases = self
+                .databases()
+                .ok_or_else(|| StorageError::Backend("stopped".into()))?;
+            let client = databases
+                .client()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            make(&client, group_id)
+        };
+        let live = match made {
+            Ok(live) => live,
+            Err(CoreError::Storage(_)) => {
+                return Err(StorageError::Backend("no request could be made".into()));
             }
-            let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
-            // One that can't be answered any more isn't sent again.
-            let live = kept.live.clone().filter(|l| l.expires_at > now);
-            let early = match (resync::next(&kept.asked, now, connecting), live) {
-                (Step::Wait(at), _) => return Ok(Found::Wait(at)),
-                (Step::Send, Some(live)) => return Ok(Found::Send(live)),
-                (Step::Send, None) => false,
-                (Step::Make { early }, _) => early,
-            };
-            if outbox::groups_with_a_commit(tx)?.contains(group_id) {
-                // Its answer may still be under way: it ends first.
-                return Ok(Found::Wait(now.saturating_add(COMMIT_SECS)));
+            Err(why) => {
+                // A member that can't take one back, or a group that this
+                // instance isn't in: later, when that may have changed.
+                let at = now.saturating_add(UNABLE_SECS);
+                return Ok((Found::Wait(at), Some(Unable::Core(why))));
             }
-            let made = {
-                let client = databases
-                    .client()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                make(&client, group_id)
-            };
-            let live = match made {
-                Ok(live) => live,
-                Err(agentconnect_core::Error::Storage(_)) => {
-                    return Err(StorageError::Backend("no request could be made".into()));
-                }
-                Err(why) => {
-                    // A member that can't take one back, or a group that this
-                    // instance isn't in: later, when that may have changed.
-                    let (group, why) = (crate::log::hid_str(Some(group_id)), why.kind().as_str());
-                    tracing::info!(%group, error = why, "resync_not_possible");
-                    self.give_up_waiting(group_id);
-                    return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
-                }
-            };
-            kept.asked.note_made(now, early);
-            kept.live = Some(live.clone());
-            resyncs::put(tx, group_id, &kept)?;
-            Ok(Found::Send(live))
-        })
+        };
+        kept.asked.note_made(now, early);
+        kept.live = Some(live.clone());
+        resyncs::put(tx, group_id, &kept)?;
+        Ok((Found::Send(live), None))
+    }
+
+    /// Whether the human doubts the group, and the core has confirmed it
+    /// ([`Unable::Settled`]).
+    fn is_settled(&self, tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+        if !membership::unconfirmed(tx, group_id)?.is_some_and(|kept| kept.doubted) {
+            return Ok(false);
+        }
+        let failed = || StorageError::Backend("the group can't be read".into());
+        let gid = b64_decode(group_id, "group_id").map_err(|_| failed())?;
+        let databases = self.databases().ok_or_else(failed)?;
+        let client = (databases.client().lock()).unwrap_or_else(PoisonError::into_inner);
+        let Some(group) = client.load_group(&gid).map_err(|_| failed())? else {
+            return Ok(false);
+        };
+        let open = group.unconfirmed(&client).map_err(|_| failed())?;
+        Ok(open.is_none())
+    }
+
+    /// No request can be made, for `why`: the human hears it, and what waited for
+    /// the way back fails.
+    fn cannot_ask(&self, t: &InTx<'_, T, M>, group_id: &str, why: Unable) -> Result<(), Failure> {
+        let group = crate::log::hid_str(Some(group_id));
+        let error = match &why {
+            Unable::Core(why) => why.kind().as_str(),
+            Unable::Settled => "settled",
+        };
+        tracing::info!(%group, error, "resync_not_possible");
+        self.give_up_waiting(group_id);
+        let (reason, who) = match why {
+            // Its own leaf may be why, which it can't change from here: no
+            // member's update helps then.
+            Unable::Core(CoreError::ResyncUnsupported(who)) if who.contains(&self.me()) => {
+                ("not_possible", vec![self.me()])
+            }
+            Unable::Core(CoreError::ResyncUnsupported(who)) => ("old_member", who),
+            Unable::Core(CoreError::NotPermitted(_)) => ("no_room", Vec::new()),
+            _ => ("not_possible", Vec::new()),
+        };
+        told::unanswered(t, group_id, reason, &who)
     }
 
     /// Send the request under a new `msg_id`, and what the relay says of it.
@@ -388,16 +549,12 @@ pub(super) fn replaced_in<T: Transport + 'static, M: Timer + 'static>(
 /// pending goes first; the core keeps that one's key.
 fn make(client: &Client<SqliteStore>, group_id: &str) -> agentconnect_core::Result<Live> {
     let gid = b64_decode(group_id, "group_id")?;
-    let mut group: Group = client
-        .load_group(&gid)?
-        .ok_or(agentconnect_core::Error::NotMember)?;
+    let mut group: Group = client.load_group(&gid)?.ok_or(CoreError::NotMember)?;
     if group.has_pending_commit() {
         group.discard_pending_commit(client)?;
     }
     let out = group.request_resync(client, LIFETIME_SECS)?;
-    let number = |n: u64| {
-        i64::try_from(n).map_err(|_| agentconnect_core::Error::Internal("request out of range"))
-    };
+    let number = |n: u64| i64::try_from(n).map_err(|_| CoreError::Internal("request out of range"));
     Ok(Live {
         epoch: number(out.epoch)?,
         ct: out.ct,
@@ -409,6 +566,7 @@ fn make(client: &Client<SqliteStore>, group_id: &str) -> agentconnect_core::Resu
 pub(super) mod by_word;
 pub(super) mod confirm;
 pub(super) mod removal;
+pub(super) mod told;
 mod welcome;
 pub(super) use welcome::heard_before_return;
 

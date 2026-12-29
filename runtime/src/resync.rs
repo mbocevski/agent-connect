@@ -12,6 +12,7 @@
 //! back. Waiting for it could take years, so what it holds up is due.
 
 pub mod confirm;
+pub mod lost;
 pub mod ways;
 
 use crate::capabilities::CAPABILITIES;
@@ -99,6 +100,13 @@ pub fn is_beacon(row: &OutboxRow) -> bool {
 pub fn commit_goes_unconfirmed(intent: &Json) -> bool {
     intent.get("type") == Some(&Json::String("update".into()))
 }
+
+/// For how long the runtime has to have been running until the human is told that
+/// nobody answered.
+pub const UNANSWERED_SECS: i64 = DAY_SECS;
+
+/// And until it stops asking, and what waited for the way back fails.
+pub const GIVE_UP_SECS: i64 = 30 * DAY_SECS;
 
 /// What was asked for one group so far, in unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

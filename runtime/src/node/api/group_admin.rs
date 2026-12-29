@@ -366,7 +366,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             },
             || groups::owner_must_transfer(host, group_id),
             || groups::leaving(host, group_id),
-        )?;
+        )
+        .map_err(|e| lost_owner(host, group_id, e))?;
         let status = match plan {
             LeavePlan::Gone => {
                 let confirmed = json_object! {"confirmed": !unconfirmed};
@@ -413,6 +414,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
         waiting(t, group_id, json_object! {"status": status})
     }
+}
+
+/// The refusal `e` of a leave, for an owner's last instance that lost track of
+/// the group: it can't hand ownership over before it is back.
+fn lost_owner<T: Transport + 'static, M: Timer + 'static>(
+    host: &GroupsHost<'_, '_, T, M>,
+    group_id: &str,
+    e: GroupError,
+) -> GroupError {
+    let GroupError::Refused(refusal) = &e else {
+        return e;
+    };
+    let group = groups::PolicyHost::group(host, group_id);
+    if refusal.code != "forbidden" || !matches!(group, Ok(Some(g)) if g.out_of_sync) {
+        return e;
+    }
+    let way = groups::PolicyHost::way_back(host, group_id);
+    let way = way.unwrap_or(crate::resync::lost::WayBack::Off);
+    let message = format!(
+        "{}. This device lost track of the group, so that is possible once it is back: {}",
+        refusal.message.trim_end_matches('.'),
+        way.says(group_id, true)
+    );
+    ApiError::new(refusal.status, &refusal.code, message).into()
 }
 
 fn end_leave_on<T: Transport + 'static, M: Timer + 'static>(

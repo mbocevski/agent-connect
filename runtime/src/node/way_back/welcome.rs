@@ -181,11 +181,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // the new one.
             let key = envelope::journal_key(sender, msg_id);
             let replaced = joiner.replaced_by_join(gid, &key)?;
-            let unconfirmed = Unconfirmed {
-                since: now,
-                older: BTreeSet::from_iter(joiner.opened_before_join(gid, &key, true)?),
-                ..Unconfirmed::default()
-            };
+            let older = joiner.opened_before_join(gid, &key, true)?;
+            let before = t.stored(|tx| membership::unconfirmed(tx, group_id))?;
+            let unconfirmed = Unconfirmed::returned(before, now, older);
+            let closing = t.stored(|tx| super::told::open_invites(tx, group_id))?;
             t.stored(|tx| {
                 for (sender, id) in &replaced {
                     inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
@@ -224,8 +223,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if !join.leave_again(group_id)? {
                 renew_key(t, group_id)?;
             }
+            let view = super::confirm::unsettled(t, group_id, &BTreeSet::new())?;
             // A pair needs nobody else.
             super::confirm::settle(t, group_id)?;
+            super::told::returned(
+                t,
+                group_id,
+                view.as_ref(),
+                &closing,
+                unconfirmed.distrusted.as_deref(),
+            )?;
             t.failpoints("welcome")
         })
     }

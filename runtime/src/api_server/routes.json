@@ -3,7 +3,7 @@
     "method": "GET",
     "path": "/v0/status",
     "handler": "_status",
-    "summary": "Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in) or one that is gone. Its `outbox_queued` has a relay request (`group.create`, say) only if the group it is for is one the agent sees, or if it is a first join or a knock; so the use of an invite that is forgotten already is missing from it. `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync. `inbox_pending` counts what waits to be handed to the agent, technical notices such as `control.capabilities` included, not only messages. `mcp_queue_unread` is there only while messages wait in the MCP queue and this runtime doesn't serve it: an MCP session left them, and only another one can read them ([adapters/mcp.md](adapters/mcp.md#messages-a-session-left)). `databases_unusable`, only there if there is one, names each of the runtime's databases that has failed and that nothing could be written to since, with what is wrong and what helps; if the runtime's own database can't be read at all, the call answers `503 database_unusable` instead. `clock_warning`, with the human token only, is there while this computer's clock and the relay's differ by more than 5 minutes ([safety.md](safety.md#when-the-clock-is-wrong)).",
+    "summary": "Daemon status: identity, relay connection, queue sizes. `relay.missing_features` names what the connected relay lacks of what this instance uses (SPEC 8.2), and is empty while it isn't connected: `resync_request` means that an instance that fell out of sync can't ask for a way back over this relay, until its operator updates it. This version doesn't ask for one yet, so the list is always empty. `unconfirmed` lists the groups that this instance came back to by itself and that nobody has confirmed yet, if there are any: what it sends there waits. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in) or one that is gone. Its `outbox_queued` has a relay request (`group.create`, say) only if the group it is for is one the agent sees, or if it is a first join or a knock; so the use of an invite that is forgotten already is missing from it. `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync. `inbox_pending` counts what waits to be handed to the agent, technical notices such as `control.capabilities` included, not only messages. `mcp_queue_unread` is there only while messages wait in the MCP queue and this runtime doesn't serve it: an MCP session left them, and only another one can read them ([adapters/mcp.md](adapters/mcp.md#messages-a-session-left)). `databases_unusable`, only there if there is one, names each of the runtime's databases that has failed and that nothing could be written to since, with what is wrong and what helps; if the runtime's own database can't be read at all, the call answers `503 database_unusable` instead. `clock_warning`, with the human token only, is there while this computer's clock and the relay's differ by more than 5 minutes ([safety.md](safety.md#when-the-clock-is-wrong)).",
     "request": null,
     "response": {
       "identity": "str",
@@ -13,7 +13,10 @@
       "mailbox_id": "str",
       "relay": {
         "url": "str",
-        "connected": "bool"
+        "connected": "bool",
+        "missing_features": [
+          "str"
+        ]
       },
       "keystore": "str",
       "groups": "int",
@@ -32,6 +35,9 @@
           "$opt": "str"
         }
       },
+      "unconfirmed?": [
+        "str"
+      ],
       "mcp_queue_unread?": "int",
       "databases_unusable?": [
         {
@@ -1178,7 +1184,7 @@
     "method": "GET",
     "path": "/v0/groups/{gid}/resync",
     "handler": "_resync",
-    "summary": "Whether the group is confirmed since this instance came back to it by itself (ADR-014). `status` is `confirmed`, also for a group that it never came back to, or `unconfirmed`. Then the rest is there. `answered_by` let this instance back in, `heard` spoke for the group since, and `needed` is how many identities have to. `ways` names what you can do in this group: `wait` (only if the members who are there can still confirm it by themselves), `confirm` it yourself, `leave`, or, if you own it, start a `new_group`. `hint` says how you confirm it, and is `null` if you can't. `to_account_for` is whom you have to account for before you can confirm it yourself: compare short codes with each (`in_group`), or ask them outside the group whether they left it. `codes_count` is false for one whose codes say nothing, because you were removing the devices they have here or one that let them in. If one of `any_of` has the same code as you, that is enough. `removing` is whom you were removing: that goes on after the confirmation. `changes` compares the group with the one that was last confirmed: who `joined` and is `gone`, new `devices` of those who were there, the `policy` settings that differ, and `lost`, those that differ from what this instance itself had set last. `shown` stands for what you see here and goes back with the confirmation.",
+    "summary": "Whether the group is confirmed since this instance came back to it by itself (ADR-014). `status` is `confirmed`, also for a group that it never came back to, or `unconfirmed`. Then the rest is there. `answered_by` let this instance back in, `heard` spoke for the group since, and `needed` is how many identities have to. `ways` names what you can do in this group: `wait` (only if the members who are there can still confirm it by themselves), `confirm` it yourself, `ask_again` for another way back if you think that it isn't the real group, `leave`, or, if you own it, start a `new_group`. `hint` says how you confirm it, and is `null` if you can't. Once you asked for another way back, only you can confirm the group, also after the next return. `answered_by`, `needed` and `changes` are missing if this instance had already confirmed the group when you asked: then it can't ask, and nobody can say who is missing. `to_account_for` is whom you have to account for before you can confirm it yourself: compare short codes with each (`in_group`), or ask them outside the group whether they left it. `codes_count` is false for one whose codes say nothing, because you were removing the devices they have here or one that let them in. If one of `any_of` has the same code as you, that is enough. `removing` is whom you were removing: that goes on after the confirmation. `changes` compares the group with the one that was last confirmed: who `joined` and is `gone`, new `devices` of those who were there, the `policy` settings that differ, and `lost`, those that differ from what this instance itself had set last. `shown` stands for what you see here and goes back with the confirmation.",
     "request": null,
     "response": {
       "status": "str",
@@ -1265,6 +1271,20 @@
           "str"
         ]
       }
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/resync",
+    "handler": "_ask_resync",
+    "summary": "Ask the group for a way back now (ADR-014). An instance that lost track of a group asks by itself, for 30 days; this asks again, and the days begin anew. Also in a group that it came back to and that isn't confirmed yet, if you think that it is a false copy: `resync_requested` says that it is asked, and whoever answers lets it in again. From then on nobody but you can confirm the group, whatever becomes of the request. `status` is `asking`; if `connected` is false, the request goes out once the relay is connected. This version asks for no way back, so it answers `409 resync_unsupported`.",
+    "request": null,
+    "response": {
+      "status": "str",
+      "connected": "bool"
     },
     "query": "",
     "human": true,

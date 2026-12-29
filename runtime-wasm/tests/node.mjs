@@ -190,7 +190,8 @@ try {
   ]) {
     assert.ok(humans.some((r) => r.path === path), `${path} isn't the human's`);
   }
-  for (const [method, path] of [["GET", "/v0/groups/g/resync"], ["POST", "/v0/groups/g/resync/confirm"]]) {
+  const closed = [["GET", "/v0/groups/g/resync"], ["POST", "/v0/groups/g/resync"], ["POST", "/v0/groups/g/resync/confirm"]];
+  for (const [method, path] of closed) {
     const said = await bob.human(method, path);
     assert.deepEqual([said.http, said.code], [403, "human_only"], `human: ${method} ${path}`);
   }

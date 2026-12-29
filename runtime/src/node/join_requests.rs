@@ -50,6 +50,7 @@ use crate::joins::record::{self, Capped, RecordHost, Recorded, Req};
 use crate::ledger::{self as replay, Ledger};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
+use crate::resync::lost::WayBack;
 use crate::rules::connections;
 use crate::send::BoxFuture;
 use crate::store::invites::{self, InviteRow, NewApproval};
@@ -473,7 +474,7 @@ pub(super) struct TxJoins<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
 }
 
 impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> TxJoins<'b, 'a, T, M> {
-    fn new(t: &'b InTx<'a, T, M>) -> Self {
+    pub(super) fn new(t: &'b InTx<'a, T, M>) -> Self {
         Self {
             t,
             seam: Cell::new(None),
@@ -506,6 +507,10 @@ impl<T: Transport + 'static, M: Timer + 'static> ApproveHost for TxJoins<'_, '_,
     /// found the separate-OS-user mode.
     fn rules_active(&self) -> bool {
         self.t.node.isolation().rules_active
+    }
+
+    fn way_back(&self, tx: &dyn Tx, group_id: &str) -> Result<WayBack, StorageError> {
+        self.t.node.way_back(tx, group_id)
     }
 
     fn room(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, GroupError> {

@@ -164,6 +164,7 @@ EFFECTS = {
     "POST /v0/groups/{gid}/sas/runs/{run}/devices",
     "POST /v0/groups/{gid}/members/{identity}/remove",
     "POST /v0/groups/{gid}/removals/withdraw",
+    "POST /v0/groups/{gid}/resync",
     "POST /v0/groups/{gid}/resync/confirm",
     "POST /v0/groups/{gid}/members/{identity}/role",
     "POST /v0/groups/{gid}/members/{identity}/sas",
