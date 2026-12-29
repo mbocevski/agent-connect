@@ -2040,7 +2040,7 @@ fn the_steps_of_a_group_keep_their_order(reads: Pages, enough: usize) -> usize {
 shared_out!(the_steps_of_a_group_keep_their_order: a b c d; one_is_needed);
 
 /// More than the replay has.
-const READS: usize = 80;
+const READS: usize = 90;
 
 /// The replay has fewer reads than are tried there: a later one fails nothing.
 #[test]
