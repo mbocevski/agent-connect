@@ -209,6 +209,17 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         # Read, and kept after all.
         await page.click("#delete")
         await expect(page.locator("#lost")).to_contain_text("0 groups", timeout=SOON)
+        # Asked again, the button that deletes is gone at once, and there is one
+        # answer at a time: neither the text nor what the button deletes changes
+        # under a press that has begun.
+        again = """() => {
+          const [ask, sure] = ["delete", "sure"].map((id) => document.getElementById(id));
+          ask.click();
+          return [sure.hidden, ask.disabled];
+        }"""
+        assert await page.evaluate(again) == [True, True]
+        await expect(page.locator("#lost")).to_contain_text("0 groups", timeout=SOON)
+        await expect(page.locator("#delete")).to_be_enabled()
         await page.click("#delete-no")
         await expect(page.locator("#lost")).to_be_hidden()
         await expect(state).to_contain_text("Connected.", timeout=SOON)

@@ -404,10 +404,21 @@ onClick("read-send", async () => {
 // loaded anew, and the next account finds nothing of this one.
 let deleting = false;
 onClick("delete", async () => {
-  const deletion = await person.deleteMember();
-  say("lost", deletion.text);
-  show("sure");
-  $("delete-yes").onclick = () => act(() => remove(deletion));
+  // One at a time, and the button that deletes is away until the next text is there:
+  // what the person read must not change under a press that has begun.
+  show("sure", false);
+  $("delete").disabled = true;
+  const asked = person;
+  try {
+    const deletion = await asked.deleteMember();
+    // Another member was opened meanwhile.
+    if (asked !== person) return;
+    say("lost", deletion.text);
+    $("delete-yes").onclick = () => act(() => remove(deletion));
+    show("sure");
+  } finally {
+    $("delete").disabled = false;
+  }
 });
 onClick("delete-no", () => show("sure", false));
 async function remove(deletion) {
