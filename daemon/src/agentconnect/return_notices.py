@@ -42,6 +42,10 @@ def _asking(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
                 "If one of them owns the group, they then also have to run "
                 f"`agentconnect group succession present {group}`."
             )
+    if reason == "not_possible" and members:
+        lines.append(
+            "If another device of yours runs an older version, update that first: it may be why."
+        )
     if reason in {"no_answer", "given_up"}:
         group = clean(event.get("group_id"))
         lines.append(f"To ask the members again now: `agentconnect resync {group}`.")

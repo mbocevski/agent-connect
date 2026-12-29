@@ -79,6 +79,10 @@ impl WayBack {
                     who.join(", ")
                 )
             }
+            Self::Unable(_, who) if !who.is_empty() => format!(
+                "it can't ask for a way back. If another device of yours runs an older version, \
+                 update that first: it may be why. Or {invite}"
+            ),
             Self::Unable(..) => format!("it can't ask for a way back: {invite}"),
         }
     }
@@ -105,6 +109,7 @@ mod tests {
         let old = WayBack::Unable("old_member".into(), vec!["bob".into()]);
         let out = WayBack::Unable("not_member".into(), Vec::new());
         let full = WayBack::Unable("no_room".into(), Vec::new());
+        let own = WayBack::Unable("not_possible".into(), vec!["me".into()]);
         let again = "`agentconnect resync g` asks again";
         for (way, named, not) in [
             (WayBack::Off, "new invite", "resync"),
@@ -116,7 +121,8 @@ mod tests {
             (WayBack::Over, "new invite", "by itself"),
             (old.clone(), "have updated: bob", "resync"),
             (out, "new invite", "remove"),
-            (full, "new invite", "resync"),
+            (full, "new invite", "older version"),
+            (own, "another device of yours", "resync"),
         ] {
             let text = refusal("g", Some("queue_overflow"), false, &way);
             assert!(text.contains(named), "{named}");

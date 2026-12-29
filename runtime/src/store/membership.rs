@@ -81,6 +81,10 @@ pub struct Unconfirmed {
     /// instance didn't try to remove.
     #[serde(default)]
     pub compared: BTreeSet<String>,
+    /// The human wanted another way back: they don't trust this group, whatever
+    /// became of that request. So nobody confirms it but themselves.
+    #[serde(default)]
+    pub doubted: bool,
 }
 
 /// Whether the group isn't confirmed yet ([`set_unconfirmed`]).

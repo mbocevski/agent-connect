@@ -461,7 +461,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // Its own leaf may be why, which it can't change from here: no
             // member's update helps then.
             CoreError::ResyncUnsupported(who) if who.contains(&self.me()) => {
-                ("not_possible", Vec::new())
+                ("not_possible", vec![self.me()])
             }
             CoreError::ResyncUnsupported(who) => ("old_member", who),
             CoreError::NotPermitted(_) => ("no_room", Vec::new()),

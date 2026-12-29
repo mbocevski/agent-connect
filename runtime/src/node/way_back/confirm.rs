@@ -113,9 +113,26 @@ pub(in crate::node) fn not_compared(
     Ok(was)
 }
 
-/// Confirms the group if enough speaks for it now, unless this instance is out of
-/// step with it: the next answer may lead into another one, and would be refused
-/// if this one were confirmed meanwhile.
+/// The human doesn't trust the group: from now on nobody confirms it but them,
+/// until this instance came back once more. That holds also if it can't ask for
+/// another way back, which a relay can bring about.
+///
+/// # Errors
+///
+/// The store's.
+pub(in crate::node) fn doubted(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    match membership::unconfirmed(tx, group_id)? {
+        Some(mut kept) if !kept.doubted => {
+            kept.doubted = true;
+            membership::set_unconfirmed(tx, group_id, &kept)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Confirms the group if enough speaks for it now, unless the human doubts it or
+/// this instance is out of step with it: the next answer may lead into another
+/// one, and would be refused if this one were confirmed meanwhile.
 ///
 /// # Errors
 ///
@@ -132,7 +149,7 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
     let request = match &seen {
         // The core confirmed it in a transaction that the store rolled back.
         None => None,
-        Some(_) if is_away(t, group_id)? => return Ok(()),
+        Some(_) if kept.doubted || is_away(t, group_id)? => return Ok(()),
         Some(seen) => {
             let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
             let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
@@ -227,11 +244,13 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
     let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
     let me = t.node.me();
     let back = seen.back(&me, &admitted);
-    // Enough others spoke for it: the person only has to look at it.
+    // Enough others spoke for it: the person only has to look at it. What they
+    // say counts for nothing once the person doubted it.
     let open = match back.verdict(&kept.heard, anchored) {
-        Verdict::Open => back.unaccounted(&kept.compared, out),
-        Verdict::Human | Verdict::Confirmed => BTreeSet::new(),
+        Verdict::Human | Verdict::Confirmed if !kept.doubted => BTreeSet::new(),
+        _ => back.unaccounted(&kept.compared, out),
     };
+    let ways = back.ways(&open, anchored);
     Ok(Some(View {
         epoch: seen.epoch,
         needed: back.needed(),
@@ -240,7 +259,8 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
             // Nobody owns a group in a browser, and nobody confirms one there.
             closed: !t.node.may_own,
             away: is_away(t, group_id)?,
-            ..back.ways(&open, anchored)
+            others_can: ways.others_can && !kept.doubted,
+            ..ways
         },
         changes: back.changes(),
         open,

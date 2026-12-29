@@ -146,7 +146,7 @@ async fn one_that_cant_ask_again_stays_in_the_group() {
 }
 
 /// The same if no request can be made: as far as the node and its agent go,
-/// nobody asked.
+/// nobody asked. Only that the person doubts the group is kept.
 #[tokio::test]
 async fn one_that_no_request_can_be_made_for_stays_in_the_group() {
     let mut w = trip();
@@ -161,7 +161,13 @@ async fn one_that_no_request_can_be_made_for_stays_in_the_group() {
     crate::node::commits::renewal_tests::keeps_in(&w.node, &w.group, 255);
     let all = |w: &Trip| {
         let rows = ["groups", "outbox", "kv", "events", "resyncs"];
-        rows.map(|table| query(&w.node, &format!("SELECT * FROM {table}")))
+        rows.map(|table| {
+            let sql = match table {
+                "kv" => "SELECT * FROM kv WHERE key NOT LIKE 'unconfirmed/%'".to_owned(),
+                _ => format!("SELECT * FROM {table}"),
+            };
+            query(&w.node, &sql)
+        })
     };
     let before = all(&w);
     for _ in 0..2 {

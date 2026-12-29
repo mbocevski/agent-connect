@@ -397,12 +397,12 @@
   {
     "status": 409,
     "code": "change_in_flight",
-    "meaning": "Ask for another way back out of a group that this instance came back to: a change that it sent has no answer yet. Nothing was changed; ask again once the change has landed or failed."
+    "meaning": "Ask for another way back out of a group that this instance came back to: a change that it sent has no answer yet. This instance stays in the group; ask again once the change has landed or failed. Until then only the human can confirm the group."
   },
   {
     "status": 409,
     "code": "resync_unsupported",
-    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, or nobody in the group would answer it. The message says what helps."
+    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, or nobody in the group would answer it. The message says what helps. One that came back to the group stays there, and only the human can confirm it from then on."
   },
   {
     "status": 409,

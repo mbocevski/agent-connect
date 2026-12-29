@@ -2,7 +2,7 @@
 //! members send into it. The rules by themselves are tested in
 //! [`crate::resync::confirm`].
 
-use super::unconfirmed::{answer_of, back_online, message, queues, sends, sends_all};
+use super::unconfirmed::{answer_of, back_online, goes_online, message, queues, sends, sends_all};
 use super::*;
 use crate::node::sas::tests::shows_a_code;
 use crate::pyjson::{dumps, loads};
@@ -711,5 +711,70 @@ async fn nothing_confirms_a_group_that_the_node_is_asking_a_way_back_for() {
         assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
         let by = w.looks()["answered_by"]["identity"].clone();
         assert_eq!(by, *dan.client.instance().identity(), "{what}");
+    }
+}
+
+/// Where the relay sees to it that the node can't ask for another way back, the
+/// members of a copy still don't confirm it once the person had asked: by leaving
+/// a commit of the node without an answer, or by not naming the feature. Only the
+/// person does, as if nobody had been heard, until the node came back once more.
+#[tokio::test]
+async fn a_refused_request_leaves_the_group_to_the_person() {
+    for silent in [true, false] {
+        for by_hand in [true, false] {
+            let what = format!("silent: {silent}, by hand: {by_hand}");
+            let mut w = trip();
+            let mut dan = w.dan_joins();
+            let missed = w.missed();
+            dan.group.process(&dan.client, &missed).unwrap();
+            w.returns();
+            let code = if silent {
+                let sent = json!({"intent": {"type": "update"}, "env": {"epoch": 1}});
+                write(&w.node, "DELETE FROM outbox");
+                queues(&w, &[("commit", sent)]);
+                "change_in_flight"
+            } else {
+                goes_online(&mut w).await;
+                "resync_unsupported"
+            };
+            for _ in 0..2 {
+                let (said, text) = w.asks_again().unwrap_err();
+                assert_eq!(said, code, "{what}");
+                assert!(text.contains("Nobody but you can confirm"), "{what}");
+                let group = w.group.clone();
+                for beacon in [beacon(&mut w.ann, &group), beacon(&mut w.cat, &group)] {
+                    w.node.route_env(&beacon).await.unwrap();
+                }
+                w.clock.advance(Duration::from_hours(24));
+            }
+            assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
+            let shown = w.looks();
+            assert_eq!(
+                shown["ways"],
+                json!(["confirm", "ask_again", "leave"]),
+                "{what}"
+            );
+            // The beacons account for nobody.
+            let refused = w.confirms(&shown, &[]);
+            assert_eq!(refused, Err("resync_unaccounted".into()), "{what}");
+            assert!(!w.is_confirmed(), "{what}");
+
+            if by_hand {
+                w.compares(w.cat.client.instance());
+                assert_eq!(w.confirms(&w.looks(), &[]), Ok(()), "{what}");
+                assert!(w.is_confirmed(), "{what}");
+                continue;
+            }
+            // Another way back leads out of it, and what was kept goes with it.
+            write(&w.node, "DELETE FROM outbox");
+            w.node
+                .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+                .unwrap();
+            let asked = w.asks();
+            let welcome = answer_of(&mut dan, &w, &asked);
+            w.node.on_welcome_env(&welcome).unwrap();
+            let shown = w.looks();
+            assert_eq!(shown["ways"][0], "wait", "{what}");
+        }
     }
 }

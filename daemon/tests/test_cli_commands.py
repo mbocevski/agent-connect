@@ -2095,6 +2095,9 @@ def test_events_say_what_became_of_the_way_back(fake: Fake) -> None:
     assert f"group succession present {GID}`" in lines[3]
     lines, _ = shown_event(fake, "resync_unanswered", {**old, "owner": True})
     assert not any("succession" in line for line in lines)
+    own = {**data, "reason": "not_possible", "members": ["ac:v0:me"]}
+    lines, _ = shown_event(fake, "resync_unanswered", own)
+    assert "another device of yours" in lines[2]
 
 
 def test_events_say_that_an_unfinished_join_needs_a_new_invite(fake: Fake) -> None:

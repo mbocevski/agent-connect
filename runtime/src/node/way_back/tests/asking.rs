@@ -137,7 +137,7 @@ async fn the_human_hears_at_once_that_the_relay_knows_no_such_member() {
 
 /// Those who can't take one back have to update first, and are named. If this
 /// instance's own identity is among them, its own leaf may be why, and then
-/// nobody else's update helps: no member is named.
+/// nobody else's update helps: only itself is named.
 #[tokio::test]
 async fn the_human_hears_who_has_to_update_if_that_helps() {
     let mut w = world();
@@ -158,14 +158,19 @@ async fn the_human_hears_who_has_to_update_if_that_helps() {
         serde_json::from_str::<Value>(data).unwrap()
     };
     let data = last();
-    assert_eq!(data["members"], json!([]));
+    assert_eq!(data["members"], json!([w.node.me()]));
     assert_eq!(data["owner"], true);
     assert!(!w.node.may_return(&old));
 
     let bob = "ac:v0:bob".to_owned();
     for (later, who, reason, named) in [
         (1, vec![bob.clone()], "old_member", json!([bob])),
-        (2, vec![bob.clone(), w.node.me()], "not_possible", json!([])),
+        (
+            2,
+            vec![bob.clone(), w.node.me()],
+            "not_possible",
+            json!([w.node.me()]),
+        ),
     ] {
         // It lost track once more.
         let anew = |tx: &mut dyn crate::platform::Tx| {

@@ -935,8 +935,14 @@ member answers again, they are told.
 While the instance is out of step with an unconfirmed group, because the human asked
 again or because it fell out once more, nothing confirms that group. Otherwise the
 members of a false copy could confirm it after the human had decided against it, and
-the answer from the real group would be refused. If no request can be made, the
-instance stays in the group that it has.
+the answer from the real group would be refused.
+
+If no request can be made, the instance stays in the group that it has. A relay can
+bring that about: it leaves a commit of the instance without an answer, or doesn't
+name the feature. So it is kept with the return that the human asked, before the
+request is tried. From then on neither beacons nor an anchor confirm the group, only
+the human, who has to account for the members as if nobody had been heard. The next
+return drops it.
 
 ## Someone with a copy of the instance's key
 

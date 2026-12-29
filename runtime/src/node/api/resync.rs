@@ -149,6 +149,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// }
     /// ```
     pub fn ask_resync(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        // Kept whatever becomes of the request: a relay can see to it that none
+        // is possible, and the members of a false copy would confirm it meanwhile.
+        self.route(|t| {
+            let doubts = active(t, group_id).and_then(|()| {
+                t.stored(|tx| confirm::doubted(tx, group_id))
+                    .map_err(failed)
+            });
+            (doubts, None)
+        })?;
         self.route(|t| (self.asks_again(t, group_id), None))?
     }
 
@@ -163,8 +172,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let group = t.stored(|tx| groups::get(tx, group_id)).map_err(failed)?;
         let owner = (group.as_ref()).is_some_and(|g| g.policy["owner"] == self.me());
         let in_step = group.is_some_and(|g| !g.out_of_sync);
-        let unsupported =
-            |way: &WayBack| ApiError::new(409, "resync_unsupported", way.says(group_id, owner));
+        let only_you = "Nobody but you can confirm this group now";
+        let unsupported = |way: &WayBack| {
+            let mut message = way.says(group_id, owner);
+            if in_step {
+                message = format!("{message}. {only_you}");
+            }
+            ApiError::new(409, "resync_unsupported", message)
+        };
         // Whoever let it into the group that the human doesn't trust.
         let view = confirm::unsettled(t, group_id, &BTreeSet::new()).map_err(failed)?;
         if in_step {
@@ -185,8 +200,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let way = self.ask_again(t, group_id, answered).map_err(failed)?;
         match way {
             None if in_step => {
-                let message = "a change that this device sent has no answer yet: ask again once \
-                               it has landed or failed";
+                let message = format!(
+                    "a change that this device sent has no answer yet: ask again once it has \
+                     landed or failed. {only_you}"
+                );
                 Err(refused(409, "change_in_flight", message))
             }
             None | Some(WayBack::Soon | WayBack::Asking(_)) => Ok(Ok(json_object! {
