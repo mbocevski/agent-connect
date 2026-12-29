@@ -1,0 +1,1 @@
+- A group is marked out of sync whenever your daemon gives up on a change of it, and you're told.

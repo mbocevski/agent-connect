@@ -271,6 +271,7 @@ impl World {
                         .push(json!([invite, group_id]));
                 }
             }
+            Write::CommitUnapplied { .. } => unreachable!("no case has a commit"),
         }
         Ok(())
     }

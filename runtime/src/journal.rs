@@ -459,6 +459,15 @@ pub enum Write {
         /// The invite it was joined through, if any.
         invite_id: Option<String>,
     },
+    /// The message before it is a commit of this group: if this records it as
+    /// failed, the group is out of sync (`commit_unapplied`).
+    CommitUnapplied {
+        /// The group, base64url.
+        group_id: String,
+        /// For one that the core didn't merge, the epoch it is sealed in: one
+        /// of an earlier epoch than the group's changes nothing.
+        unmerged: Option<u64>,
+    },
 }
 
 /// What settling an entry bare needs from the runtime.
@@ -508,8 +517,8 @@ pub trait Bare {
 /// visible: the group is recorded out of sync, in the same transaction as
 /// the message's inbox row, so if the group can't be recorded neither is
 /// the row (a later sight of the message would take it as recorded and
-/// consume the entry with no group). Whether it went; if not, nothing
-/// after the failed write is done and the entry stays.
+/// consume the entry with no group). So is the group of a commit. Whether it
+/// went; if not, nothing after the failed write is done and the entry stays.
 pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
     let env = match limits::loads(host.context(entry), MAX_PAYLOAD_DEPTH) {
         Ok(Value::Object(mut ctx)) => ctx.remove("env"),
@@ -544,16 +553,19 @@ pub async fn fail_entry_bare<B: Bare>(host: &B, entry: &B::Entry) -> bool {
         (None, Some(Write::RecordFailed { group_id, .. })) => group_id.clone(),
         _ => None,
     };
-    let writes = match joined {
-        Some((group_id, invite_id)) => named
-            .into_iter()
-            .chain([Write::JoinedOutOfSync {
-                group_id,
-                invite_id,
-            }])
-            .collect(),
-        None => named.into_iter().collect::<Vec<_>>(),
+    let commit = !welcome && env.as_ref().and_then(|e| e.get("kind")) == Some(&"commit".into());
+    let follows = match joined {
+        Some((group_id, invite_id)) => Some(Write::JoinedOutOfSync {
+            group_id,
+            invite_id,
+        }),
+        None if commit && named.is_some() => Some(Write::CommitUnapplied {
+            group_id: agentconnect_core::encoding::b64(host.group_id(entry)),
+            unmerged: None,
+        }),
+        None => None,
     };
+    let writes: Vec<Write> = named.into_iter().chain(follows).collect();
     let unsettled = |error: &str| {
         let tag = crate::log::hid_str(Some(&host.key(entry)));
         tracing::error!(error, entry = %tag, "journal_entry_unsettled");

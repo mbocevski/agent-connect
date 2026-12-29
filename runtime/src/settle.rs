@@ -181,7 +181,18 @@ pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
         msg_id: msg_id.to_owned(),
         group_id: group_id.map(str::to_owned),
     };
-    if host.atomically(vec![record]).await.is_err() {
+    let mut writes = vec![record];
+    if let (Some("commit"), Some(group_id), Some(epoch)) = (
+        text(env, "kind"),
+        group_id,
+        env.get("epoch").and_then(Value::as_u64),
+    ) {
+        writes.push(Write::CommitUnapplied {
+            group_id: group_id.to_owned(),
+            unmerged: Some(epoch),
+        });
+    }
+    if host.atomically(writes).await.is_err() {
         tracing::error!(error = "StorageError", "inbound_unsettled");
         return false;
     }

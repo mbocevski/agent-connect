@@ -44,6 +44,9 @@ use super::tx::InTx;
 /// Whom a failure counts against, and its reason, as a violation.
 const PROCESSING_FAILED: &str = "processing_failed";
 
+/// Why a group is out of sync: the bookkeeping of a commit of it never ran.
+const UNAPPLIED: &str = "commit_unapplied";
+
 /// A string member of `env`.
 fn text<'v>(env: &'v Value, key: &str) -> Option<&'v str> {
     env.get(key).and_then(Value::as_str)
@@ -353,11 +356,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // merged, this member is behind the group. Either way its view
             // can't be trusted, nor can its commits land, so its invites
             // close.
-            let group_id = &group.group_id;
-            Self::mark_out_of_sync(t, group_id, "commit_unapplied", None, Vec::new())?;
-            let host = super::groups::GroupsHost::new(t);
-            crate::groups::close_invites(&host, group_id, false)
-                .map_err(|e| host.failure(group_id, e))?;
+            Self::mark_out_of_sync(t, &group.group_id, UNAPPLIED, None, Vec::new())?;
+            Self::close_unapplied(t, &group.group_id)?;
         }
         if merged && etype != Some("removed") {
             // SPEC 11.3: the earlier epoch's SAS runs end with it.
@@ -375,6 +375,56 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             guard_failed(t, group, msg_id, identity, inner);
         }
         Ok(())
+    }
+
+    /// The invites of `group_id` close, as the bookkeeping of a commit of it
+    /// never ran.
+    fn close_unapplied(t: &InTx<'_, T, M>, group_id: &str) -> Result<(), Failure> {
+        let host = super::groups::GroupsHost::new(t);
+        crate::groups::close_invites(&host, group_id, false).map_err(|e| host.failure(group_id, e))
+    }
+
+    /// The invites of the groups that [`Node::bare_commit`] marked close, once
+    /// that is recorded: a failure here is logged, and undoes nothing.
+    pub(super) fn close_after_bare(&self, group_ids: &[String]) {
+        for group_id in group_ids {
+            if let Err(e) = self.transact(None, |t| Self::close_unapplied(t, group_id)) {
+                tracing::error!(
+                    group = %crate::log::hid_str(Some(group_id)),
+                    kind = ?e.kind,
+                    "invites_not_closed"
+                );
+            }
+        }
+    }
+
+    /// [`Write::CommitUnapplied`](crate::journal::Write::CommitUnapplied), for
+    /// a commit settled bare: nothing for a group that is over or out of sync
+    /// already, nor for an `unmerged` one of an epoch that has passed. Whether
+    /// the group was marked; its invites are closed after it
+    /// ([`Node::close_after_bare`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or the core's when its epoch can't be read.
+    pub(super) fn bare_commit(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        unmerged: Option<u64>,
+    ) -> Result<bool, Failure> {
+        let group = t.stored(|tx| groups::get(tx, group_id))?;
+        if !group.is_some_and(|g| g.status == "active" && !g.out_of_sync) {
+            return Ok(false);
+        }
+        if let Some(epoch) = unmerged {
+            let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+            if epoch < self.core_epoch(&gid)? {
+                return Ok(false);
+            }
+        }
+        Self::mark_out_of_sync(t, group_id, UNAPPLIED, None, Vec::new())?;
+        Ok(true)
     }
 
     /// What follows a failure's records (`_fail_message`'s end): the
@@ -1235,6 +1285,127 @@ mod tests {
         );
         assert_eq!(events(&node, "out_of_sync").len(), 1);
         assert_eq!(statuses()[1], [text("inv-b"), text("open")]);
+    }
+
+    /// A commit settled bare, journalled or not, marks its group as well, with
+    /// its record. Nothing is marked for another message, a commit of an epoch
+    /// that has passed, or one that was recorded before; and if the mark fails,
+    /// nothing is recorded.
+    #[tokio::test]
+    async fn a_commit_settled_bare_marks_its_group() {
+        let message = |group: &str, kind: &str, epoch: u64| {
+            json!({"v": 0, "kind": kind, "msg_id": "m-c", "sender": "mbox-peer",
+                "group_id": group, "epoch": epoch, "ct": "Y3Q"})
+        };
+        let entry = |env: &Value| agentconnect_core::journal::JournalEntry {
+            group_id: b64_decode(env["group_id"].as_str().unwrap(), "group").unwrap(),
+            key: envelope::journal_key("mbox-peer", "m-c"),
+            welcome: false,
+            context: crate::journal::context(env, true, None, None),
+            event: None,
+        };
+        let marked = |node: &Native| {
+            let sql = "SELECT count(*) FROM groups WHERE out_of_sync = 1 \
+                       AND out_of_sync_reason = 'commit_unapplied'";
+            query(node, sql) == [[SqlValue::Integer(1)]]
+        };
+        for (kind, epoch, bare, journalled) in [
+            ("commit", 1, true, true),
+            ("commit", 0, false, true),
+            ("application", 1, false, false),
+        ] {
+            let (_dir, node, group) = node();
+            let env = message(&group, kind, epoch);
+            // The group's epoch is 1.
+            {
+                let databases = node.databases().unwrap();
+                let client = databases.client().lock().unwrap();
+                let raw = b64_decode(&group, "group").unwrap();
+                let mut g = client.load_group(&raw).unwrap().unwrap();
+                let out = g.update(&client).unwrap();
+                g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            }
+            assert!(crate::settle::fail_bare(&node, &env).await);
+            assert_eq!(marked(&node), bare, "{kind} {epoch}, not journalled");
+            assert_eq!(events(&node, "out_of_sync").len(), usize::from(bare));
+
+            let (_dir, node, group) = self::node();
+            let env = message(&group, kind, epoch);
+            assert!(crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+            assert_eq!(marked(&node), journalled, "{kind} {epoch}, journalled");
+        }
+
+        let (_dir, node, group) = node();
+        let env = message(&group, "commit", 0);
+        let run = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        run(
+            "CREATE TRIGGER no_mark BEFORE UPDATE OF out_of_sync ON groups \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        );
+        assert!(!crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+        let recorded = query(&node, "SELECT count(*) FROM inbox");
+        assert_eq!(recorded, [[SqlValue::Integer(0)]]);
+        run("DROP TRIGGER no_mark");
+        run("INSERT INTO inbox (sender, msg_id, state, received_at) \
+             VALUES ('mbox-peer', 'm-c', 'done', 0)");
+        assert!(crate::journal::fail_entry_bare(&node, &entry(&env)).await);
+        assert!(!marked(&node), "its effects are applied");
+    }
+
+    /// The group of a commit settled bare is marked and the commit recorded,
+    /// whether or not its open invites can be closed.
+    #[tokio::test]
+    async fn a_commit_settled_bare_closes_the_invites_if_it_can() {
+        for closes in [true, false] {
+            let (_dir, node, group) = node();
+            let write = |sql: &str| {
+                node.databases()
+                    .unwrap()
+                    .store()
+                    .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                    .unwrap();
+            };
+            let invite = store::invites::NewInvite {
+                invite_id: "inv-a",
+                group_id: &group,
+                expires_at: 1_900_000_000,
+                max_uses: 1,
+                status: "open",
+                replica: false,
+                instance: None,
+                pinned_only: false,
+                no_fallback: false,
+                or_introduced: false,
+            };
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| store::invites::add_invite(tx, &invite, 0))
+                .unwrap();
+            if !closes {
+                write(
+                    "CREATE TRIGGER no_close BEFORE UPDATE ON invites \
+                     BEGIN SELECT RAISE(ABORT, 'no'); END",
+                );
+            }
+            let env = json!({"v": 0, "kind": "commit", "msg_id": "m-c", "sender": "mbox-peer",
+                "group_id": group, "epoch": 0, "ct": "Y3Q"});
+            assert!(crate::settle::fail_bare(&node, &env).await);
+            assert_eq!(
+                query(&node, "SELECT out_of_sync, out_of_sync_reason FROM groups"),
+                [vec![SqlValue::Integer(1), text("commit_unapplied")]]
+            );
+            assert_eq!(events(&node, "out_of_sync").len(), 1);
+            assert_eq!(query(&node, "SELECT state FROM inbox"), [[text("failed")]]);
+            let status = if closes { "revoking" } else { "open" };
+            assert_eq!(query(&node, "SELECT status FROM invites"), [[text(status)]]);
+        }
     }
 
     /// A commit the core didn't merge, sealed in the group's epoch or a

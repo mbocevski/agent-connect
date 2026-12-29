@@ -1025,6 +1025,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
         let now = self.now_secs();
         let made = self.transact(None, |t| {
             let mut joined = false;
+            let mut recorded = false;
+            let mut marked = Vec::new();
             for write in &writes {
                 match write {
                     Write::RecordFailed {
@@ -1035,9 +1037,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                     } => {
                         // `_record_failed`: unless recorded already, under
                         // either key.
-                        joined = t.stored(|tx| {
+                        (joined, recorded) = t.stored(|tx| {
                             let state = inbox::state(tx, sender, msg_id)?;
-                            if state.is_none() && inbox::state(tx, row, msg_id)?.is_none() {
+                            let new = state.is_none() && inbox::state(tx, row, msg_id)?.is_none();
+                            if new {
                                 inbox::record(
                                     tx,
                                     row,
@@ -1051,7 +1054,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                             }
                             // A Welcome is `done` once its join is recorded
                             // with it, and `failed` with or without.
-                            Ok(state.as_deref() == Some("done"))
+                            Ok((state.as_deref() == Some("done"), new))
                         })?;
                     }
                     // Recorded with its Welcome: only the entry is left to
@@ -1065,10 +1068,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                         group_id,
                         invite_id,
                     } => self.joined_out_of_sync(t, group_id, invite_id.as_deref())?,
+                    // Recorded before, it was followed then.
+                    Write::CommitUnapplied { group_id, unmerged } => {
+                        if recorded && self.bare_commit(t, group_id, *unmerged)? {
+                            marked.push(group_id.clone());
+                        }
+                    }
                 }
             }
-            Ok(())
+            Ok(marked)
         });
+        let made = made.map(|marked| self.close_after_bare(&marked));
         Box::pin(async move { made.map_err(|f| f.reason) })
     }
 
