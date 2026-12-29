@@ -25,7 +25,9 @@ const OWNS = {
 export function lost(name: string, identity: string | null, { groups, owner }: Holds, unread: boolean): string {
   const doubt = unread
     ? `The member that is stored here can't be read, so nobody can tell whether it is ${identity} or another one, such as somebody else's who uses this browser. `
-    : "";
+    : identity === null
+      ? "Nobody has checked whose member this is: it may be somebody else's who uses this browser. "
+      : "";
   const who = identity === null || unread ? `the member "${name}" of this site, whose identity isn't known,` : `the member ${identity}`;
   const many = groups === null ? "its groups" : groups === 1 ? "its place in 1 group" : `its place in ${groups} groups`;
   return (

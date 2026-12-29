@@ -998,6 +998,7 @@ test("a deletion says first what is lost, and then deletes with a click for it",
   assert.deepEqual([deletion.identity, deletion.groups], [ME, 1]);
   assert.ok(deletion.text.includes(ME) && deletion.text.includes("1 group") && deletion.text.includes("can't be undone"));
   assert.ok(!deletion.text.includes("own"), "it owns none");
+  assert.doesNotMatch(deletion.text, /somebody else's/);
   assert.equal(workers.length, 1, "nothing is deleted yet");
 
   await refused(deletion.confirm(), "needs_click");
@@ -1083,7 +1084,8 @@ test("the person can delete a member that doesn't open", async () => {
 
   const deletion = await offered();
   assert.deepEqual([deletion.identity, deletion.groups], [null, null]);
-  assert.match(deletion.text, /"main"/);
+  assert.match(deletion.text, /"main".*isn't known/);
+  assert.match(deletion.text, /may be somebody else's/);
   const { done, deleting } = await confirmed(deletion);
   await done;
   assert.deepEqual(deleting.humans, [["deleteMember", "main", undefined, false]]);
