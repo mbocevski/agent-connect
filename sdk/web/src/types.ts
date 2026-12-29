@@ -168,8 +168,10 @@ export interface Person {
 
 /** What a deletion takes away. Show `text` in full before the person confirms. */
 export interface Deletion {
-  /** The member it deletes, and no other. `null` if that isn't known, as for one
-   * that never opened: then the text has its `name`. */
+  /** The member it deletes. If another one is stored by then, `confirm()` fails with
+   * `another`, unless the keys are so damaged that nobody can read whose they are.
+   * `null` if that isn't known, as for one that never opened: then the text has its
+   * `name`. */
   readonly identity: string | null;
   /** How many groups it is in, or `null` if that can't be read now. */
   readonly groups: number | null;

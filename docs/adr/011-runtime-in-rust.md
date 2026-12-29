@@ -566,7 +566,9 @@ calling:
     It runs in a worker that opens no member, since a damaged one has no node to ask.
   - The package says first what is lost, and deletes after a second click
     (`sdk/web/src/deletion.ts`). It deletes the member that the text named, or none: under
-    the member's lock the module compares the identity in the keystore, if it can be read.
+    the member's lock the module compares the identity in the keystore. A read
+    that fails is tried again for 3 seconds. Only then the keystore counts as damaged and
+    is deleted unread.
   - One step on the disk deletes all keys and leaves a mark. Then the files go, and the
     keystore with the mark goes last. A start that finds the mark says `lost`. Without it, a
     start could take what is left for an empty browser and make a new member. Deleting again

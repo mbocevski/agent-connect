@@ -7,16 +7,19 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use agentconnect_core::clock::Clock as _;
 use agentconnect_runtime::identity::{DB_KEY, IDENTITY, load_identity};
-use agentconnect_runtime::platform::{KeyStore as _, StorageError};
+use agentconnect_runtime::platform::{KeyStore as _, KeyStoreError, StorageError, Timer as _};
 use agentconnect_runtime::vfs_data_dir::FIRST_START;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
+use crate::browser::DateClock;
 use crate::host::{BrowserHost, HostError};
 use crate::keystore::{self, BrowserKeyStore};
 use crate::node::{AgentHandle, BrowserNode, HumanHandle, check_settings};
-use crate::storage::{OPFS_VFS, OpfsStorage, OwnerLock, backend};
+use crate::storage::{HANDLE_RETRY, HANDLE_WAIT, OPFS_VFS, OpfsStorage, OwnerLock, backend};
+use crate::transport::BrowserTimer;
 
 /// How long a member's name may be.
 const NAME_MAX: usize = 64;
@@ -167,15 +170,35 @@ async fn is_stored(name: &str, lock: &OwnerLock, identity: &str) -> Result<(), H
     Ok(())
 }
 
-/// Whose keys are stored, if that can be read. Nothing is made.
+/// Whose keys are stored, or `None` if nobody's are or they are damaged. Nothing is
+/// made. A read can fail for a moment only, and that must not pass for damage: so
+/// it is tried again for a while.
 async fn stored_identity(store: &str) -> Option<String> {
-    let keys = BrowserKeyStore::find(store).await.ok()??;
+    let deadline = DateClock.now() + HANDLE_WAIT;
+    loop {
+        if let Ok(stored) = read_identity(store).await {
+            return stored;
+        }
+        // The mark has taken the place of the keys, for good.
+        if matches!(keystore::is_marked(store).await, Ok(true)) || DateClock.now() >= deadline {
+            return None;
+        }
+        BrowserTimer
+            .sleep_until(DateClock.now() + HANDLE_RETRY)
+            .await;
+    }
+}
+
+async fn read_identity(store: &str) -> Result<Option<String>, KeyStoreError> {
+    let Some(keys) = BrowserKeyStore::find(store).await? else {
+        return Ok(None);
+    };
     let stored = match keys.get(IDENTITY) {
         Ok(Some(_)) => load_identity(&keys, None).ok(),
         _ => None,
     };
     keys.close();
-    stored.map(|identity| identity.id().to_owned())
+    Ok(stored.map(|identity| identity.id().to_owned()))
 }
 
 async fn delete(name: &str, identity: Option<&str>) -> Result<(), HostError> {
@@ -188,7 +211,8 @@ async fn delete(name: &str, identity: Option<&str>) -> Result<(), HostError> {
     let store = keystore_name(name);
     // Another tab can have deleted the member and made a new one since the person
     // read whom this deletes.
-    if let (Some(asked), Some(stored)) = (identity, stored_identity(&store).await)
+    if let Some(asked) = identity
+        && let Some(stored) = stored_identity(&store).await
         && asked != stored
     {
         return Err(HostError::Another);

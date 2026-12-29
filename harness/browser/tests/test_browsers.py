@@ -349,7 +349,7 @@ run(wasm);
 # The same in a worker whose name says where a deletion stops for good, as if the
 # browser were closed there: before the files go, with the first of them gone, or
 # before the keystore goes. With `damaged` the keystore can't be opened until it was
-# deleted, and with `unopenable` never.
+# deleted, and with `unopenable` never. With `briefly` it can't at first, and then it can.
 STOPS = """
 const at = self.name.split(" ");
 const stopped = () => { postMessage(["stopped"]); return new Promise(() => {}); };
@@ -371,6 +371,10 @@ if (at.includes("keys")) idb.deleteDatabase = () => { stopped(); return {}; };
 const real = { open: idb.open, deleteDatabase: idb.deleteDatabase };
 const no = () => { throw new DOMException("no", "UnknownError"); };
 if (at.includes("unopenable") || at.includes("damaged")) idb.open = no;
+let fails = 3;
+if (at.includes("briefly")) idb.open = function (...given) {
+  return fails-- > 0 ? no() : real.open.apply(this, given);
+};
 if (at.includes("damaged")) idb.deleteDatabase = function (name) {
   idb.open = real.open;
   return real.deleteDatabase.call(this, name);
@@ -1630,6 +1634,20 @@ async def test_a_damaged_member_is_deleted_too(page: Page) -> None:
     main = await it.start("main")
     assert await it.delete("main", main, "unopenable") == "deleted"
     assert await it.stored() == [[], []]
+
+
+@pytest.mark.timeout(120)
+async def test_a_keystore_that_cant_be_read_for_a_moment_hides_no_other_member(page: Page) -> None:
+    """Whose keys are stored is read again, so another one than the one that was
+    named isn't deleted, and the one that was named still is."""
+    it = Deleting(page)
+    main, more = await it.start("main"), await it.start("more")
+    before = await it.picture()
+    assert await it.delete("main", more, "briefly") == "another"
+    assert await it.picture() == before
+    assert await it.start("main", main) == main
+    assert await it.delete("main", main, "briefly") == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
 
 
 @pytest.mark.timeout(120)
