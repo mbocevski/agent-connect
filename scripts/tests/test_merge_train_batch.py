@@ -186,10 +186,30 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     log(f"delete {ref}")
     og("update-ref", "-d", f"refs/{ref}")
 elif args[0] == "api" and "/actions/runs/77/jobs" in args[1]:
-    lost = state.get("browser") == "unstarted"
-    print(json.dumps({"jobs": [{
-        "name": "browsers", "conclusion": "cancelled" if lost else "failure",
-        "runner_name": "" if lost else "r1", "steps": [] if lost else [{"name": "test"}]}]}))
+    mode = state.get("browser", "green")
+    if mode == "unstarted" and state.get("browser_attempt", 1) > 1:
+        mode = "green"
+    if mode == "green":
+        passed = [[e, "success"] for e in ("chromium", "firefox", "webkit")]
+        engines = state.get("engine_jobs", passed)
+        if engines == "unreadable":
+            print("HTTP 502", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"jobs": [
+            {"name": f"browsers ({e})", "conclusion": c,
+             "runner_name": "r", "steps": [{"name": "s"}]}
+            for e, c in engines]}))
+        sys.exit(0)
+    lost = mode == "unstarted"
+    ends = {"unstarted": "cancelled", "timeout": "cancelled"}
+    jobs = [{
+        "name": "browsers (firefox)", "conclusion": ends.get(mode, "failure"),
+        "runner_name": "" if lost else "r1", "steps": [] if lost else [{"name": "test"}]}]
+    jobs.append({"name": "browsers (webkit)", "conclusion": "success",
+                 "runner_name": "r2", "steps": [{"name": "test"}]})
+    if mode == "red-and-timeout":
+        jobs.append({**jobs[0], "name": "browsers (chromium)", "conclusion": "cancelled"})
+    print(json.dumps({"jobs": jobs}))
 elif args[0] == "api" and "/actions/runs/" in args[1] and args[1].endswith("/jobs?per_page=100"):
     if args[1].split("/actions/runs/", 1)[1].split("/")[0] != str(state.get("run_id", 1)):
         # Not the run GitHub has: as for any run id that doesn't exist.
@@ -262,7 +282,10 @@ elif args[:2] == ["run", "list"] and "browser-tests.yml" in args:
     attempt = state.get("browser_attempt", 1)
     if mode == "unstarted" and attempt > 1:
         mode = "green"
-    conclusion = {"green": "success", "red": "failure", "unstarted": "cancelled"}.get(mode, "")
+    conclusion = {
+        "green": "success", "red": "failure", "red-and-timeout": "failure",
+        "unstarted": "cancelled", "timeout": "cancelled",
+    }.get(mode, "")
     log("browser-tests " + (conclusion or "running"))
     print(json.dumps([{
         "databaseId": 77, "attempt": attempt, "event": "workflow_dispatch",
@@ -2232,6 +2255,58 @@ def test_red_browser_tests_split_the_batch(world: World) -> None:
     assert result.returncode == 1
     assert "batch split: #1 | #2" in result.stdout
     assert world.merged() == ["1"]
+
+
+_PASSED = [["chromium", "success"], ["firefox", "success"]]
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [],
+        _PASSED,
+        [*_PASSED, ["webkit", "skipped"]],
+        [*_PASSED, ["webkit", "cancelled"]],
+        [*_PASSED, ["webkit", None]],
+        "unreadable",
+    ],
+    ids=["none", "missing", "skipped", "cancelled", "unfinished", "unreadable"],
+)
+def test_a_successful_run_without_each_engine_passed_is_not_green(
+    world: World, jobs: object
+) -> None:
+    _browser_prs(world, 1)
+    world.update(engine_jobs=jobs)
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "the batch was not judged" in result.stderr
+    assert "browser-tests: green" not in result.stdout
+    assert "batch split" not in result.stdout
+    assert world.merged() == []
+    assert world.train_branches() == []
+
+
+def test_browser_tests_cut_off_at_their_limit_stop_the_batch_unsplit(world: World) -> None:
+    world.prs(1, 2, files={2: ("core/src/x.rs", "x\n")})
+    world.update(browser="timeout")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "didn't finish" in result.stderr
+    assert "browsers (firefox). No job failed" in result.stderr
+    assert "batch split" not in result.stdout
+    assert world.merged() == []
+    assert world.train_branches() == []
+    assert world.calls("rerun ") == []
+    assert world.calls("cancel ") == []
+
+
+def test_a_failed_browser_job_beside_a_cut_off_one_is_red(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(browser="red-and-timeout")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "#1 fails CI on top of main" in result.stderr
+    assert world.merged() == []
 
 
 def test_browser_tests_that_cant_be_started_stop_the_batch(world: World) -> None:

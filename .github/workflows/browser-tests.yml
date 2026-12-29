@@ -44,11 +44,24 @@ jobs:
   # Rust cache, which this job can't change, and never saves it. rust-cache
   # keys by the job's id, so no other workflow has a job with this one
   # (scripts/tests/test_browser_tests_cache.py).
+  # One job for each engine, side by side, each on its own runner; the run
+  # succeeds only if all three do. Each builds for itself: a job that built for
+  # the three would have to end before the first test starts, which saves no
+  # time.
   browsers:
     runs-on: ubuntu-24.04
-    # Preparing takes up to 20 minutes and the tests up to as many on a slow
-    # runner. A run that takes longer than this hangs.
-    timeout-minutes: 45
+    strategy:
+      # A failure in one engine doesn't cut off what the others find.
+      fail-fast: false
+      matrix:
+        # The engines of harness/browser/tests (ENGINES).
+        engine: [chromium, firefox, webkit]
+    env:
+      AC_BROWSERS: ${{ matrix.engine }}
+    # Preparing takes up to 20 minutes and one engine's tests about as many on
+    # a slow runner. A job that takes longer than this hangs, or the set has
+    # outgrown it.
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,7 +89,7 @@ jobs:
         run: |
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' \
             'Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-ci-timeouts >/dev/null
-      - run: uv run --all-packages --group browser playwright install-deps chromium firefox webkit
+      - run: uv run --all-packages --group browser playwright install-deps "$AC_BROWSERS"
         timeout-minutes: 15
       # Each test is named as it starts and as it ends, so a run that was cut
       # off shows which one it was in.
@@ -96,7 +109,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: browser-failure-${{ github.run_attempt }}
+          name: browser-failure-${{ matrix.engine }}-${{ github.run_attempt }}
           path: |
             browser-tests.log
             machine.txt
