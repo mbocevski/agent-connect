@@ -32,10 +32,6 @@ pub struct Asking {
     /// have to update first.
     #[serde(default)]
     pub unable: Option<(String, Vec<String>)>,
-    /// Who had let this instance into the group that the human wanted another
-    /// answer for.
-    #[serde(default)]
-    pub answered: Option<String>,
 }
 
 /// What is kept of `group_id`, if it is asked. One that can't be read begins

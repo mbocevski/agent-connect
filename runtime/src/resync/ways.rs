@@ -38,6 +38,12 @@ pub struct Ways {
     /// This instance is out of step with the group, and asks for another way back:
     /// nothing confirms the group until it is there.
     pub away: bool,
+    /// The core has confirmed the group already, which the store lost: no other way
+    /// back can be asked for, and nobody can say who is missing.
+    pub settled: bool,
+    /// What was kept of the return can't be read, so nobody can say what speaks for
+    /// the group.
+    pub unreadable: bool,
     /// Nobody has to be accounted for, and nobody is left to ask.
     pub alone: Option<Alone>,
     /// The human owns the group, or did when it was last confirmed: their
@@ -57,8 +63,7 @@ impl Ways {
         let wait = self.can_wait().then_some("wait");
         let last = if self.owner { "new_group" } else { "leave" };
         let confirm = self.can_confirm().then_some("confirm");
-        // What another answer led into couldn't be confirmed either.
-        let again = (!self.closed).then_some("ask_again");
+        let again = self.can_ask().then_some("ask_again");
         let ways = wait.into_iter().chain(confirm).chain(again);
         ways.chain([last]).collect()
     }
@@ -70,7 +75,12 @@ impl Ways {
     }
 
     fn can_confirm(&self) -> bool {
-        self.stuck.is_empty() && !self.closed && !self.away
+        self.stuck.is_empty() && !self.closed && !self.away && !self.unreadable
+    }
+
+    /// In a browser, what another answer led into couldn't be confirmed either.
+    fn can_ask(&self) -> bool {
+        !self.closed && !self.settled
     }
 
     fn can_wait(&self) -> bool {
@@ -94,6 +104,13 @@ impl Ways {
     }
 
     fn steps(&self) -> String {
+        if self.settled {
+            return "confirm the group yourself, though nothing else speaks for it: this device \
+                    had already confirmed it when you asked for another way back, and can't say \
+                    any more who is missing. What waits goes to whoever is in it now, so look at \
+                    who that is"
+                .to_owned();
+        }
         match &self.alone {
             None => {}
             Some(Alone::Nobody) => {
@@ -158,7 +175,7 @@ impl Ways {
         ways.extend(
             by_hand.map(|how| format!("{how} (`agentconnect resync {group_id} --confirm`)")),
         );
-        if !self.closed {
+        if self.can_ask() {
             ways.push(format!(
                 "if you think that it isn't the real one, ask for a way back again \
                  (`agentconnect resync {group_id}`)"
@@ -272,6 +289,29 @@ mod tests {
         ways.closed = true;
         assert_eq!(ways.names(), ["leave"]);
         assert!(ways.hint().unwrap().starts_with("leave the group"));
+    }
+
+    /// No other way back is possible, or nothing says what speaks for the group.
+    #[test]
+    fn a_lost_record_leaves_fewer_ways() {
+        let mut ways = Ways {
+            settled: true,
+            ..Ways::default()
+        };
+        assert_eq!(ways.names(), ["confirm", "leave"]);
+        assert!(ways.by_hand().unwrap().contains("nothing else speaks"));
+        assert!(!ways.held("g", "eve", &[]).contains("ask for a way back"));
+        ways.away = true;
+        assert_eq!((ways.names(), ways.hint()), (vec!["leave"], None));
+        let ways = Ways {
+            unreadable: true,
+            ..Ways::default()
+        };
+        assert_eq!(
+            (ways.names(), ways.hint()),
+            (vec!["ask_again", "leave"], None)
+        );
+        assert!(!ways.held("g", "eve", &[]).contains("--confirm"));
     }
 
     /// Where the human can't confirm it, nothing tells them to.

@@ -27,7 +27,7 @@ use crate::node::tx::InTx;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::receive::gap;
 use crate::store::membership::Unconfirmed;
-use crate::store::{admissions, asking, groups, inbox, membership, resyncs};
+use crate::store::{admissions, groups, inbox, membership, resyncs};
 use crate::welcome::{
     GroupMeta, JoinTx as _, JoinerHost as _, LOST_BEFORE, other_rejoins, outdate,
 };
@@ -181,13 +181,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // the new one.
             let key = envelope::journal_key(sender, msg_id);
             let replaced = joiner.replaced_by_join(gid, &key)?;
-            let unconfirmed = Unconfirmed {
-                since: now,
-                older: BTreeSet::from_iter(joiner.opened_before_join(gid, &key, true)?),
-                ..Unconfirmed::default()
-            };
-            let doubted = t.stored(|tx| asking::get(tx, group_id))?;
-            let doubted = doubted.and_then(|a| a.answered);
+            let older = joiner.opened_before_join(gid, &key, true)?;
+            let before = t.stored(|tx| membership::unconfirmed(tx, group_id))?;
+            let unconfirmed = Unconfirmed::returned(before, now, older);
             let closing = t.stored(|tx| super::told::open_invites(tx, group_id))?;
             t.stored(|tx| {
                 for (sender, id) in &replaced {
@@ -230,7 +226,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let view = super::confirm::unsettled(t, group_id, &BTreeSet::new())?;
             // A pair needs nobody else.
             super::confirm::settle(t, group_id)?;
-            super::told::returned(t, group_id, view.as_ref(), &closing, doubted.as_deref())?;
+            super::told::returned(
+                t,
+                group_id,
+                view.as_ref(),
+                &closing,
+                unconfirmed.distrusted.as_deref(),
+            )?;
             t.failpoints("welcome")
         })
     }

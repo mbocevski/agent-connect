@@ -58,25 +58,31 @@ fn list(all: &BTreeSet<String>) -> Json {
 /// What the human confirms: this return, at this epoch. The number alone could
 /// be that of another copy, which a second return led into meanwhile.
 fn seen_as(view: &View) -> String {
-    format!("{}.{}", b64(&view.last.request), view.epoch)
+    let of = match &view.last {
+        Some(last) => b64(&last.request),
+        None => view.kept.since.to_string(),
+    };
+    format!("{of}.{}", view.epoch)
 }
 
-/// What changed since the group was last confirmed.
-pub(in crate::node) fn changes(view: &View, names: &Names) -> Json {
+/// What changed since the group was last confirmed; `None` if that isn't known.
+pub(in crate::node) fn changes(view: &View, names: &Names) -> Option<Json> {
+    let last = view.last.as_ref()?;
     let changes = &view.changes;
     let devices = |all: &[MemberInfo]| Json::Array(all.iter().map(|m| names.device(m)).collect());
-    json_object! {
-        "owner_before": view.last.policy.owner.as_str(),
+    Some(json_object! {
+        "owner_before": last.policy.owner.as_str(),
         "joined": devices(&changes.joined),
         "gone": Json::Array(changes.gone.iter().map(|i| names.person(i)).collect()),
         "devices": devices(&changes.devices),
         "policy": list(&changes.policy),
         "lost": list(&changes.lost),
-    }
+    })
 }
 
 fn shown(view: &View, names: &Names) -> Json {
-    let answered = &view.last.answered_by.identity;
+    let last = view.last.as_ref();
+    let answered = last.map_or("", |l| &l.answered_by.identity);
     let here = |identity: &str| view.members.iter().any(|m| m.identity == identity);
     let open = view.open.iter().map(|identity| {
         json_object! {
@@ -87,7 +93,7 @@ fn shown(view: &View, names: &Names) -> Json {
             "codes_count": here(identity) && !view.ways.stuck.contains(identity),
         }
     });
-    json_object! {
+    let mut all = json_object! {
         "status": "unconfirmed",
         "shown": seen_as(view),
         "since": view.kept.since,
@@ -100,8 +106,13 @@ fn shown(view: &View, names: &Names) -> Json {
         "compared": list(&view.kept.compared),
         "removing": Json::Array(view.barred().iter().map(|i| names.person(i)).collect()),
         "to_account_for": Json::Array(open.collect()),
-        "changes": changes(view, names),
+        "changes": changes(view, names).unwrap_or(Json::Null),
+    };
+    if let (None, Json::Object(fields)) = (last, &mut all) {
+        // Nothing is known of what these compare with.
+        fields.retain(|(key, _)| !["answered_by", "needed", "changes"].contains(&&**key));
     }
+    all
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -152,10 +163,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Kept whatever becomes of the request: a relay can see to it that none
         // is possible, and the members of a false copy would confirm it meanwhile.
         self.route(|t| {
-            let doubts = active(t, group_id).and_then(|()| {
-                t.stored(|tx| confirm::doubted(tx, group_id))
-                    .map_err(failed)
-            });
+            let doubts =
+                active(t, group_id).and_then(|()| confirm::doubted(t, group_id).map_err(failed));
             (doubts, None)
         })?;
         self.route(|t| (self.asks_again(t, group_id), None))?
@@ -180,8 +189,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
             ApiError::new(409, "resync_unsupported", message)
         };
-        // Whoever let it into the group that the human doesn't trust.
         let view = confirm::unsettled(t, group_id, &BTreeSet::new()).map_err(failed)?;
+        if view.is_some_and(|v| v.ways.settled) {
+            let message = crate::resync::lost::settled(group_id, owner, in_step);
+            return Err(refused(409, "resync_unsupported", message));
+        }
         if in_step {
             let unconfirmed = t.stored(|tx| membership::is_unconfirmed(tx, group_id));
             if !unconfirmed.map_err(failed)? {
@@ -196,8 +208,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // group that it is asked in then.
             Self::mark_out_of_sync(t, group_id, "asked_again", None, Vec::new()).map_err(failed)?;
         }
-        let answered = view.map(|v| v.last.answered_by.identity);
-        let way = self.ask_again(t, group_id, answered).map_err(failed)?;
+        let way = self.ask_again(t, group_id).map_err(failed)?;
         match way {
             None if in_step => {
                 let message = format!(
@@ -260,6 +271,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 if seen_as(&view) != seen {
                     let message = "the group changed since you looked at it: look again";
                     return Err(refused(409, "resync_changed", message));
+                }
+                if view.ways.unreadable {
+                    let message = "what this device had kept of its return to the group can't be \
+                                   read, so it can't say who has to be accounted for: ask for \
+                                   another way back, or leave the group";
+                    return Err(refused(409, "resync_unaccounted", message));
                 }
                 if let Some(here) = view.members.iter().find(|m| out.contains(&m.identity)) {
                     let message = format!(

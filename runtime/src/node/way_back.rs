@@ -30,7 +30,7 @@ use crate::resync::lost::WayBack;
 use crate::resync::{self, LIFETIME_SECS, Step};
 use crate::send::Stop;
 use crate::store::resyncs::{self, Live};
-use crate::store::{GroupRow, asking, groups, outbox};
+use crate::store::{GroupRow, asking, groups, membership, outbox};
 
 /// How long until a commit that may be under way is looked at again.
 const COMMIT_SECS: i64 = 60;
@@ -57,6 +57,16 @@ enum Sent {
     NoMember,
     /// It is tried again soon.
     NotNow,
+}
+
+/// Why no request can be made.
+enum Unable {
+    /// The core refused.
+    Core(CoreError),
+    /// The core has confirmed the group, and with that dropped what a way back
+    /// needs; the store lost that, and the human doubts the group. Only whoever
+    /// is in it could answer.
+    Settled,
 }
 
 /// The codes of [`Sent::NoMember`].
@@ -275,9 +285,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The human wants this instance to ask for a way back into `group_id` now, as
-    /// if it hadn't yet: the days it goes on for begin again. `answered` had let it
-    /// into the group that they don't trust. How it stands then; `None` if a commit
-    /// of this instance is on its way, which has to end first.
+    /// if it hadn't yet: the days it goes on for begin again. How it stands then;
+    /// `None` if a commit of this instance is on its way, which has to end first.
     ///
     /// The request is made at once, unless the relay is known to take none, so that
     /// the caller can drop it all in the same transaction if none is possible.
@@ -289,20 +298,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         t: &InTx<'_, T, M>,
         group_id: &str,
-        answered: Option<String>,
     ) -> Result<Option<WayBack>, Failure> {
         let now = self.now_secs();
         t.stored(|tx| {
-            let before = asking::get(tx, group_id)?.and_then(|a| a.answered);
             asking::forget(tx, group_id)?;
             if let Some(mut kept) = resyncs::get(tx, group_id)? {
                 // The live one goes out again, if it can still be answered.
                 kept.asked.sent_at = None;
                 resyncs::put(tx, group_id, &kept)?;
             }
-            let mut asked = asking::begin(tx, group_id, now)?;
-            asked.answered = answered.or(before);
-            asking::put(tx, group_id, &asked)
+            asking::begin(tx, group_id, now).map(drop)
         })?;
         self.wake_asking(group_id);
         if self.missing_features().is_empty() {
@@ -396,7 +401,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         tx: &mut dyn Tx,
         group_id: &str,
         connecting: bool,
-    ) -> Result<(Found, Option<CoreError>), StorageError> {
+    ) -> Result<(Found, Option<Unable>), StorageError> {
         let now = self.now_secs();
         let wait = |at: i64| Ok((Found::Wait(at), None));
         if !groups::get(tx, group_id)?.is_some_and(|g| fell_out(&g)) {
@@ -405,6 +410,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if asking::begin(tx, group_id, now)?.over {
             return wait(now.saturating_add(UNABLE_SECS));
+        }
+        if self.is_settled(tx, group_id)? {
+            return Ok((
+                Found::Wait(now.saturating_add(UNABLE_SECS)),
+                Some(Unable::Settled),
+            ));
         }
         let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
         // One that can't be answered any more isn't sent again.
@@ -437,7 +448,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Err(why) => {
                 // A member that can't take one back, or a group that this
                 // instance isn't in: later, when that may have changed.
-                return Ok((Found::Wait(now.saturating_add(UNABLE_SECS)), Some(why)));
+                let at = now.saturating_add(UNABLE_SECS);
+                return Ok((Found::Wait(at), Some(Unable::Core(why))));
             }
         };
         kept.asked.note_made(now, early);
@@ -446,25 +458,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok((Found::Send(live), None))
     }
 
+    /// Whether the human doubts the group, and the core has confirmed it
+    /// ([`Unable::Settled`]).
+    fn is_settled(&self, tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+        if !membership::unconfirmed(tx, group_id)?.is_some_and(|kept| kept.doubted) {
+            return Ok(false);
+        }
+        let failed = || StorageError::Backend("the group can't be read".into());
+        let gid = b64_decode(group_id, "group_id").map_err(|_| failed())?;
+        let databases = self.databases().ok_or_else(failed)?;
+        let client = (databases.client().lock()).unwrap_or_else(PoisonError::into_inner);
+        let Some(group) = client.load_group(&gid).map_err(|_| failed())? else {
+            return Ok(false);
+        };
+        let open = group.unconfirmed(&client).map_err(|_| failed())?;
+        Ok(open.is_none())
+    }
+
     /// No request can be made, for `why`: the human hears it, and what waited for
     /// the way back fails.
-    fn cannot_ask(
-        &self,
-        t: &InTx<'_, T, M>,
-        group_id: &str,
-        why: CoreError,
-    ) -> Result<(), Failure> {
+    fn cannot_ask(&self, t: &InTx<'_, T, M>, group_id: &str, why: Unable) -> Result<(), Failure> {
         let group = crate::log::hid_str(Some(group_id));
-        tracing::info!(%group, error = why.kind().as_str(), "resync_not_possible");
+        let error = match &why {
+            Unable::Core(why) => why.kind().as_str(),
+            Unable::Settled => "settled",
+        };
+        tracing::info!(%group, error, "resync_not_possible");
         self.give_up_waiting(group_id);
         let (reason, who) = match why {
             // Its own leaf may be why, which it can't change from here: no
             // member's update helps then.
-            CoreError::ResyncUnsupported(who) if who.contains(&self.me()) => {
+            Unable::Core(CoreError::ResyncUnsupported(who)) if who.contains(&self.me()) => {
                 ("not_possible", vec![self.me()])
             }
-            CoreError::ResyncUnsupported(who) => ("old_member", who),
-            CoreError::NotPermitted(_) => ("no_room", Vec::new()),
+            Unable::Core(CoreError::ResyncUnsupported(who)) => ("old_member", who),
+            Unable::Core(CoreError::NotPermitted(_)) => ("no_room", Vec::new()),
             _ => ("not_possible", Vec::new()),
         };
         told::unanswered(t, group_id, reason, &who)

@@ -88,6 +88,29 @@ impl WayBack {
     }
 }
 
+/// Why there is no other way back into a group that the core has confirmed, which
+/// the human doubts, and what is left: `in_step`, they can still confirm it.
+#[must_use]
+pub fn settled(group_id: &str, owner: bool, in_step: bool) -> String {
+    let leave = if owner {
+        "start a new group"
+    } else {
+        "leave the group and ask a member you trust for a new invite"
+    };
+    let confirm = if in_step {
+        format!(
+            ". If it is the real one, confirm it yourself (`agentconnect resync {group_id} \
+             --confirm`)"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "this device had already confirmed the group and dropped the keys that another way back \
+         takes; nothing that waits was sent. If you don't trust the group, {leave}{confirm}"
+    )
+}
+
 /// Why nothing can be changed in the group now, and what helps.
 #[must_use]
 pub fn refusal(group_id: &str, reason: Option<&str>, owner: bool, way: &WayBack) -> String {
@@ -102,6 +125,16 @@ pub fn refusal(group_id: &str, reason: Option<&str>, owner: bool, way: &WayBack)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Confirming is named only where it is possible, and leaving only to whom can.
+    #[test]
+    fn a_settled_group_has_no_other_way_back() {
+        let member = settled("g", false, true);
+        assert!(member.contains("new invite") && member.contains("`agentconnect resync g --con"));
+        assert!(!settled("g", false, false).contains("agentconnect"));
+        let owner = settled("g", true, true);
+        assert!(owner.contains("start a new group") && !owner.contains("leave"));
+    }
 
     /// Each answer names what helps in that case, and nothing that doesn't.
     #[test]

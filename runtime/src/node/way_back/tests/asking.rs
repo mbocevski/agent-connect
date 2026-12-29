@@ -180,7 +180,7 @@ async fn the_human_hears_who_has_to_update_if_that_helps() {
         w.node.tx(anew).unwrap();
         let why = CoreError::ResyncUnsupported(who);
         w.node
-            .transact(None, |t| w.node.cannot_ask(t, &old, why))
+            .transact(None, |t| w.node.cannot_ask(t, &old, Unable::Core(why)))
             .unwrap();
         let data = last();
         assert_eq!(data["reason"], reason);

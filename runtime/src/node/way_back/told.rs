@@ -149,7 +149,8 @@ pub(super) fn returned<T: Transport + 'static, M: Timer + 'static>(
         ))
     })?;
     let policy = group.map_or(serde_json::Value::Null, |g| g.policy);
-    let before = view.and_then(|v| serde_json::to_value(&v.last.policy).ok());
+    let last = view.and_then(|v| v.last.as_ref());
+    let before = last.and_then(|l| serde_json::to_value(&l.policy).ok());
     let differ = |of: &serde_json::Value| {
         let fields = view.into_iter().flat_map(|v| &v.changes.policy);
         Json::Object(fields.map(|f| (f.clone(), Json::from(&of[f]))).collect())
@@ -163,21 +164,21 @@ pub(super) fn returned<T: Transport + 'static, M: Timer + 'static>(
     };
     let barred = view.map_or_else(BTreeSet::new, View::barred);
     let data = json_object! {
-        "answered_by": view.map_or(Json::Null, |v| names.person(&v.last.answered_by.identity)),
-        "answered_again": view.is_some_and(|v| doubted == Some(&*v.last.answered_by.identity)),
+        "answered_by": last.map_or(Json::Null, |l| names.person(&l.answered_by.identity)),
+        "answered_again": last.is_some_and(|l| doubted == Some(&*l.answered_by.identity)),
         "confirmed": !unconfirmed,
         "ways": ways.map_or_else(|| Json::Array(Vec::new()), names_of),
         "hint": ways.and_then(crate::resync::ways::Ways::hint).map_or(Json::Null, Json::from),
         "removing": Json::Array(barred.iter().map(|i| names.person(i)).collect()),
         "owner_after": Json::from(&policy["owner"]),
-        "changes": view.map_or(Json::Null, |v| changes(v, &names)),
+        "changes": view.and_then(|v| changes(v, &names)).unwrap_or(Json::Null),
         "policy_before": before.as_ref().map_or(Json::Null, differ),
         "policy_after": differ(&policy),
         "verification": "reset",
         "invites_closed": Json::Array(closed.collect()),
     };
     // One that the store lost after the core confirmed the group has no number.
-    let cause = view.map(|v| format!("return/{}", b64(&v.last.request)));
+    let cause = last.map(|l| format!("return/{}", b64(&l.request)));
     t.emit(Some(group_id), "group_resynced", cause.as_deref(), &data)?;
     t.emit(
         Some(group_id),

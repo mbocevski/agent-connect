@@ -22,7 +22,9 @@ use crate::store::{admissions, groups, membership};
 /// The group as the core has it.
 struct Seen {
     epoch: u64,
-    last: LastConfirmed,
+    /// What it last knew for sure; `None` if the core has confirmed the group. It
+    /// did so in a transaction that the store rolled back.
+    last: Option<LastConfirmed>,
     members: Vec<MemberInfo>,
     policy: GroupPolicy,
 }
@@ -43,16 +45,17 @@ pub(in crate::node) fn heard<T: Transport + 'static, M: Timer + 'static>(
     let Some(mut kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
         return Ok(());
     };
-    let Some(seen) = look(t, group_id)? else {
+    let seen = look(t, group_id)?;
+    let Some(last) = seen.last.as_ref().filter(|_| !kept.unreadable) else {
         return settle(t, group_id);
     };
     let older = kept.older.contains(&(sender.to_owned(), msg_id.to_owned()));
-    if older || epoch < seen.last.returned_at {
+    if older || epoch < last.returned_at {
         return Ok(());
     }
     let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
     let me = t.node.me();
-    let back = seen.back(&me, &admitted);
+    let back = seen.back(last, &me, &admitted);
     let from = seen.members.iter().find(|m| m.mailbox_id == mailbox);
     let Some(from) = from.filter(|m| back.counts(m)) else {
         return Ok(());
@@ -78,12 +81,13 @@ pub(in crate::node) fn compared<T: Transport + 'static, M: Timer + 'static>(
     let Some(mut kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
         return Ok(());
     };
-    let Some(seen) = look(t, group_id)? else {
+    let seen = look(t, group_id)?;
+    let Some(last) = seen.last.as_ref().filter(|_| !kept.unreadable) else {
         return settle(t, group_id);
     };
     let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
     let me = t.node.me();
-    let back = seen.back(&me, &admitted);
+    let back = seen.back(last, &me, &admitted);
     let mut theirs = seen.members.iter();
     let with = theirs.find(|m| m.identity == identity && m.instance_id_hex() == instance);
     if with.is_some_and(|m| back.vouches(m)) && kept.compared.insert(identity.to_owned()) {
@@ -114,20 +118,27 @@ pub(in crate::node) fn not_compared(
 }
 
 /// The human doesn't trust the group: from now on nobody confirms it but them,
-/// until this instance came back once more. That holds also if it can't ask for
-/// another way back, which a relay can bring about.
+/// until they do, leave it or join anew. That holds also if this instance can't
+/// ask for another way back, which a relay can bring about, and in whatever the
+/// next answer leads into.
 ///
 /// # Errors
 ///
 /// The store's.
-pub(in crate::node) fn doubted(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
-    match membership::unconfirmed(tx, group_id)? {
-        Some(mut kept) if !kept.doubted => {
-            kept.doubted = true;
-            membership::set_unconfirmed(tx, group_id, &kept)
-        }
-        _ => Ok(()),
+pub(in crate::node) fn doubted<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let kept = t.stored(|tx| membership::unconfirmed(tx, group_id))?;
+    let Some(mut kept) = kept.filter(|k| !k.unreadable) else {
+        return Ok(());
+    };
+    kept.doubted = true;
+    // The doubt holds also if the core can't say who let this instance in.
+    if let Some(last) = look(t, group_id).ok().and_then(|seen| seen.last) {
+        kept.distrusted = Some(last.answered_by.identity);
     }
+    t.stored(|tx| membership::set_unconfirmed(tx, group_id, &kept))
 }
 
 /// Confirms the group if enough speaks for it now, unless the human doubts it or
@@ -144,21 +155,25 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
     let Some(kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
         return Ok(());
     };
+    if kept.doubted {
+        return Ok(());
+    }
     let host = GroupsHost::new(t);
     let seen = look(t, group_id)?;
-    let request = match &seen {
-        // The core confirmed it in a transaction that the store rolled back.
+    let request = match &seen.last {
         None => None,
-        Some(_) if kept.doubted || is_away(t, group_id)? => return Ok(()),
-        Some(seen) => {
+        Some(_) if is_away(t, group_id)? => return Ok(()),
+        Some(last) => {
             let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
             let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
             let me = t.node.me();
-            let verdict = seen.back(&me, &admitted).verdict(&kept.heard, anchored);
+            let verdict = seen
+                .back(last, &me, &admitted)
+                .verdict(&kept.heard, anchored);
             if verdict != Verdict::Confirmed {
                 return Ok(());
             }
-            Some(seen.last.request)
+            Some(last.request)
         }
     };
     host.confirm(group_id, request.as_ref(), false)
@@ -182,7 +197,9 @@ pub(in crate::node) struct View {
     /// The group's epoch now: what the person was shown is of this one.
     pub(in crate::node) epoch: u64,
     pub(in crate::node) kept: membership::Unconfirmed,
-    pub(in crate::node) last: LastConfirmed,
+    /// `None` if the core has confirmed the group already: there is nothing to
+    /// compare it with, and nobody to account for.
+    pub(in crate::node) last: Option<LastConfirmed>,
     pub(in crate::node) members: Vec<MemberInfo>,
     pub(in crate::node) needed: usize,
     /// The policy asks for signs of life, which this instance doesn't send
@@ -199,7 +216,8 @@ impl View {
     /// Those in the group that this instance tried to remove, one of their
     /// instances at least.
     pub(in crate::node) fn barred(&self) -> BTreeSet<String> {
-        let barred = self.last.roster.iter().filter(|k| k.barred);
+        let roster = self.last.iter().flat_map(|last| &last.roster);
+        let barred = roster.filter(|k| k.barred);
         let here = |m: &MemberInfo| self.members.iter().any(|n| n.mailbox_id == m.mailbox_id);
         barred
             .filter(|k| here(&k.member))
@@ -237,13 +255,36 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
     let Some(kept) = t.stored(|tx| membership::unconfirmed(tx, group_id))? else {
         return Ok(None);
     };
-    let Some(seen) = look(t, group_id)? else {
-        return Ok(None);
+    let seen = look(t, group_id)?;
+    let me = t.node.me();
+    let closed = !t.node.may_own;
+    let away = is_away(t, group_id)?;
+    let Some(last) = &seen.last else {
+        if !kept.doubted {
+            return Ok(None);
+        }
+        // Without the last state nobody can say who is missing.
+        return Ok(Some(View {
+            epoch: seen.epoch,
+            needed: 0,
+            others_wait: seen.policy.freshness.is_some(),
+            ways: Ways {
+                closed,
+                away,
+                settled: true,
+                owner: seen.policy.owner == me,
+                ..Ways::default()
+            },
+            changes: Changes::default(),
+            open: BTreeSet::new(),
+            kept,
+            last: None,
+            members: seen.members,
+        }));
     };
     let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
     let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
-    let me = t.node.me();
-    let back = seen.back(&me, &admitted);
+    let back = seen.back(last, &me, &admitted);
     // Enough others spoke for it: the person only has to look at it. What they
     // say counts for nothing once the person doubted it.
     let open = match back.verdict(&kept.heard, anchored) {
@@ -257,8 +298,9 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
         others_wait: seen.policy.freshness.is_some(),
         ways: Ways {
             // Nobody owns a group in a browser, and nobody confirms one there.
-            closed: !t.node.may_own,
-            away: is_away(t, group_id)?,
+            closed,
+            away,
+            unreadable: kept.unreadable,
             others_can: ways.others_can && !kept.doubted,
             ..ways
         },
@@ -282,7 +324,13 @@ pub(in crate::node) fn by_hand<T: Transport + 'static, M: Timer + 'static>(
     shown: &View,
     out: &BTreeSet<String>,
 ) -> Result<(), Failure> {
-    let was = |i: &&String| shown.last.roster.iter().any(|k| k.member.identity == **i);
+    let was = |i: &&String| {
+        shown
+            .last
+            .iter()
+            .flat_map(|l| &l.roster)
+            .any(|k| k.member.identity == **i)
+    };
     let said = out.iter().filter(was).map(|i| (i.as_str(), "said_out"));
     for (sender, reason) in said.chain([("human", "confirmed")]) {
         let row = AuditRow {
@@ -299,28 +347,25 @@ pub(in crate::node) fn by_hand<T: Transport + 'static, M: Timer + 'static>(
         t.stored(|tx| audit_add(tx, &row, t.node.kept.audit))?;
     }
     let host = GroupsHost::new(t);
-    host.confirm(group_id, Some(&shown.last.request), true)
+    host.confirm(group_id, shown.last.as_ref().map(|l| &l.request), true)
         .map_err(|e| host.failure(group_id, e))?;
     tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed_by_hand");
     Ok(())
 }
 
-/// The group, if the core says that it isn't confirmed.
+/// The group, and what was last confirmed of it, as the core has them.
 fn look<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
-) -> Result<Option<Seen>, Failure> {
+) -> Result<Seen, Failure> {
     let host = GroupsHost::new(t);
     host.with_group(group_id, |group, client| {
-        let Some(last) = group.unconfirmed(client)? else {
-            return Ok(None);
-        };
-        Ok(Some(Seen {
+        Ok(Seen {
             epoch: group.epoch(),
-            last,
+            last: group.unconfirmed(client)?,
             members: group.members()?,
             policy: group.policy()?,
-        }))
+        })
     })
     .map_err(|e| host.failure(group_id, e))
 }
@@ -351,10 +396,15 @@ fn is_anchored<T: Transport + 'static, M: Timer + 'static>(
 }
 
 impl Seen {
-    fn back<'a>(&'a self, me: &'a str, admitted: &'a crate::admissions::Admissions) -> Return<'a> {
+    fn back<'a>(
+        &'a self,
+        last: &'a LastConfirmed,
+        me: &'a str,
+        admitted: &'a crate::admissions::Admissions,
+    ) -> Return<'a> {
         Return {
             me,
-            last: &self.last,
+            last,
             admitted,
             members: &self.members,
             policy: &self.policy,

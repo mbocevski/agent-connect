@@ -13,7 +13,7 @@ use agentconnect_core::policy::InvitePermission;
 const WAITS: &str = "SELECT key FROM kv WHERE key LIKE 'unconfirmed/%'";
 
 /// A beacon of `who`'s, sealed now, as the relay delivers it.
-fn beacon(who: &mut Member, group: &str) -> Value {
+pub(super) fn beacon(who: &mut Member, group: &str) -> Value {
     let mut inner: Value = serde_json::from_slice(&saying(who.client.instance())).unwrap();
     let epoch = who.group.epoch();
     inner["kind"] = "control.beacon".into();
@@ -142,7 +142,7 @@ impl Trip {
     }
 
     /// The person compares codes with `peer`, and they match.
-    fn compares(&self, peer: &Instance) {
+    pub(super) fn compares(&self, peer: &Instance) {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let run = shows_a_code(&self.node, &self.group, &human, peer, peer.identity());
@@ -611,7 +611,12 @@ async fn a_confirmation_that_the_store_lost_is_finished() {
 #[tokio::test]
 async fn an_anchor_confirms_its_group() {
     const ANCHOR: &str = "AAAAAAAAAAAAAAAAAAAAAA";
-    for (anchor_confirmed, fresh) in [(true, true), (false, true), (true, false)] {
+    for (anchor_confirmed, fresh, doubted) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
         let mut w = trip();
         w.both_read(|policy| {
             policy.freshness = Some(agentconnect_core::policy::Freshness {
@@ -656,13 +661,16 @@ async fn an_anchor_confirms_its_group() {
                 ),
             );
         }
+        if doubted {
+            w.is_refused();
+        }
         w.node.fresh_step().unwrap();
         let waits = format!("SELECT key FROM kv WHERE key = 'unconfirmed/{id}'");
-        let confirmed = anchor_confirmed && fresh;
+        let confirmed = anchor_confirmed && fresh && !doubted;
         assert_eq!(
             w.texts(&waits).is_empty(),
             confirmed,
-            "anchor confirmed: {anchor_confirmed}, fresh: {fresh}"
+            "anchor confirmed: {anchor_confirmed}, fresh: {fresh}, doubted: {doubted}"
         );
     }
 }
@@ -765,7 +773,7 @@ async fn a_refused_request_leaves_the_group_to_the_person() {
                 assert!(w.is_confirmed(), "{what}");
                 continue;
             }
-            // Another way back leads out of it, and what was kept goes with it.
+            // The doubt comes along on another way back, and nothing else.
             write(&w.node, "DELETE FROM outbox");
             w.node
                 .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
@@ -774,7 +782,8 @@ async fn a_refused_request_leaves_the_group_to_the_person() {
             let welcome = answer_of(&mut dan, &w, &asked);
             w.node.on_welcome_env(&welcome).unwrap();
             let shown = w.looks();
-            assert_eq!(shown["ways"][0], "wait", "{what}");
+            assert_eq!(shown["ways"][0], "confirm", "{what}");
+            assert_eq!(shown["heard"], json!([]), "{what}");
         }
     }
 }

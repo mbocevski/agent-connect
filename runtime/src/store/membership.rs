@@ -82,9 +82,34 @@ pub struct Unconfirmed {
     #[serde(default)]
     pub compared: BTreeSet<String>,
     /// The human wanted another way back: they don't trust this group, whatever
-    /// became of that request. So nobody confirms it but themselves.
+    /// became of that request. So nobody confirms it but themselves, also after
+    /// the next return.
     #[serde(default)]
     pub doubted: bool,
+    /// Who had let this instance in when they asked, as far as that is known.
+    #[serde(default)]
+    pub distrusted: Option<String>,
+    /// What was kept can't be read. Nobody knows any more what was from before
+    /// the return, so the group counts as doubted.
+    #[serde(skip)]
+    pub unreadable: bool,
+}
+
+impl Unconfirmed {
+    /// What is kept from now on of a return at `since`, with the messages `older`
+    /// than it. It takes along that the human doubted the group `before`, and
+    /// nothing else: what was heard or compared says nothing for this one.
+    #[must_use]
+    pub fn returned(before: Option<Self>, since: i64, older: Vec<(String, String)>) -> Self {
+        let before = before.unwrap_or_default();
+        Self {
+            since,
+            older: older.into_iter().collect(),
+            doubted: before.doubted,
+            distrusted: before.distrusted,
+            ..Self::default()
+        }
+    }
 }
 
 /// Whether the group isn't confirmed yet ([`set_unconfirmed`]).
@@ -93,20 +118,33 @@ pub struct Unconfirmed {
 ///
 /// [`StorageError::Backend`].
 pub fn is_unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
-    Ok(super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?.is_some())
+    match super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}")) {
+        Err(StorageError::Corrupt(_)) => Ok(true),
+        kept => Ok(kept?.is_some()),
+    }
 }
 
-/// What is kept of the group, if it isn't confirmed.
+/// What is kept of the group, if it isn't confirmed. What can't be read counts as
+/// doubted ([`Unconfirmed::unreadable`]).
 ///
 /// # Errors
 ///
-/// [`StorageError::Backend`], and [`StorageError::Corrupt`] if it can't be read.
+/// [`StorageError::Backend`].
 pub fn unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<Option<Unconfirmed>, StorageError> {
-    super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?
-        .map(|text| {
-            serde_json::from_str(&text).map_err(|_| StorageError::Corrupt(UNCONFIRMED.into()))
+    let kept = match super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}")) {
+        Err(StorageError::Corrupt(_)) => Some(String::new()),
+        kept => kept?,
+    };
+    Ok(kept.map(|text| {
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            tracing::warn!("unconfirmed_unreadable");
+            Unconfirmed {
+                doubted: true,
+                unreadable: true,
+                ..Unconfirmed::default()
+            }
         })
-        .transpose()
+    }))
 }
 
 /// This instance came back to the group by re-sync, or heard somebody since.
