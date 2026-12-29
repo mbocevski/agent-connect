@@ -31,20 +31,20 @@ pub(super) const VECTORS: &[&str] = &["runtime-api-routes-knocks.json", "runtime
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_knock_inspect" => inspect(node, req),
-        "_knock" => knock(node, req),
-        "_knocks" => list(node, req),
-        "_claimed_domain" => claimed_domain(node, req),
-        "_claim_domain" => claim_domain(node, req),
-        "_blocks" => blocks(node, req),
-        "_block" => block(node, req),
-        "_unblock" => unblock(node, req),
+        "_knock_inspect" if ALL => inspect(node, req),
+        "_knock" if ALL => knock(node, req),
+        "_knocks" if ALL => list(node, req),
+        "_claimed_domain" if ALL => claimed_domain(node, req),
+        "_claim_domain" if ALL => claim_domain(node, req),
+        "_blocks" if ALL => blocks(node, req),
+        "_block" if ALL => block(node, req),
+        "_unblock" if ALL => unblock(node, req),
         _ => return None,
     })
 }

@@ -37,7 +37,7 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
@@ -45,8 +45,8 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
     Some(match handler {
         "_status" => status(node, req),
         "_list_groups" => list_groups(node, req),
-        "_audit" => audit(node, req),
-        "_transcript" => transcript(node, req),
+        "_audit" if ALL => audit(node, req),
+        "_transcript" if ALL => transcript(node, req),
         "_events" => events(node, req),
         _ => return None,
     })

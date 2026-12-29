@@ -524,7 +524,8 @@ calling:
     handle has a list too, `BROWSER_AGENT`: what the browser package's functions
     use. The rest answers `403 not_permitted`.
     `testdata/runtime-browser-routes.json` has both, and tests compare it with the
-    handles and with the worker's functions.
+    handles and with the worker's functions. The shipped module holds no code
+    for the other routes; the harness's module has them all.
   - **A person who goes away confirms nothing.** With the port closed, a run under
     way times out; with the page or the worker gone, the run is gone too. Nobody
     is verified by either.

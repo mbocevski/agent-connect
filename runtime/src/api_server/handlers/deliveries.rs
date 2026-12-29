@@ -35,7 +35,7 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
@@ -344,7 +344,7 @@ mod tests {
         ] {
             let call = Call::new(&[], json, Watch::detached(), &polls);
             let req = call.request();
-            let refused = serve(&*node, handler, &req).unwrap().await.unwrap_err();
+            let refused = serve::<_, _, true>(&*node, handler, &req).unwrap().await.unwrap_err();
             assert_eq!((refused.status, refused.code.as_str()), (409, "no_deliveries"), "{handler}");
         }
     }
@@ -355,7 +355,7 @@ mod tests {
         queued(&node, "e1");
         let polls = Arc::new(Polls::default());
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let answer = serve::<_, _, true>(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         let taken = ids(&answer);
         assert_eq!(taken.len(), 1);
         assert_eq!(field(&answer, "more"), &Json::Bool(false));
@@ -366,11 +366,11 @@ mod tests {
         // and not refused.
         let padded = format!("00{}", taken[0]);
         let call = Call::new(&[], body(&lease, &[&padded]), Watch::detached(), &polls);
-        let acked = serve(&*node, "_deliveries_ack", &call.request()).unwrap().await.unwrap();
+        let acked = serve::<_, _, true>(&*node, "_deliveries_ack", &call.request()).unwrap().await.unwrap();
         assert_eq!(field(&acked, "acked"), &Json::Number(1.into()));
         assert_eq!(field(&acked, "refused"), &Json::Array(Vec::new()));
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let after = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let after = serve::<_, _, true>(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         assert_eq!(ids(&after), Vec::<String>::new(), "acked: gone from the queue");
     }
 
@@ -381,7 +381,7 @@ mod tests {
         let (watch, left, _stopping) = Watch::driven();
         let call = Call::new(&[("timeout", "30")], Json::Null, watch, &polls);
         let req = call.request();
-        let mut waiting = serve(&*node, "_deliveries", &req).unwrap();
+        let mut waiting = serve::<_, _, true>(&*node, "_deliveries", &req).unwrap();
         tokio::select! {
             _ = &mut waiting => panic!("answered while nothing is queued"),
             () = tokio::task::yield_now() => {}
@@ -391,7 +391,7 @@ mod tests {
         assert!(req.departed.load(Ordering::SeqCst), "answered nothing");
         queued(&node, "e1");
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let answer = serve::<_, _, true>(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         assert_eq!(ids(&answer).len(), 1, "nothing was leased");
     }
 
@@ -404,10 +404,10 @@ mod tests {
         left.send_replace(true);
         let call = Call::new(&[("timeout", "0")], Json::Null, watch, &polls);
         let req = call.request();
-        assert_eq!(serve(&*node, "_deliveries", &req).unwrap().await.unwrap(), Json::Null);
+        assert_eq!(serve::<_, _, true>(&*node, "_deliveries", &req).unwrap().await.unwrap(), Json::Null);
         assert!(req.departed.load(Ordering::SeqCst));
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let answer = serve::<_, _, true>(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         assert_eq!(ids(&answer).len(), 1, "released, so taken again");
     }
 
@@ -418,7 +418,7 @@ mod tests {
         let (watch, _left, stopping) = Watch::driven();
         let call = Call::new(&[("timeout", "30")], Json::Null, watch, &polls);
         let req = call.request();
-        let mut waiting = serve(&*node, "_deliveries", &req).unwrap();
+        let mut waiting = serve::<_, _, true>(&*node, "_deliveries", &req).unwrap();
         tokio::select! {
             _ = &mut waiting => panic!("answered while nothing is queued"),
             () = tokio::task::yield_now() => {}
@@ -436,7 +436,7 @@ mod tests {
         queued(&node, "e1");
         let polls = Arc::new(Polls::default());
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let answer = serve(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
+        let answer = serve::<_, _, true>(&*node, "_deliveries", &call.request()).unwrap().await.unwrap();
         let (lease, taken) = (text(field(&answer, "lease")), ids(&answer));
         node.databases()
             .unwrap()
@@ -448,7 +448,7 @@ mod tests {
             ("_deliveries_ack", vec![], body(&lease, &[&taken[0]])),
         ] {
             let call = Call::new(&query, json, Watch::detached(), &polls);
-            let refused = serve(&*node, handler, &call.request())
+            let refused = serve::<_, _, true>(&*node, handler, &call.request())
                 .unwrap()
                 .await
                 .unwrap_err();
@@ -462,7 +462,7 @@ mod tests {
         let polls = Arc::new(Polls::default());
         let _held: Vec<_> = (0..4).map(|_| polls.wait(&Caller::Agent).unwrap()).collect();
         let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
-        let refused = serve(&*node, "_deliveries", &call.request())
+        let refused = serve::<_, _, true>(&*node, "_deliveries", &call.request())
             .unwrap()
             .await
             .unwrap_err();

@@ -20,14 +20,14 @@ pub(super) const VECTORS: &[&str] = &["runtime-api-routes-approvals.json"];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_approve" => approve(node, req),
-        "_reject" => reject(node, req),
+        "_approve" if ALL => approve(node, req),
+        "_reject" if ALL => reject(node, req),
         _ => return None,
     })
 }

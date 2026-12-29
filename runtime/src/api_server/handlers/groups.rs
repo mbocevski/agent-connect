@@ -38,22 +38,22 @@ pub(super) const VECTORS: &[&str] = &[
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
 /// doesn't serve.
-pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
+pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: bool>(
     node: &'a Node<T, M>,
     handler: &str,
     req: &'a Request<'a>,
 ) -> Option<Served<'a>> {
     Some(match handler {
-        "_create_group" => create(node, req),
+        "_create_group" if ALL => create(node, req),
         "_group_info" => info(node, req),
-        "_policy" => policy(node, req),
-        "_role" => role(node, req),
-        "_owner" => owner(node, req),
-        "_remove" => remove(node, req),
-        "_removals" => removals(node, req),
-        "_withdraw_removal" => withdraw_removal(node, req),
+        "_policy" if ALL => policy(node, req),
+        "_role" if ALL => role(node, req),
+        "_owner" if ALL => owner(node, req),
+        "_remove" if ALL => remove(node, req),
+        "_removals" if ALL => removals(node, req),
+        "_withdraw_removal" if ALL => withdraw_removal(node, req),
         "_leave" => leave(node, req),
-        "_end_leave" => end_leave(node, req),
+        "_end_leave" if ALL => end_leave(node, req),
         "_stay" => stay(node, req),
         _ => return None,
     })
