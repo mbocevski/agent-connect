@@ -24,13 +24,50 @@ const items = (id, rows) =>
       return row;
     }),
   );
+// -- presses ---------------------------------------------------------------------
+
+// What a button acts on can change between the press and the release, such as when
+// another group is shown meanwhile. The person meant what was there when the press
+// began, so a click counts only if that is the same. On a touchscreen the click even
+// goes to whatever button is there by then. One rule for all buttons: each says what
+// it acts on, and one that says nothing acts on what its handler was made for.
+const abouts = new WeakMap();
+const target = (it) => [it, ...(abouts.get(it)?.() ?? [it.onclick])];
+const presses = {}; // The last one that has had no click yet, of a pointer and of a key.
+const buttonAt = ({ target: at }) => (at instanceof Element ? at.closest("button") : null);
+const early = (type, does) => addEventListener(type, does, true);
+early("pointerdown", (event) => {
+  const it = buttonAt(event);
+  presses.pointer = it ? target(it) : [];
+});
+early("keydown", (event) => {
+  if (!["Enter", " "].includes(event.key)) return;
+  // A key that is held would click again and again.
+  if (event.repeat) return event.key === "Enter" && event.preventDefault();
+  // Enter in a field clicks the button of its form.
+  const it = buttonAt(event) ?? (event.key === "Enter" ? event.target.form?.querySelector("button") : null);
+  presses.key = it ? target(it) : undefined;
+});
+early("click", (event) => {
+  const how = event.detail ? "pointer" : "key";
+  const began = presses[how];
+  presses[how] = undefined;
+  const it = buttonAt(event);
+  // Without any press it is a screen reader's: press and release in one.
+  if (!it || !began) return;
+  const now = target(it);
+  if (now.length === began.length && now.every((part, i) => part === began[i])) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+});
+
 // Rows with a button. A click is a press and a release on the same button, and a list
 // can change between the two. So a row stays in its place as long as its key is
-// there: the key names all that the button acts on.
+// there: the key names whom the button is for, and `about` what else it depends on.
 const choices = (id, rows) => {
   const list = $(id);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
-  const now = rows.map(({ key, before = "", label, after = "", does }) => {
+  const now = rows.map(({ key, about = () => [], before = "", label, after = "", does }) => {
     let row = old.get(key);
     if (!row) {
       row = document.createElement("li");
@@ -45,6 +82,7 @@ const choices = (id, rows) => {
     if (it.textContent !== text) it.textContent = text;
     it.hidden = !does;
     it.onclick = does && (() => act(does));
+    abouts.set(it, () => [key, ...about()]);
     last.data = after;
     return row;
   });
@@ -52,16 +90,6 @@ const choices = (id, rows) => {
   now.forEach((row, i) => {
     if (list.children[i] !== row) list.insertBefore(row, list.children[i] ?? null);
   });
-};
-// The other way round: these buttons now act on something else, such as another
-// group. A press that has begun was for the one before, so it must not become a
-// click: each is another button from here on.
-const renew = (...ids) => {
-  for (const id of ids) {
-    const it = $(id).cloneNode(true);
-    it.onclick = $(id).onclick;
-    $(id).replaceWith(it);
-  }
 };
 
 let member; // The agent's side: groups and messages.
@@ -84,12 +112,17 @@ async function act(does) {
     say("problem", `${e.message} (${e.code})`);
   }
 }
-const onClick = (id, does) => ($(id).onclick = () => act(does));
-const onSubmit = (id, does) =>
-  ($(id).onsubmit = (event) => {
+const onClick = (id, does, about) => {
+  $(id).onclick = () => act(does);
+  if (about) abouts.set($(id), about);
+};
+const onSubmit = (id, does, about) => {
+  $(id).onsubmit = (event) => {
     event.preventDefault();
     act(() => does(Object.fromEntries(new FormData(event.target)), event.target));
-  });
+  };
+  if (about) abouts.set($(id).querySelector("button"), about);
+};
 
 // -- opening ---------------------------------------------------------------------
 
@@ -199,10 +232,7 @@ async function showGroup(id) {
   }
   // Another one was chosen meanwhile.
   if (mine !== turn) return;
-  if (shown?.id !== id) {
-    say("sent");
-    renew("send-it", "leave", "stay", "differ");
-  }
+  if (shown?.id !== id) say("sent");
   // From here on all is about this group, the buttons too.
   shown = group;
   const active = group.status === "active";
@@ -228,6 +258,7 @@ async function showGroup(id) {
     "people",
     group.people.map((one) => ({
       key: `${id} ${one.identity}`,
+      about: () => [warned.has(`${id} ${one.identity}`)],
       before: `${nameOf(one)} · ${one.role} · ${one.self ? "you" : one.verified ? "compared" : "nobody has compared codes"} `,
       label: "Compare codes",
       does: one.self || !active ? null : () => compare({ group, one }),
@@ -262,6 +293,7 @@ function showMessages() {
   items("messages", [...(messages.get(shown.id)?.values() ?? [])].map(row));
 }
 
+const ofGroup = () => [shown?.id];
 onSubmit("send", async ({ text }, form) => {
   const { state } = await member.send(shown.id, text);
   form.reset();
@@ -271,18 +303,18 @@ onSubmit("send", async ({ text }, form) => {
     held: "It waits until a person approves it.",
   };
   say("sent", told[state]);
-});
+}, ofGroup);
 
 // -- the person: each of these needs a click of its own --------------------------
 
 onClick("leave", async () => {
   await person.leave(shown.id);
   await showGroups();
-});
+}, ofGroup);
 onClick("stay", async () => {
   await person.stay(shown.id);
   await showGroups();
-});
+}, ofGroup);
 
 // Not done before it is recorded: a page that is closed until then forgets it.
 let recording = 0;
@@ -313,7 +345,7 @@ onClick("differ", async () => {
   const group = shown;
   await record(() => person.different(group.id));
   await hasLeft(group);
-});
+}, ofGroup);
 
 // After two comparisons that ended with a warning the person is told what that
 // can mean. Only the click after that goes on.
@@ -329,7 +361,6 @@ async function compare({ group, one, device }) {
   }
   warned.delete(whom);
   compared = { group, one, device };
-  renew("same", "labels", "read-send", "different", "started", "cancel", "again");
   answer = undefined;
   say("with", `${nameOf(one)}, in “${group.untrusted.name}”. Nobody has confirmed the name.`);
   // The code of the comparison before must not stand under this name.
@@ -369,7 +400,6 @@ async function showComparison(now) {
   show("code", code !== null);
   show("read", false);
   if (code) {
-    if ($("digits").textContent !== code.digits) renew("same", "labels", "read-send");
     say("digits", code.digits);
     items("emoji", code.emoji.map(({ picture, name }) => [`${picture} ${name}`]));
     say("mine", code.mine);
@@ -382,6 +412,8 @@ async function showComparison(now) {
   $("comparison").dataset.warning = warning;
 }
 
+const ofComparison = () => [compared];
+const ofCode = () => [compared, comparison?.code?.digits];
 onClick("same", async () => {
   const whom = compared;
   const { remaining } = await comparison.same();
@@ -398,21 +430,25 @@ onClick("same", async () => {
   show("code", false);
   show("different", false);
   await showGroups();
-});
+}, ofCode);
 onClick("different", async () => {
   const { group } = compared;
   await record(() => comparison.different());
   await hasLeft(group);
-});
-onClick("cancel", () => comparison.cancel());
-onClick("started", () => comparison.otherStarted());
-onClick("again", () => compare(compared));
+}, ofComparison);
+onClick("cancel", () => comparison.cancel(), ofComparison);
+onClick("started", () => comparison.otherStarted(), ofComparison);
+onClick("again", () => compare(compared), () => [
+  compared,
+  compared?.device,
+  warned.has(`${compared?.group.id} ${compared?.one.identity}`),
+]);
 
 let checked; // The labels that nobody knew, as they were sent.
 onClick("labels", () => {
   checked = undefined;
   show("read");
-});
+}, ofCode);
 onClick("read-send", async () => {
   const whom = compared;
   const [theirs, mine] = [$("read-theirs").value, $("read-mine").value];
@@ -437,7 +473,7 @@ onClick("read-send", async () => {
     compared.device = said.device;
     show("again");
   }
-});
+}, () => [...ofCode(), checked]);
 
 // -- deleting --------------------------------------------------------------------
 
@@ -455,8 +491,6 @@ onClick("delete", async () => {
     // Another member was opened meanwhile.
     if (asked !== person) return;
     say("lost", deletion.text);
-    // A press can have begun before, and the person asked again by the keyboard.
-    renew("delete-yes");
     $("delete-yes").onclick = () => act(() => remove(deletion));
     show("sure");
   } finally {
@@ -493,9 +527,9 @@ async function remove(deletion) {
 // An application remembers the last one that was read, like the identity.
 let seen;
 let last; // The last one on the page: "I have read these" goes up to it.
+abouts.set($("read-notices"), () => [last]);
 async function showNotices() {
   const { notices, more } = await person.notices(seen);
-  if (last !== notices.at(-1)?.id) renew("read-notices");
   last = notices.at(-1)?.id;
   items("notices", notices.map(({ at, text }) => [`${at.toLocaleString()}: ${text}`]));
   show("read-notices", notices.length > 0);

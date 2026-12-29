@@ -152,8 +152,10 @@ deletion was handed out. Without one they fail with `needs_click` and nothing is
 the click again. So:
 
 - A button that confirms, sends or leaves has to keep the target that the person saw
-  when they pressed it. If what it acts on changes before the release, put a new button
-  in its place: then that press does nothing.
+  when they pressed it. Note what it acts on when the press begins, and ignore the click
+  if that has changed by then. A new button in its place isn't enough: on a touchscreen
+  the new one gets the click. The [example page](example/README.md) does this for all its
+  buttons.
 - Call them straight from a button's click. A button used by keyboard works; the
   Enter key in a text field doesn't, nor a button in a frame of its own.
 - A key that is held down counts once, and only where it went down.

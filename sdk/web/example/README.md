@@ -54,9 +54,9 @@ here is the same list for `relay.example.org`.
 - **A button stays in its place while a list changes.** The groups and the people can
   change at any moment, also between the press and the release of a click. A list that
   is built anew then loses that click.
-- **A press never counts for what is shown next.** If another group, comparison or
-  notice comes between the press and the release, the page puts new buttons in the
-  place of the old ones, and that click does nothing.
+- **A press never counts for what is shown next.** Each button says what it acts on,
+  such as the group. The page notes that when a press begins, by mouse, finger, pen or
+  key, and ignores the click if another group, comparison or notice came meanwhile.
 - **The buttons for comparing, leaving and staying** aren't in a form, and each
   calls the package straight from its click.
 - **"The codes differ" and other labels** aren't done before they are recorded. The
