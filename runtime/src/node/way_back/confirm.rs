@@ -113,7 +113,9 @@ pub(in crate::node) fn not_compared(
     Ok(was)
 }
 
-/// Confirms the group if enough speaks for it now.
+/// Confirms the group if enough speaks for it now, unless this instance is out of
+/// step with it: the next answer may lead into another one, and would be refused
+/// if this one were confirmed meanwhile.
 ///
 /// # Errors
 ///
@@ -130,6 +132,7 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
     let request = match &seen {
         // The core confirmed it in a transaction that the store rolled back.
         None => None,
+        Some(_) if is_away(t, group_id)? => return Ok(()),
         Some(seen) => {
             let admitted = t.stored(|tx| admissions::confirmed(tx, group_id))?;
             let anchored = is_anchored(t, group_id).map_err(crate::emit::stored)?;
@@ -145,6 +148,16 @@ pub(in crate::node) fn settle<T: Transport + 'static, M: Timer + 'static>(
         .map_err(|e| host.failure(group_id, e))?;
     tracing::info!(group = %crate::log::hid_str(Some(group_id)), "resync_confirmed");
     Ok(())
+}
+
+/// Whether this instance fell out of the group, or its human had it ask for
+/// another way back.
+fn is_away<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<bool, Failure> {
+    let group = t.stored(|tx| groups::get(tx, group_id))?;
+    Ok(group.as_ref().is_some_and(super::fell_out))
 }
 
 /// The unconfirmed group as the person has to look at it.
@@ -226,6 +239,7 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
         ways: Ways {
             // Nobody owns a group in a browser, and nobody confirms one there.
             closed: !t.node.may_own,
+            away: is_away(t, group_id)?,
             ..back.ways(&open, anchored)
         },
         changes: back.changes(),

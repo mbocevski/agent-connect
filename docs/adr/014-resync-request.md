@@ -932,6 +932,12 @@ token. In a group that isn't confirmed, the first shows what changed and then as
 for another way back, if the human thinks that it is a false copy. If the same
 member answers again, they are told.
 
+While the instance is out of step with an unconfirmed group, because the human asked
+again or because it fell out once more, nothing confirms that group. Otherwise the
+members of a false copy could confirm it after the human had decided against it, and
+the answer from the real group would be refused. If no request can be made, the
+instance stays in the group that it has.
+
 ## Someone with a copy of the instance's key
 
 Every instance holds its identity's `IK` too (SPEC §9.4), so assume that the

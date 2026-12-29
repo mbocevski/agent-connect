@@ -1449,7 +1449,8 @@ in `ways` of `GET /v0/groups/{gid}/resync`:
   You can take a matching code back, also after the member has left.
 - **Ask for another way back**, if you think that this isn't the real group:
   `agentconnect resync <group>` (`POST /v0/groups/{gid}/resync`, human token).
-  Whoever answers next lets your instance into the group that they are in. If it is
+  Whoever answers next lets your instance into the group that they are in, and until
+  then nothing confirms this one, neither its members nor you. If it is
   the same member again, `group_resynced` says so (`answered_again`). Then ask
   somebody else you trust, outside the group, for a new invite.
 - **Leave it** (`agentconnect leave <group>`), or start a new group if you own this

@@ -17,6 +17,7 @@ pub enum Alone {
 
 /// What the ways depend on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub struct Ways {
     /// The members who are there can confirm the group without the human.
     pub others_can: bool,
@@ -34,6 +35,9 @@ pub struct Ways {
     pub stuck: BTreeSet<String>,
     /// The human has no way to confirm it here at all: in a browser (ADR-011 §7).
     pub closed: bool,
+    /// This instance is out of step with the group, and asks for another way back:
+    /// nothing confirms the group until it is there.
+    pub away: bool,
     /// Nobody has to be accounted for, and nobody is left to ask.
     pub alone: Option<Alone>,
     /// The human owns the group, or did when it was last confirmed: their
@@ -50,7 +54,7 @@ impl Ways {
     /// Their names, for a program.
     #[must_use]
     pub fn names(&self) -> Vec<&'static str> {
-        let wait = self.others_can.then_some("wait");
+        let wait = self.can_wait().then_some("wait");
         let last = if self.owner { "new_group" } else { "leave" };
         let confirm = self.can_confirm().then_some("confirm");
         // What another answer led into couldn't be confirmed either.
@@ -66,7 +70,11 @@ impl Ways {
     }
 
     fn can_confirm(&self) -> bool {
-        self.stuck.is_empty() && !self.closed
+        self.stuck.is_empty() && !self.closed && !self.away
+    }
+
+    fn can_wait(&self) -> bool {
+        self.others_can && !self.away
     }
 
     /// What the human can do, after "You can": [`Self::by_hand`], or where that is
@@ -78,7 +86,7 @@ impl Ways {
         }
         let leave = "leave the group and ask another member, outside the group, for a new \
                      invite. This app can't confirm the group";
-        Some(if self.others_can {
+        Some(if self.can_wait() {
             format!("wait until other members confirm the group; or {leave}")
         } else {
             leave.to_owned()
@@ -143,7 +151,7 @@ impl Ways {
     #[must_use]
     pub fn held(&self, group_id: &str, peer: &str, rules: &[String]) -> String {
         let mut ways = Vec::new();
-        if self.others_can {
+        if self.can_wait() {
             ways.push("wait until other members confirm the group".to_owned());
         }
         let by_hand = self.by_hand();
@@ -244,6 +252,26 @@ mod tests {
         let text = bob.held("g", "eve", &[]);
         assert!(text.contains("You can: if you think"), "{text}");
         assert!(!text.contains("--confirm"), "{text}");
+    }
+
+    /// Until it is back once more, nothing confirms the group.
+    #[test]
+    fn nobody_waits_or_confirms_while_the_instance_is_away() {
+        let mut ways = Ways {
+            others_can: true,
+            any_of: ids(&["bob"]),
+            away: true,
+            ..Ways::default()
+        };
+        assert_eq!(
+            (ways.names(), ways.hint()),
+            (vec!["ask_again", "leave"], None)
+        );
+        let text = ways.held("g", "eve", &[]);
+        assert!(!text.contains("wait until") && !text.contains("--confirm"));
+        ways.closed = true;
+        assert_eq!(ways.names(), ["leave"]);
+        assert!(ways.hint().unwrap().starts_with("leave the group"));
     }
 
     /// Where the human can't confirm it, nothing tells them to.

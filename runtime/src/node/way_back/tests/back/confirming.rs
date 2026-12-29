@@ -666,3 +666,50 @@ async fn an_anchor_confirms_its_group() {
         );
     }
 }
+
+/// While the node is out of step with the group, nothing confirms it: the answer
+/// may lead elsewhere. The members of a copy could otherwise confirm it after the
+/// person had asked for another way back, which nothing would answer then.
+#[tokio::test]
+async fn nothing_confirms_a_group_that_the_node_is_asking_a_way_back_for() {
+    for (what, falls, asks) in [
+        ("the person asked", false, true),
+        ("it fell out again", true, false),
+        ("it fell out, and the person asked", true, true),
+    ] {
+        let mut w = trip();
+        let mut dan = w.dan_joins();
+        let missed = w.missed();
+        // Dan is where the group really is; Ann and Cat hold another.
+        dan.group.process(&dan.client, &missed).unwrap();
+        w.returns();
+        if falls {
+            w.node
+                .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+                .unwrap();
+        }
+        let shown = w.looks();
+        if asks {
+            assert_eq!(w.asks_again().unwrap()["status"], "asking", "{what}");
+        }
+        let asked = w.asks();
+        let group = w.group.clone();
+        for beacon in [beacon(&mut w.ann, &group), beacon(&mut w.cat, &group)] {
+            w.node.route_env(&beacon).await.unwrap();
+        }
+        let now = w.looks();
+        assert_eq!(now["status"], "unconfirmed", "{what}");
+        assert_eq!(now["ways"], json!(["ask_again", "leave"]), "{what}");
+        assert_eq!(now["hint"], Value::Null, "{what}");
+        // Nor does the person, who would shut out the answer.
+        let refused = w.confirms(&shown, &[]);
+        assert_eq!(refused, Err("out_of_sync".into()), "{what}");
+        assert!(!w.is_confirmed(), "{what}");
+
+        let welcome = answer_of(&mut dan, &w, &asked);
+        w.node.on_welcome_env(&welcome).unwrap();
+        assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"], "{what}");
+        let by = w.looks()["answered_by"]["identity"].clone();
+        assert_eq!(by, *dan.client.instance().identity(), "{what}");
+    }
+}

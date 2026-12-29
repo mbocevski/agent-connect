@@ -133,7 +133,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// `not_found`; `409 in_sync`; `409 resync_unsupported` if this version asks
+    /// `not_found`; `409 in_sync`; `409 change_in_flight` if this instance is in the
+    /// group and waits for the answer to a commit; `409 resync_unsupported` if this version asks
     /// for none, the relay takes no request, or none can be made: the message says
     /// what helps; or `500 internal`.
     ///
@@ -148,52 +149,53 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// }
     /// ```
     pub fn ask_resync(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
-        let (owner, answered) = self.route(|t| {
-            let answer = (|| {
-                active(t, group_id)?;
-                let group = t.stored(|tx| groups::get(tx, group_id)).map_err(failed)?;
-                let owner = group
-                    .as_ref()
-                    .is_some_and(|g| g.policy["owner"] == self.me());
-                if group.is_some_and(|g| g.out_of_sync) {
-                    return Ok((owner, None));
-                }
-                if !t
-                    .stored(|tx| membership::is_unconfirmed(tx, group_id))
-                    .map_err(failed)?
-                {
-                    let message = "this device is in step with the group";
-                    return Err(refused(409, "in_sync", message));
-                }
-                let way = t.stored(|tx| self.way_back(tx, group_id)).map_err(failed)?;
-                if matches!(way, WayBack::Off | WayBack::OldRelay) {
-                    return Err(refused(
-                        409,
-                        "resync_unsupported",
-                        way.says(group_id, owner),
-                    ));
-                }
-                let view = confirm::unsettled(t, group_id, &BTreeSet::new()).map_err(failed)?;
-                // The answer leads into the group that it is asked in then.
-                Self::mark_out_of_sync(t, group_id, "asked_again", None, Vec::new())
-                    .map_err(failed)?;
-                Ok((owner, view.map(|v| v.last.answered_by.identity)))
-            })();
-            (answer, None)
-        })?;
-        let way = self
-            .ask_again(group_id, answered)
-            .map_err(|f| ApiError::new(500, "internal", f.reason))?;
+        self.route(|t| (self.asks_again(t, group_id), None))?
+    }
+
+    /// All in one transaction: an instance that is in the group stays in it if no
+    /// request can be made.
+    fn asks_again(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+    ) -> Result<Result<Json, ApiError>, Stop> {
+        active(t, group_id)?;
+        let group = t.stored(|tx| groups::get(tx, group_id)).map_err(failed)?;
+        let owner = (group.as_ref()).is_some_and(|g| g.policy["owner"] == self.me());
+        let in_step = group.is_some_and(|g| !g.out_of_sync);
+        let unsupported =
+            |way: &WayBack| ApiError::new(409, "resync_unsupported", way.says(group_id, owner));
+        // Whoever let it into the group that the human doesn't trust.
+        let view = confirm::unsettled(t, group_id, &BTreeSet::new()).map_err(failed)?;
+        if in_step {
+            let unconfirmed = t.stored(|tx| membership::is_unconfirmed(tx, group_id));
+            if !unconfirmed.map_err(failed)? {
+                let message = "this device is in step with the group";
+                return Err(refused(409, "in_sync", message));
+            }
+            let way = t.stored(|tx| self.way_back(tx, group_id)).map_err(failed)?;
+            if matches!(way, WayBack::Off | WayBack::OldRelay) {
+                return Err(Stop::Refused(unsupported(&way)));
+            }
+            // Nothing confirms the group from now on, and the answer leads into the
+            // group that it is asked in then.
+            Self::mark_out_of_sync(t, group_id, "asked_again", None, Vec::new()).map_err(failed)?;
+        }
+        let answered = view.map(|v| v.last.answered_by.identity);
+        let way = self.ask_again(t, group_id, answered).map_err(failed)?;
         match way {
-            WayBack::Soon | WayBack::Asking(_) => Ok(json_object! {
+            None if in_step => {
+                let message = "a change that this device sent has no answer yet: ask again once \
+                               it has landed or failed";
+                Err(refused(409, "change_in_flight", message))
+            }
+            None | Some(WayBack::Soon | WayBack::Asking(_)) => Ok(Ok(json_object! {
                 "status": "asking",
                 "connected": self.link.connected(),
-            }),
-            way => Err(ApiError::new(
-                409,
-                "resync_unsupported",
-                way.says(group_id, owner),
-            )),
+            })),
+            // It has been out of the group before: what was noted of it stays.
+            Some(way) if in_step => Err(Stop::Refused(unsupported(&way))),
+            Some(way) => Ok(Err(unsupported(&way))),
         }
     }
 
@@ -203,7 +205,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// # Errors
     ///
-    /// `bad_request`; `not_found`; `409 resync_changed` if the group changed since
+    /// `bad_request`; `not_found`; `409 out_of_sync` while this instance is out of
+    /// step with the group; `409 resync_changed` if the group changed since
     /// it was shown; `409 resync_unaccounted` with somebody left to account
     /// for; or `500 internal`.
     ///
@@ -232,6 +235,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let Some(view) = confirm::view(t, group_id, &out).map_err(failed)? else {
                     return Ok(confirmed);
                 };
+                if view.ways.away {
+                    let message = "this device isn't back in the group yet, so there is nothing \
+                                   to confirm";
+                    return Err(refused(409, "out_of_sync", message));
+                }
                 if seen_as(&view) != seen {
                     let message = "the group changed since you looked at it: look again";
                     return Err(refused(409, "resync_changed", message));

@@ -352,7 +352,7 @@
   {
     "status": 409,
     "code": "out_of_sync",
-    "meaning": "Create an invite, or change the policy, a role or the owner: this instance lost track of the group, so nothing that it does there takes effect. The message says what brings it back."
+    "meaning": "Create an invite, or change the policy, a role or the owner: this instance lost track of the group, so nothing that it does there takes effect. The message says what brings it back. Also to confirm a group that this instance came back to, while it asks for another way back: it isn't in the group yet."
   },
   {
     "status": 409,
@@ -393,6 +393,11 @@
     "status": 409,
     "code": "resync_changed",
     "meaning": "Confirm a group that this instance came back to: the group changed since you looked at it, or this instance came back to it once more. Look again (`GET /v0/groups/{gid}/resync`)."
+  },
+  {
+    "status": 409,
+    "code": "change_in_flight",
+    "meaning": "Ask for another way back out of a group that this instance came back to: a change that it sent has no answer yet. Nothing was changed; ask again once the change has landed or failed."
   },
   {
     "status": 409,

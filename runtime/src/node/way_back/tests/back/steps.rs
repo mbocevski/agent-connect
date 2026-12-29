@@ -12,7 +12,7 @@ const REQUESTED: &str = "SELECT 1 FROM events WHERE type = 'resync_requested'";
 impl Trip {
     /// The person has the node ask again: the answer, or the refusal's code and
     /// text.
-    fn asks_again(&self) -> Result<Value, (String, String)> {
+    pub(super) fn asks_again(&self) -> Result<Value, (String, String)> {
         let proof = HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         let said = self.node.ask_resync(&human, &self.group);
@@ -143,6 +143,57 @@ async fn one_that_cant_ask_again_stays_in_the_group() {
     assert_eq!(w.asks_again().unwrap_err().0, "resync_unsupported");
     assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"]);
     assert_eq!(w.looks()["status"], "unconfirmed");
+}
+
+/// The same if no request can be made: as far as the node and its agent go,
+/// nobody asked.
+#[tokio::test]
+async fn one_that_no_request_can_be_made_for_stays_in_the_group() {
+    let mut w = trip();
+    w.missed();
+    // A request that nobody answered: with it the next has too much to name.
+    w.asks();
+    write(
+        &w.node,
+        "UPDATE resyncs SET made_at = made_at - 172800, sent_at = made_at - 172800",
+    );
+    w.returns();
+    crate::node::commits::renewal_tests::keeps_in(&w.node, &w.group, 255);
+    let all = |w: &Trip| {
+        let rows = ["groups", "outbox", "kv", "events", "resyncs"];
+        rows.map(|table| query(&w.node, &format!("SELECT * FROM {table}")))
+    };
+    let before = all(&w);
+    for _ in 0..2 {
+        let (code, text) = w.asks_again().unwrap_err();
+        assert_eq!(code, "resync_unsupported");
+        assert!(text.contains("it can't ask for a way back"));
+        assert!(all(&w) == before, "something was kept");
+    }
+    assert_eq!(w.looks()["status"], "unconfirmed");
+}
+
+/// Nor is it put out of the group while a commit that it sent has no answer yet:
+/// no request can be made before.
+#[tokio::test]
+async fn a_commit_that_is_out_ends_before_the_person_can_ask_again() {
+    let mut w = trip();
+    w.missed();
+    w.returns();
+    write(&w.node, "DELETE FROM outbox");
+    let sql = format!(
+        "INSERT INTO outbox (kind, group_id, payload, state, created_at) VALUES ('commit', \
+         '{}', '{{\"intent\": {{\"type\": \"update\"}}, \"env\": {{\"epoch\": 1}}}}', 'queued', 0)",
+        w.group
+    );
+    write(&w.node, &sql);
+    assert_eq!(w.asks_again().unwrap_err().0, "change_in_flight");
+    assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"]);
+    write(&w.node, "DELETE FROM outbox");
+    assert_eq!(w.asks_again().unwrap()["status"], "asking");
+    // Out of it already, it asks as soon as that has ended.
+    write(&w.node, &sql);
+    assert_eq!(w.asks_again().unwrap()["status"], "asking");
 }
 
 /// The person hears it if the request can't be made, and can ask once more.
