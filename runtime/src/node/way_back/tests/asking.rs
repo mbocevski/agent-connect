@@ -135,9 +135,11 @@ async fn the_human_hears_at_once_that_the_relay_knows_no_such_member() {
     assert_eq!(told(&w), [unanswered("not_member"), requested()]);
 }
 
-/// A member that can't take one back has to be updated first, and is named.
+/// Those who can't take one back have to update first, and are named. If this
+/// instance's own identity is among them, its own leaf may be why, and then
+/// nobody else's update helps: no member is named.
 #[tokio::test]
-async fn the_human_hears_whose_version_is_too_old() {
+async fn the_human_hears_who_has_to_update_if_that_helps() {
     let mut w = world();
     let (group, old) = (w.group.clone(), w.old.clone());
     write(
@@ -146,15 +148,39 @@ async fn the_human_hears_whose_version_is_too_old() {
     );
     let mut peer = w.connect(taken()).await;
     w.pass(&mut peer, true, accepted).await;
-    assert_eq!(told(&w), [unanswered("old_member")]);
-    let data = query(&w.node, "SELECT data FROM events WHERE type LIKE 'resync%'");
-    let [SqlValue::Text(data)] = &data[0][..] else {
-        panic!("another row")
+    assert_eq!(told(&w), [unanswered("not_possible")]);
+    let last = || {
+        let sql = "SELECT data FROM events WHERE type LIKE 'resync%' ORDER BY seq DESC LIMIT 1";
+        let rows = query(&w.node, sql);
+        let [SqlValue::Text(data)] = &rows[0][..] else {
+            panic!("another row")
+        };
+        serde_json::from_str::<Value>(data).unwrap()
     };
-    let data: Value = serde_json::from_str(data).unwrap();
-    assert_eq!(data["members"], json!([w.node.me()]));
+    let data = last();
+    assert_eq!(data["members"], json!([]));
     assert_eq!(data["owner"], true);
     assert!(!w.node.may_return(&old));
+
+    let bob = "ac:v0:bob".to_owned();
+    for (later, who, reason, named) in [
+        (1, vec![bob.clone()], "old_member", json!([bob])),
+        (2, vec![bob.clone(), w.node.me()], "not_possible", json!([])),
+    ] {
+        // It lost track once more.
+        let anew = |tx: &mut dyn crate::platform::Tx| {
+            asking::forget(tx, &old)?;
+            asking::begin(tx, &old, w.node.now_secs() + later)
+        };
+        w.node.tx(anew).unwrap();
+        let why = CoreError::ResyncUnsupported(who);
+        w.node
+            .transact(None, |t| w.node.cannot_ask(t, &old, why))
+            .unwrap();
+        let data = last();
+        assert_eq!(data["reason"], reason);
+        assert_eq!(data["members"], named);
+    }
 }
 
 /// The core doesn't know the group: the human hears that it isn't possible.

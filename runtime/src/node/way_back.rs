@@ -458,6 +458,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         tracing::info!(%group, error = why.kind().as_str(), "resync_not_possible");
         self.give_up_waiting(group_id);
         let (reason, who) = match why {
+            // Its own leaf may be why, which it can't change from here: no
+            // member's update helps then.
+            CoreError::ResyncUnsupported(who) if who.contains(&self.me()) => {
+                ("not_possible", Vec::new())
+            }
             CoreError::ResyncUnsupported(who) => ("old_member", who),
             CoreError::NotPermitted(_) => ("no_room", Vec::new()),
             _ => ("not_possible", Vec::new()),

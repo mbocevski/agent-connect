@@ -63,10 +63,22 @@ impl WayBack {
                  for a new invite"
                     .to_owned()
             }
-            Self::Unable(why, who) if why == "old_member" => format!(
-                "it can't ask for a way back until these members have updated: {}. Or {invite}",
-                who.join(", ")
-            ),
+            Self::Unable(why, who) if why == "old_member" => {
+                // An owner's node doesn't tell the group by itself that it has.
+                let present = if owner {
+                    String::new()
+                } else {
+                    format!(
+                        " (if one of them owns the group, they then also have to run \
+                         `agentconnect group succession present {group_id}`)"
+                    )
+                };
+                format!(
+                    "it can't ask for a way back until these members have updated: \
+                     {}{present}. Or {invite}",
+                    who.join(", ")
+                )
+            }
             Self::Unable(..) => format!("it can't ask for a way back: {invite}"),
         }
     }
@@ -102,7 +114,7 @@ mod tests {
             (WayBack::Asking(7300), again, "remove"),
             (WayBack::Over, again, "by itself"),
             (WayBack::Over, "new invite", "by itself"),
-            (old, "have updated: bob", "resync"),
+            (old.clone(), "have updated: bob", "resync"),
             (out, "new invite", "remove"),
             (full, "new invite", "resync"),
         ] {
@@ -113,6 +125,9 @@ mod tests {
             let text = refusal("g", None, true, &way);
             assert!(!text.contains("admin"));
         }
+        let present = "group succession present g`";
+        assert!(old.says("g", false).contains(present));
+        assert!(!old.says("g", true).contains(present));
         let owner = WayBack::Over.says("g", true);
         assert!(owner.contains("start a new group"));
     }

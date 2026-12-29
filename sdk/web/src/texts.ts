@@ -43,6 +43,8 @@ const KINDS: Readonly<Record<string, string>> = {
   delivery_stalled: "Too many messages of this group wait for the app. Newer ones wait at the relay until it has handled some.",
   devices_unverified: "Somebody was removed from the group, so devices that they let in don't count as confirmed any more. Compare codes with them again.",
   group_rejoined: "This member joined the group anew. Nobody in it is confirmed any more: compare codes again.",
+  group_resynced:
+    "This device lost track of the group and is back in it. What was sent there meanwhile can't be read here, and nobody in the group is confirmed any more: compare codes again.",
   group_unconfirmed:
     "This device lost track of the group and came back to it. Nobody has confirmed yet that it is the real group, so what is sent there waits. The other members' devices may still confirm it. If they don't, leave the group and ask a member you trust, on a call or in person, for a new invite.",
   held_dropped: "Messages that waited for approval were dropped: there were too many, or their sender's device is gone from the group.",
@@ -58,6 +60,10 @@ const KINDS: Readonly<Record<string, string>> = {
   queue_unserved: "Messages wait, and nothing has taken them for a while. Reload the page.",
   removal_failed: "Somebody was to be removed from the group, and that didn't work. They may still read what is sent.",
   repeated_violations: "A member broke the group's rules again and again. What they sent was dropped. Tell the group's owner.",
+  resync_requested:
+    "This device lost track of the group and asked the members for a way back. What you send there waits until one of them lets it in again.",
+  resync_unanswered:
+    "Nobody has let this device back into the group yet, or nobody can. If that stays so, ask a member you trust, on a call or in person, to remove this device and to send you a new invite.",
   sas_aborted: "A comparison of codes ended without a result. Nobody is confirmed.",
   sas_code: "The code of a comparison is there.",
   sas_paired: "Both sides of a comparison have started.",

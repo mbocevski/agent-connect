@@ -2092,6 +2092,9 @@ def test_events_say_what_became_of_the_way_back(fake: Fake) -> None:
     lines, _ = shown_event(fake, "resync_unanswered", old)
     assert lines[2].strip().startswith("Ask them to update first: ac:v0:bob, ")
     assert "\x1b" not in lines[2]
+    assert f"group succession present {GID}`" in lines[3]
+    lines, _ = shown_event(fake, "resync_unanswered", {**old, "owner": True})
+    assert not any("succession" in line for line in lines)
 
 
 def test_events_say_that_an_unfinished_join_needs_a_new_invite(fake: Fake) -> None:

@@ -17,8 +17,8 @@ _NO_WAY_BACK = {
     "the messages that waited were not sent.",
     "not_member": "The relay says that this device isn't in the group any more. The messages "
     "that waited were not sent.",
-    "old_member": "This device can't ask for a way back: a member's version is too old for "
-    "it. The messages that waited were not sent.",
+    "old_member": "This device can't ask for a way back: not every member's device is ready to "
+    "answer. The messages that waited were not sent.",
     "no_room": "This device can't ask for a way back any more: it has changed its key too "
     "often since the others last confirmed it. The messages that waited were not sent.",
     "not_possible": "This device can't ask for a way back. The messages that waited were not sent.",
@@ -36,6 +36,12 @@ def _asking(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     members = data.get("members")
     if reason == "old_member" and isinstance(members, list) and members:
         lines.append(f"Ask them to update first: {', '.join(clean(m) for m in members)}.")
+        if data.get("owner") is not True:
+            group = clean(event.get("group_id"))
+            lines.append(
+                "If one of them owns the group, they then also have to run "
+                f"`agentconnect group succession present {group}`."
+            )
     if reason in {"no_answer", "given_up"}:
         group = clean(event.get("group_id"))
         lines.append(f"To ask the members again now: `agentconnect resync {group}`.")
