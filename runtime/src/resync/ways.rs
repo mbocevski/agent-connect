@@ -106,9 +106,8 @@ impl Ways {
     fn steps(&self) -> String {
         if self.settled {
             return "confirm the group yourself, though nothing else speaks for it: this device \
-                    had already confirmed it when you asked for another way back, and can't say \
-                    any more who is missing. What waits goes to whoever is in it now, so look at \
-                    who that is"
+                    had already confirmed it, and can't say any more who is missing. What waits \
+                    goes to whoever is in it now, so look at who that is"
                 .to_owned();
         }
         match &self.alone {
