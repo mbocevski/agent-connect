@@ -122,7 +122,7 @@ window.supervise = (settings, human = false) => {
   window.told = [];
   window.people = [];
   window.member = new Supervisor({
-    start: () => new Worker("./member.js", { type: "module" }),
+    start: () => new Worker("./member.js", { type: "module", name: window.pause ?? "" }),
     open: (call) => call("memberOpen", "main", settings, false, human),
     human: human ? (handle) => window.people.push(handle) : null,
     tell: (state) => window.told.push(state),
@@ -147,10 +147,24 @@ FAULTS = r"""console.log("worker: loading the module");
 // every later call, reads too (`stuck`), or the nth and every later call that
 // makes a file longer, as when the origin's quota is used up (`full`).
 let nth = 0, mode = "", calls = 0;
+// A disk that pauses: the next file call holds up the worker for `ms`, the next
+// flush only (`flush`), any (`any`), or any once a connection was begun (`relay`).
+// A worker whose name is such a pause has it from the start.
+let [pauseAt, ms] = self.name.split(" ");
+self.pauseFiles = (what, long) => { [pauseAt, ms] = [what, long]; };
+const paused = (name) => {
+  if (pauseAt !== "any" && pauseAt !== name) return;
+  pauseAt = "";
+  const until = performance.now() + Number(ms);
+  while (performance.now() < until);
+  // With the time: WebKit tells the same line only once.
+  console.log(`pause: over, in a ${name}, at ${performance.now()}`);
+};
 const handle = FileSystemSyncAccessHandle.prototype;
 for (const name of ["write", "truncate", "flush", "read"]) {
   const real = handle[name];
   handle[name] = function (...args) {
+    paused(name);
     if (nth > 0) {
       const size = this.getSize();
       const counts = {
@@ -202,6 +216,13 @@ const realFetch = self.fetch;
 self.fetch = function (request, ...rest) {
   if (request.method === "POST" && request.url.endsWith("/v0/invites")) goesOut("an invite");
   return realFetch.call(self, request, ...rest);
+};
+const Socket = self.WebSocket;
+self.WebSocket = class extends Socket {
+  constructor(...args) {
+    super(...args);
+    if (pauseAt === "relay") pauseAt = "any";
+  }
 };
 const send = WebSocket.prototype.send;
 WebSocket.prototype.send = function (frame) {
@@ -313,7 +334,7 @@ const overflow = (inTask) => {
 };
 // The person's function is served on the person's port, and nowhere else.
 const { memberHuman, ...rest } = wasm;
-wasm.onEnd(serve({ ...rest, overflow }, globalThis, { memberHuman }));
+wasm.onEnd(serve({ ...rest, overflow, pauseFiles: self.pauseFiles }, globalThis, { memberHuman }));
 """
 )
 
@@ -1939,6 +1960,62 @@ async def test_a_module_that_panicked_is_replaced(
     assert await texts(main, 1) == ["text 3"]
     assert any(re.search(r"panicked at .*restarted\.rs:\d+", line) for line in out), out
     assert not any("SECRET" in line for line in out)
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("when", ["start", "sign-in", "receive", "send", "commit"])
+async def test_a_member_whose_disk_pauses_is_only_slow(
+    page: Page, listed_relay: RelayProcess, when: str
+) -> None:
+    """A file call takes 20 s, as when a backup keeps the disk busy: the worker
+    does nothing else then, while the relay's time for it runs. Nothing is lost,
+    nothing comes twice, and the worker isn't replaced: all is as without."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}"
+    # The one message that a joiner sends by itself is no part of either run.
+    async with asyncio.timeout(30):
+        while not (await holds(main, group))["inbox"]:  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+
+    async def run(first: int, ms: int) -> dict[str, Any]:
+        before = [await holds(m, group) for m in (main, other)]
+        async with page.expect_console_message(
+            lambda m: "pause: over" in m.text, timeout=60_000
+        ) as over:
+            if when in ("start", "sign-in"):
+                at = "any" if when == "start" else "relay"
+                await page.evaluate("(pause) => { window.pause = pause; }", f"{at} {ms}")
+                await page.evaluate("() => window.member.restart()")
+            else:
+                await main.worker("pauseFiles", "flush", ms)
+            if when == "send":
+                await main.done("POST", f"{path}/messages", {"text": f"text {first}"})
+            else:
+                await other.done("POST", f"{path}/messages", {"text": f"text {first}"})
+            if when == "commit":
+                await main.done("POST", f"{path}/policy", {"max_agent_turns": first // 10})
+        print((await over.value).text)
+        if when in ("start", "sign-in"):
+            await main.running()
+        await main.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
+        await main.done("POST", f"{path}/messages", {"text": f"text {first + 1}"})
+        there = [f"text {first}"] if when == "send" else []
+        assert await texts(other, len(there) + 1) == [*there, f"text {first + 1}"]
+        await other.done("POST", f"{path}/messages", {"text": f"text {first + 2}"})
+        here = [] if when == "send" else [f"text {first}"]
+        assert await texts(main, len(here) + 1) == [*here, f"text {first + 2}"]
+        after = [await holds(m, group) for m in (main, other)]
+        assert after[0]["view"] == after[1]["view"]
+        return {
+            "new": [
+                [len(now[k]) - len(was[k]) for k in ("inbox", "events")]
+                for was, now in zip(before, after, strict=True)
+            ],
+            "sound": [(now["unconsumed"], now["integrity"]) for now in after],
+        }
+
+    assert await run(100, 20_000) == await run(200, 0)
+    assert await main.ends() == []
 
 
 @pytest.mark.parametrize("in_task", [False, True], ids=["call", "task"])
