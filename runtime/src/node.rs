@@ -140,6 +140,7 @@ mod recover;
 mod refusals;
 mod renewal;
 mod replay;
+mod resync_waits;
 mod route;
 mod safety;
 mod sas;

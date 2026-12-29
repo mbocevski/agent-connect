@@ -145,6 +145,13 @@ impl Standing {
         }
     }
 
+    /// The views kept besides the current epoch's: each is the last confirmed
+    /// one, or may be once a member is heard in its epoch.
+    pub fn views_kept(&self) -> impl Iterator<Item = &View> {
+        let before = self.before.iter().map(|b| &b.view);
+        before.chain(&self.views)
+    }
+
     /// [`Self::confirmed_view`] of a group this instance is out of.
     pub fn confirmed_view_kept(&self) -> Option<&View> {
         let mut all = self.views.iter();

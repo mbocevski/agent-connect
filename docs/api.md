@@ -203,7 +203,9 @@ list leaves out what only the human is told:
   failed removal was for), `change_waiting` (a change that neither landed nor failed for 10
   minutes, and how many messages wait for it, [groups.md](groups.md#membership-events)),
   `changes_unseen` (the others haven't been seen to follow many of your changes,
-  [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)) and
+  [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)),
+  `resync_waits` (a device that loses track of the group can't come back until you, the owner,
+  change something, [groups.md](groups.md#owner-succession)) and
   `member_silent` (an instance you added has sent nothing for a day,
   [groups.md](groups.md#a-member-that-has-sent-nothing)).
 - **Owner succession:** `succession_vote`, `succession_vote_void` (a vote of yours that the

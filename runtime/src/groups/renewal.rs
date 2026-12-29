@@ -491,7 +491,8 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
         let from = r.key_from();
         look(from, r.overdue_after - age(Time::Key, from), now)
     });
-    // Another member's message can bring the daily pace back, and wakes nobody.
+    // Another member's message can bring the daily pace back. It wakes the timer,
+    // but only once the store has it, and a crash may come first.
     let again = r.weekly.then_some(now + HOUR);
     let waited = r.waited(age);
     if waited >= 0

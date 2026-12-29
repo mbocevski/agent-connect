@@ -294,6 +294,8 @@ fn confirm<T: Transport + 'static, M: Timer + 'static>(
 }
 
 #[cfg(test)]
+mod cut_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::admissions::Change;

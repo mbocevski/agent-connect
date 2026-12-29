@@ -22,7 +22,7 @@ fn group_of(label: &str, n: usize) -> World {
     w
 }
 
-fn ask(w: &mut World, i: usize) -> ResyncOut {
+pub(in crate::group) fn ask(w: &mut World, i: usize) -> ResyncOut {
     w.gs[i].request_resync(&w.cs[i], 7 * DAY).unwrap()
 }
 
@@ -34,7 +34,12 @@ fn open_ask(w: &World, by: usize, from: usize, asked: &ResyncOut) -> OpenedResyn
 }
 
 /// Member `by` answers, and everyone but `from` merges that. The Welcome.
-fn answered(w: &mut World, by: usize, from: usize, asked: &ResyncOut) -> Vec<u8> {
+pub(in crate::group) fn answered(
+    w: &mut World,
+    by: usize,
+    from: usize,
+    asked: &ResyncOut,
+) -> Vec<u8> {
     let opened = open_ask(w, by, from, asked);
     let out = answer(w, by, &opened).unwrap();
     w.accept_alone(by, &out);
@@ -47,7 +52,7 @@ fn join(w: &World, i: usize, wrapped: &[u8], key: &str) -> Result<Journaled<Resy
 }
 
 /// `i` joins by `wrapped`, and its old view is gone.
-fn back(w: &mut World, i: usize, wrapped: &[u8], key: &str) -> MemberInfo {
+pub(in crate::group) fn back(w: &mut World, i: usize, wrapped: &[u8], key: &str) -> MemberInfo {
     let back = join(w, i, wrapped, key).unwrap();
     assert!(!back.replayed);
     w.gs[i] = back.value.group;

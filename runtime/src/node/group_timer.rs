@@ -5,13 +5,15 @@
 //! own leave's timeout ([`crate::groups::leave_timeout`]), the
 //! succession's ([`crate::succession::check`]), the added instances that
 //! sent nothing ([`crate::silent`]), this instance's own key
-//! ([`super::renewal`]) and own changes nobody is seen to follow
-//! ([`super::unseen`]).
+//! ([`super::renewal`]), own changes nobody is seen to follow
+//! ([`super::unseen`]) and a way back that waits for the owner's next change
+//! ([`super::resync_waits`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
 //! awaited inside one. A commit that closes invites wakes the timer once it
-//! commits ([`Node::wake_groups`]); so do the reconnect drain's end and a
+//! commits ([`Node::wake_groups`]); so do a message that brings the daily key
+//! updates back ([`super::renewal::heard`]), the reconnect drain's end and a
 //! change of the link.
 
 use std::sync::Arc;
@@ -146,7 +148,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let silent = self.transact(None, |t| name_silent(t, gid))?;
                     let renewal = self.transact(None, |t| super::renewal::check(t, gid))?;
                     let unseen = self.transact(None, |t| super::unseen::tell(t, gid))?;
-                    Ok([leaves, timeout, succession, silent, renewal, unseen])
+                    let waits = self.transact(None, |t| super::resync_waits::tell(t, gid))?;
+                    Ok([leaves, timeout, succession, silent, renewal, unseen, waits])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -607,17 +610,20 @@ pub(super) mod tests {
         let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
         let databases = node.databases().unwrap();
         let client = databases.client().lock().unwrap();
-        let rng = Rng::for_test("node/timer peer");
+        // A key of its own for each: no two members may sign with the same one.
+        let rng = Rng::for_test(&format!("node/timer peer {}", id.id()));
         let instance = id.create_instance(&rng, client.clock()).unwrap();
-        let joiner = Client::new(
+        let mut joiner = Client::new(
             MemoryStore::new(),
-            Rng::for_test("node/timer peer client"),
+            Rng::for_test(&format!("node/timer peer client {}", id.id())),
             instance,
             Arc::new(FakeClock::new(Duration::from_millis(
                 client.clock().unix_millis(),
             ))),
         )
         .unwrap();
+        // Or the node, told to, would keep no old key of its leaf.
+        joiner.list_resync_for_testing();
         let invite = Invite::create(
             client.rng(),
             client.clock(),
@@ -684,13 +690,14 @@ pub(super) mod tests {
         let label = format!("node/timer leaver {}", g.epoch());
         let rng = Rng::for_test(&label);
         let id = Identity::generate(&rng).unwrap();
-        let joiner = Client::new(
+        let mut joiner = Client::new(
             MemoryStore::new(),
             Rng::for_test(&format!("{label} client")),
             id.create_instance(&rng, client.clock()).unwrap(),
             Arc::new(FakeClock::new(Duration::from_hours(482_136))),
         )
         .unwrap();
+        joiner.list_resync_for_testing();
         let invite = Invite::create(
             client.rng(),
             client.clock(),

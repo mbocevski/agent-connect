@@ -93,11 +93,13 @@ fn own_types() -> Vec<ExtensionType> {
     types
 }
 
-/// [`capabilities`] with `ac_resync`, which no release lists yet.
+/// `listed` with `ac_resync`, which no release lists yet.
 #[cfg(any(test, feature = "test-hooks"))]
-pub(crate) fn capabilities_with_resync() -> Capabilities {
-    let mut types = capabilities().extensions().to_vec();
-    types.push(ExtensionType::Unknown(EXT_RESYNC));
+pub(crate) fn capabilities_with_resync(listed: &Capabilities) -> Capabilities {
+    let mut types = listed.extensions().to_vec();
+    if !names(listed, EXT_RESYNC) {
+        types.push(ExtensionType::Unknown(EXT_RESYNC));
+    }
     capabilities_with(types)
 }
 
