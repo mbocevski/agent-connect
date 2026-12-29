@@ -1,6 +1,7 @@
 // What an application may use: what is exported here. Everything else in this
 // package can change in any release.
 import { Supervisor } from "./runtime/supervisor.js";
+import { deleteStored } from "./deletion.js";
 import { AgentConnectError, answered, failed, type Reason } from "./errors.js";
 import { groupCalls } from "./groups.js";
 import { Messages, type Ask } from "./messages.js";
@@ -86,6 +87,9 @@ const SILENT =
   "This member doesn't answer now. It may only be busy: wait a moment. If it stays like this, start it again.";
 // How long a member may take to stop tidily.
 const STOP_MS = 5000;
+
+// Written so that a bundler finds the worker, and once, so that it makes one file.
+const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 
 const refuse = (what: string): never => {
   throw new AgentConnectError("bad_request", what);
@@ -175,7 +179,21 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     };
     const request: Ask = async (name, ...args) => answered(await call(name, ...args));
     const messages = onMessage && new Messages(request, onMessage);
-    const person = onPerson && new PersonSide({ request, messages, onPerson, safely });
+    const remove = async (mine: string | null) => {
+      // Before the first wait: nothing starts the member anew from here on.
+      stopping ??= stop();
+      await stopping;
+      try {
+        await deleteStored(newWorker, name, mine);
+      } catch (e) {
+        // For whoever still waits for it to open.
+        reject(e);
+        throw e;
+      }
+      reject(new AgentConnectError("gone", "This member was deleted from this browser."));
+    };
+    const deleting = { name, identity: () => identity ?? null, run: remove };
+    const person = onPerson && new PersonSide({ request, messages, onPerson, safely, deleting });
     // One answer holds a part of the events, so until there are no more.
     const readEvents = async () => {
       for (let more = true; more; ) {
@@ -244,8 +262,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     let supervisor: Supervisor;
     try {
       supervisor = new Supervisor({
-        // Written so that a bundler finds the worker.
-        start: () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
+        start: newWorker,
         open: async (call) => {
           const settings = { relay: { url: relay }, daemon: { display_name: displayName } };
           // From the first start on it names the member: the browser can delete
@@ -257,7 +274,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         human: person ? (handle) => person.got(handle) : null,
       });
     } catch {
-      person?.close();
+      person?.close(true);
       reject(new AgentConnectError("worker", "No worker can be made here."));
       return;
     }
@@ -273,7 +290,9 @@ export async function openMember(options: OpenOptions): Promise<Member> {
         if (!stopping) supervisor.restart();
       },
       stop() {
-        return (stopping ??= stop());
+        const stopped = (stopping ??= stop());
+        person?.forbid();
+        return stopped;
       },
     });
     const stop = async () => {
@@ -291,6 +310,7 @@ export async function openMember(options: OpenOptions): Promise<Member> {
       clearTimeout(late);
       await supervisor.stop();
     };
+    person?.give();
     say({ state: "starting" });
   });
 }

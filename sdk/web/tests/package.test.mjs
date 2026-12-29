@@ -34,6 +34,8 @@ const FILES = [
   "THIRD-PARTY-LICENCES.txt",
   "dist/clicks.d.ts",
   "dist/clicks.js",
+  "dist/deletion.d.ts",
+  "dist/deletion.js",
   "dist/emoji.d.ts",
   "dist/emoji.js",
   "dist/errors.d.ts",
@@ -124,7 +126,7 @@ test("the document of the API has every name", () => {
     ...["OpenOptions", "Member"].map((name) => names(declared("index", name))),
     ...["GroupSummary", "GroupInfo", "GroupMember", "Invite", "Sent"].map((name) => names(declared("types", name))),
     ...["AnyMessage", "MessageSender", "TextMessage"].map((name) => names(declared("types", name))),
-    ...["Person", "Comparison", "Code", "Confirmed", "Notice"].map((name) => names(declared("types", name))),
+    ...["Person", "Deletion", "Comparison", "Code", "Confirmed", "Notice"].map((name) => names(declared("types", name))),
   ];
   for (const some of listed) assert.ok(some.length > 0);
   const outcomes = words(declared("types", "LabelsDiffer"));

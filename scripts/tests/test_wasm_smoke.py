@@ -18,6 +18,7 @@ STUB = """const refuse = async () => {
   throw Object.assign(new Error("a member opens only in a dedicated worker"), { why: "settings" });
 };
 exports.openMember = refuse;
+exports.deleteMember = refuse;
 exports.onEnd = () => {};
 exports.AgentHandle = class { free() {} call() {} };
 exports.HumanHandle = class { free() {} call() {} };
@@ -28,6 +29,7 @@ exports.Opened = class {
 # One function's type, that function, and the names it is exported by.
 EXPORTS = (
     "openMember",
+    "deleteMember",
     "onEnd",
     "__wbg_agenthandle_free",
     "__wbg_humanhandle_free",

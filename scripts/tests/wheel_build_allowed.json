@@ -2645,6 +2645,8 @@
   "\"THIRD-PARTY-LICENCES.txt\",",
   "\"dist/clicks.d.ts\",",
   "\"dist/clicks.js\",",
+  "\"dist/deletion.d.ts\",",
+  "\"dist/deletion.js\",",
   "\"dist/emoji.d.ts\",",
   "\"dist/emoji.js\",",
   "\"dist/errors.d.ts\",",

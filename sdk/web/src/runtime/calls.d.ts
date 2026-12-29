@@ -6,6 +6,10 @@ export const AGENT: Readonly<Record<string, Request>>;
 export const PERSON: Readonly<Record<string, Request>>;
 
 export function run(
-  module: { openMember: (...args: never[]) => unknown; onEnd: (tell: never) => void },
+  module: {
+    openMember: (...args: never[]) => unknown;
+    deleteMember: (...args: never[]) => unknown;
+    onEnd: (tell: never) => void;
+  },
   scope?: unknown,
 ): void;

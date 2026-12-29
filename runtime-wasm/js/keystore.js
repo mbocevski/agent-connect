@@ -6,10 +6,13 @@
 // One IndexedDB database per name: the `wrapping` store holds the
 // non-extractable AES-GCM key (as a CryptoKey: IndexedDB keeps it
 // non-extractable), the `secrets` store each wrapped secret as {iv, ct},
-// with the secret's name as the AES-GCM additional data.
+// with the secret's name as the AES-GCM additional data. A deletion that is under
+// way leaves a mark in `wrapping` in place of all that: nothing opens then, and no
+// key is made.
 
 const WRAPPING = "wrapping";
 const SECRETS = "secrets";
+const DELETING = "deleting";
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -26,13 +29,38 @@ function committed(tx) {
   });
 }
 
+// `found`: what is under `DELETING`.
+function refuseMarked(found) {
+  if (found !== undefined) throw new Error("lost state: a deletion of this member didn't finish");
+}
+
 class IdbRecords {
   constructor(db) {
     this.db = db;
   }
 
+  close() {
+    this.db.close();
+  }
+
+  async marked() {
+    const tx = this.db.transaction(WRAPPING, "readonly");
+    return (await done(tx.objectStore(WRAPPING).get(DELETING))) !== undefined;
+  }
+
+  // One transaction, on the disk when this returns: the keys are gone and the mark
+  // is there, or nothing has changed.
+  async mark() {
+    const tx = this.db.transaction([WRAPPING, SECRETS], "readwrite", { durability: "strict" });
+    tx.objectStore(SECRETS).clear();
+    tx.objectStore(WRAPPING).clear();
+    tx.objectStore(WRAPPING).put(true, DELETING);
+    await committed(tx);
+  }
+
   async load() {
     const tx = this.db.transaction([WRAPPING, SECRETS], "readonly");
+    refuseMarked(await done(tx.objectStore(WRAPPING).get(DELETING)));
     const key = (await done(tx.objectStore(WRAPPING).get("key"))) ?? null;
     const names = await done(tx.objectStore(SECRETS).getAllKeys());
     const values = await done(tx.objectStore(SECRETS).getAll());
@@ -45,6 +73,7 @@ class IdbRecords {
   // over wrapped secrets. Returns the key that is stored.
   async saveKey(key) {
     const tx = this.db.transaction([WRAPPING, SECRETS], "readwrite");
+    refuseMarked(await done(tx.objectStore(WRAPPING).get(DELETING)));
     const stored = await done(tx.objectStore(WRAPPING).get("key"));
     if (stored !== undefined) {
       await committed(tx);
@@ -123,6 +152,8 @@ class MemoryRecords {
     this.state = memory.get(name);
   }
 
+  close() {}
+
   async load() {
     const records = [...this.state.secrets].map(([n, r]) => [n, r.iv, r.ct]);
     return { key: this.state.key, records };
@@ -181,6 +212,33 @@ export async function ksOpen(name, inMemory, make) {
     if (none) return null;
     throw e;
   }
+}
+
+// Whether a deletion of the keystore `name` began and didn't finish. None is made.
+export async function ksMarked(name) {
+  const records = await ksOpen(name, false, false);
+  try {
+    return (await records?.marked()) ?? false;
+  } finally {
+    records?.close();
+  }
+}
+
+// Deletes all in the keystore `name` and leaves the mark. If there is none, one
+// is made for the mark with `make`, and else nothing.
+export async function ksMark(name, make) {
+  const records = await ksOpen(name, false, make);
+  try {
+    await records?.mark();
+  } finally {
+    records?.close();
+  }
+}
+
+// Done when the keystore `name` is gone. The browser waits until nobody has it
+// open: a worker that ended can still have it for a moment.
+export async function ksDelete(name) {
+  await done(globalThis.indexedDB.deleteDatabase(name));
 }
 
 export async function ksNewKey() {
