@@ -11,6 +11,8 @@ import { machinePaths } from "./paths.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
+const count = (text, part) => text.split(part).length - 1;
+
 function made(t, relay, before = () => {}) {
   const out = join(mkdtempSync(join(tmpdir(), "site-")), "out");
   t.after(() => rmSync(dirname(out), { recursive: true }));
@@ -49,8 +51,8 @@ test("the page and the headers have the relay that was given, and no example's",
   const headers = text("headers.txt");
   assert.match(headers, /^Content-Security-Policy: .*connect-src 'self' https:\/\/relay\.test:8443 wss:\/\/relay\.test:8443;/m);
   for (const line of headers.trimEnd().split("\n")) assert.match(line, /^[A-Za-z-]+: \S.*$/);
-  for (const name of ["index.html", "main.js"]) assert.doesNotMatch(text(`site/${name}`), /example\.org/);
-  assert.doesNotMatch(headers, /example\.org/);
+  for (const name of ["index.html", "main.js"]) assert.equal(count(text(`site/${name}`), "example.org"), 0, name);
+  assert.equal(count(headers, "example.org"), 0);
   assert.ok(!files.includes("headers.txt"));
 });
 
