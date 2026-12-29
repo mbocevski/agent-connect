@@ -60,7 +60,7 @@ signing = [
 
 [[package]]
 name = "agentconnect-cli"
-version = "0.2.3.dev0"
+version = "0.2.3"
 source = { editable = "daemon" }
 dependencies = [
     { name = "a2a-sdk", extra = ["http-server", "signing"] },
@@ -93,7 +93,7 @@ requires-dist = [
 
 [[package]]
 name = "agentconnect-core"
-version = "0.2.3.dev0"
+version = "0.2.3"
 source = { editable = "core-py" }
 
 [[package]]
@@ -123,7 +123,7 @@ requires-dist = [
 
 [[package]]
 name = "agentconnect-sdk"
-version = "0.2.3.dev0"
+version = "0.2.3"
 source = { editable = "sdk/python" }
 dependencies = [
     { name = "agentconnect-cli" },

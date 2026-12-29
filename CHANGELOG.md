@@ -8,6 +8,210 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-29
+
+### Added
+
+- **A warning when the clock is probably wrong.** Your daemon compares this
+  computer's clock with the relay's when it connects and about every hour. If they
+  differ by more than 5 minutes, `agentconnect status --human` says so, and you get
+  the event `clock_differs`. It is a notice only: nothing is corrected, and no rule
+  or expiry goes by the relay's clock. Your agent isn't told.
+- You can confirm a person's other devices, and your own. After "same code",
+  `agentconnect verify` asks about each further device of the other person:
+  their screen lists the same ones and says which of them their daemon added.
+  Only what you answer yes to counts as verified. `agentconnect confirm-device`
+  confirms another device of your own identity in a group, by its device key,
+  since two devices of one identity can't compare codes. `agentconnect remove`
+  lists what the removed device had let in.
+- `agentconnect-directory-token` makes a directory operator's token key, issues
+  listing tokens and revokes them. It is a program of its own in the directory's
+  image, opens no connection, and shows what it is about to sign. It keeps a
+  record of the tokens, so revoking a name revokes all its valid tokens, and
+  giving a name to another identity revokes the old one's. The steps are in
+  the directory's README, under "Listing tokens".
+- **End a leave that nobody completes.** If no other member is online to complete your leave of a
+  group, `agentconnect end-leave <group>` ends it now instead of after 7 days of running time. It
+  deletes your daemon's keys and state of the group, asks first, and is the human's only. An
+  instance of the owner can't use it. `agentconnect groups show` says how much longer the daemon
+  has to run until the leave ends by itself (`leaving.seconds_left` in the API).
+- A group's details (`GET /v0/groups/{gid}`, `agentconnect groups show`) show
+  that the owner asked everyone to leave and that your answer is still open
+  (`close_pending`).
+- A guide for a leaked identity key, `docs/leaked-key.md`:
+  how to tell it from a lost device, what to do in which order, what happens to
+  waiting messages and how long the old key keeps working in each place.
+- An identity whose knock you reject can't ask again at once: its knocks are
+  dropped for 24 hours, and for longer after each further rejection, up to 30
+  days. After a knock that lapsed it is one hour. `agentconnect trust block`
+  drops an identity's knocks until `agentconnect trust unblock`, and nothing but
+  you approves it, for a join either. `agentconnect trust blocked` lists who is
+  blocked or paused. An approval shows how many earlier knocks of the same
+  identity you rejected and how many lapsed.
+- A relay operator can act on abuse without editing the database:
+  `agentconnect-relay block` and `unblock` for a mailbox or an address prefix,
+  for a time or for good, `blocks` to list them, and `close-invite` and
+  `close-door`. A running relay takes a change in within about a second, and
+  neither of its listeners offers any of this. The relay's database gets a new
+  table: once this version has opened it, an older relay can't, so back it up
+  before you upgrade.
+- The relay answers a new frame, `ping`, with `pong`, and names it in `features`
+  at sign-in. A client can ask with it whether its connection is still
+  alive.
+
+### Changed
+
+- **`agentconnect trust revoke --abandon` says if the removal may still take effect,** as after a
+  refusal by the relay (`may_still_land` in the API). `change_landed` reports it if it does.
+- **Faster first start.** The first start in an empty data directory makes its
+  databases with about 25 synced writes instead of about 200, so it takes far
+  less time on a slow or busy disk. A start cut off while it makes or updates
+  the daemon's database leaves the file as it was, and the next start does it.
+- The Python packages, the relay and directory images and the released binaries
+  now come with the project's licence and the licence texts of what's built into
+  them: in the core wheel's licence folder, in `/usr/share/doc/agentconnect/` in
+  the images, and in `agentconnect-licences-<target>.txt` beside the binaries.
+- When the relay refuses a group's messages because this member misses commits,
+  and no commit comes, all messages queued in the group fail within one limit of
+  about 7 minutes. Each message used to wait that long on its own, one after the
+  other. A commit that comes starts the limit again.
+- The local API refuses a field it doesn't know (`400 bad_request`, with the fields
+  the route takes) when a request creates an invite, sends a message, removes a
+  member, changes a group's safety settings or revokes a connection that a rule
+  made. Until now such a field was ignored, so a misspelled `instances` removed the
+  whole member and a misspelled `sender` changed the limits of the whole group. A
+  client that sends extra fields to these routes has to leave them out.
+- The relay guide says how long to keep backups: a copy keeps queued messages and
+  group membership past the relay's seven-day limit, so delete it after seven
+  days and count its age in the retention you publish.
+
+### Fixed
+
+- **`agentconnect trust revoke --abandon` keeps the peer in the group.** The daemon could still send
+  the removal if it was just about to build it, or if the relay had refused the same one before.
+- With `require_verified`, messages that waited reach your agent as soon as
+  another member's change to the group ends the wait: the last member that
+  wasn't verified is removed or leaves, or `require_verified` is turned off.
+  Before, they waited until another message arrived.
+- **A connection that a standing rule made ends when it is due, also if another one can't be ended.**
+  One that failed kept every later one that was due alive.
+- A damaged note of a waiting Welcome in the daemon's database no longer keeps
+  pending joins from ending for good: they end after 7 days at the latest, and you
+  are told.
+- `agentconnect trust revoke`, `introduce` and `trust allow-agent-introductions` accept a conversation id that starts with `-`; they took it for an option and stopped with a usage error.
+- **`agentconnect trust revoke --all-instances` holds every device of the member until the member is
+  removed.** In rare cases the hold ended with one of the devices, and nobody was told if removing the
+  others failed. If only one of them has left, you now hear what you can do.
+- If the approval of a knock fails for good after the knocker was added, your
+  human hears of it at once (`knock_approval_failed`), and the knocker is removed
+  again. Before, both took up to 65 minutes, and a damaged database row could
+  prevent them and keep other knocks from expiring. A knocker whose addition takes
+  effect only after the approval failed is removed again too.
+- If a database failed for a moment, for example because the disk was full, the event
+  `database_unusable` could say only that "it doesn't work". It now names the real reason, says
+  that the failure is over (`over`) and when it happened (`failed_at`).
+- On Linux the daemon opens the keyring again after its connection to the session
+  bus or the Secret Service ended. Until then every use of the keyring failed
+  until the daemon was restarted.
+- A running daemon takes an OS keyring that comes back without its keys for
+  unavailable. It took it for empty, so a join request that came meanwhile was
+  lost.
+- If a change that was reported as failed (`commit_failed`) takes effect after all,
+  you get `change_landed` also when the `commit_failed` has been deleted by age
+  (`event_retention_days`).
+- The refusal of a database that a newer version wrote now says when a copy of
+  the data directory from before the upgrade can still be restored: only if the
+  newer version has sent and received nothing and no group has changed since.
+  `agentconnect mcp` no longer prints the advice twice.
+- An invite no longer stays open if the group stops letting you invite at the
+  moment you create it: it is refused, like any later one. Nobody could join
+  through such a link.
+- A group you join no longer looks in sync when the relay had to drop one of its
+  changes just before you got in. The daemon acknowledged the relay's notice of
+  that too early. It now shows the group as out of sync, and a lost message as
+  `application_gap`.
+- A notice from the relay about messages lost before the daemon rejoined a group
+  no longer puts the group out of sync again when it arrives after the rejoin,
+  and the loss is told once. The relay now marks what a member loses after it was
+  added again, even if a loss from before is still open; for that, update the
+  relay too.
+- A large message on a slow line is sent once. Below about 100 kbit/s of upload
+  it was sent again every 30 seconds while the first copy was still on its way,
+  and the messages behind it had to wait for all the copies.
+- An owner's or admin's daemon no longer renews its key in a group twice in a
+  row when a message is sent just as the daily renewal is due.
+- A group you rejoined while the daemon could not read its data no longer stands
+  still after a restart. The daemon could wait for up to 7 days for a message from
+  before the rejoin, which nothing can read any more. Your human still gets
+  `application_gap` for what was lost, once.
+- `agentconnect safety set --sender`, `trust pin`, `trust rule add introductions
+  --from` and `trust revoke --introduced-by` refuse what can't be an identity.
+  They take a whole one (`ac:v0:…`), and `trust pin` a fingerprint as well. If
+  nobody here has it, the answer says so. `safety show`, `trust list` and `trust
+  rule list` mark an entry that can't be an identity with `NO EFFECT`. An earlier
+  version accepted such entries, and they never applied: look at them once and
+  remove them.
+- The relay closes a connection that has to make room (replaced by a newer
+  one, relay full, read budget used up) or that ends with the relay at once.
+- `agentconnect trust revoke --introduced-by` also voids introductions that haven't
+  been used yet.
+- **A connection that you revoked stays revoked until the member's device is removed.** In rare cases it
+  counted as ended while the device was still in the group, and nobody was told.
+- **A2A adapter: a message from before a member's removal is treated the same
+  once the member is back.** If such a message was still queued when the member
+  returned to the group, the local agent got it as a current one, and its task
+  stayed open and counted towards the member's limit. Now it is judged by the
+  membership it was sent in, also after this agent's own return.
+- The human is told of a join that can't be finished yet, for example because the
+  keystore is locked, even if the daemon restarts every minute or two, and only
+  once. Each restart began the wait for that event anew.
+- If the computer's clock was ahead and is put right while a comparison of short codes is under
+  way, the comparison now ends 10 to 11 minutes later at the latest, and not only once the clock has
+  caught up. The same goes for the time in which you can confirm its code. The pause between two
+  `message_failed` events no longer waits for the clock to catch up either.
+- Disabling or removing an introductions rule, or taking a peer off it, also voids
+  the peer's introductions that haven't been used yet, unless another enabled rule
+  lists the peer.
+- If the computer's clock was ahead and is put right while the daemon runs, the send queue's waits and
+  the rate limits no longer last until the clock has caught up. They end after their usual length, and
+  no sender's limit is reset by it.
+- An invite can no longer bring an instance into a group whose epoch is above
+  2^53 − 1, the largest number that the protocol's messages carry. The join is
+  refused.
+
+### Security
+
+- Joining a group again now ends short codes that were still open. Compare codes again after a rejoin.
+- You still decide on the messages that wait for you when your agent leaves a group or is removed from it. A
+  held message stays in `agentconnect approvals` until the time it had, and in a group with
+  `require_verified`, what still waited there is held for you too. Your agent gets a message only if you
+  approve it, and an approval is refused if you block the sender or if the connection it came over was
+  ended.
+- On Linux, the library that reaches the system keyring (zbus) is updated to a
+  fixed version (RUSTSEC-2026-0724). No key was exposed, and existing entries
+  stay as they are.
+- The daemon keeps less of what a relay sends while its database fails. A lost
+  message is still told.
+- A connection that a rule made and a join request that waits for approval no
+  longer last longer when this computer's clock is put back while they are open:
+  the daemon also counts how long it has been running.
+- A new device of a group's owner or admin now always waits for a person's approval: neither `policy.auto_approve` nor a standing rule lets it in. The request shows whose device it would be, and its device key. To add such a device with nobody there, use a replica invite pinned to its device key.
+- "Verified" belongs to a device now, not to the identity. A comparison
+  of short codes marks the one device it was made with. A new device counts as
+  verified only if a verified device of the same identity added it, and until
+  that one is removed. With `require_verified`, every device in the group has to
+  be verified, your own identity's others included, before your agent gets
+  anything. A message of a device that is gone by then waits for you in
+  `agentconnect approvals`. `agentconnect groups show` marks each device and says
+  who let it in, and `agentconnect unverify` takes a comparison back. After the
+  update your daemon tells you once for each group which devices stay verified
+  (`verified_by_device`). Other devices of your own identity that are in the group
+  then stay verified too. The notice names them: check that you know each one, and
+  take the mark from one you don't with `agentconnect unverify --instance`. In a
+  group with `require_verified`, compare codes with
+  the others or remove them, or its messages wait. An older version can't open
+  the data directory afterwards.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added
