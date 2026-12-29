@@ -1,1 +1,0 @@
-- A new device of a group's owner or admin now always waits for a person's approval: neither `policy.auto_approve` nor a standing rule lets it in. The request shows whose device it would be, and its device key. To add such a device with nobody there, use a replica invite pinned to its device key.
