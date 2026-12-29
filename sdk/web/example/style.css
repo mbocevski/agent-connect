@@ -1,0 +1,24 @@
+body {
+  max-width: 44rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color-scheme: light dark;
+}
+section,
+form {
+  margin: 1.5rem 0;
+}
+label {
+  display: block;
+  margin: 0.5rem 0;
+}
+code {
+  overflow-wrap: anywhere;
+}
+#problem {
+  color: #c62828;
+}
+#digits {
+  font-size: 1.75rem;
+}

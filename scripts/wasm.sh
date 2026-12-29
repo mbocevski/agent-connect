@@ -21,7 +21,8 @@ BUDGET=2270000
 target=wasm32-unknown-unknown
 # A warning on this target fails the build, as clippy's does for the native one
 # (code only the native build uses has to be gated, or it is dead code here).
-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=-Dwarnings
+# Without the paths of this machine, which name its user, in the module.
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Dwarnings --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/build"
 out="${CARGO_TARGET_DIR:-target}"
 bindings="$out/runtime-wasm/nodejs"
 

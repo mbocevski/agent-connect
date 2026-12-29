@@ -10,7 +10,8 @@
 set -eu
 
 target=wasm32-unknown-unknown
-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=-Dwarnings
+# Without the paths of this machine, which name its user, in the module.
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Dwarnings --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/build"
 out="${CARGO_TARGET_DIR:-target}"
 bindings=sdk/web/src/wasm
 

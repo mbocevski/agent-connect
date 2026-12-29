@@ -21,6 +21,8 @@ const member = await openMember({
 await member.acceptInvite(link);
 ```
 
+[`example`](example/README.md) is a page that does all this.
+
 `onMessage` and `onGroups` are called only once `openMember` is done, `onPerson`
 once before that.
 
@@ -31,6 +33,9 @@ once before that.
 - **A Content Security Policy** has to allow at least
   `script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'`
   and in `connect-src` the relay too, with its `wss:` and its `https:` address.
+- **With `require-trusted-types-for 'script'`,** which keeps text from becoming
+  HTML, the page needs a default policy that lets the worker start. Without one,
+  `openMember` fails with `worker`. The [example](example/main.js) has one.
 - **Bundlers** find the worker and the module by themselves. It was tried with
   Vite 8, webpack 5 and Rspack 2. The module has 8 MB, which some warn about.
 - **One tab at a time** runs a member. Another one waits, says so in `onState`
@@ -187,7 +192,8 @@ ask on. `onNotices` says when to look.
 This app can't confirm a device without comparing, block or remove anybody, or
 approve what waits for approval.
 
-Only what the package's main file exports is its interface. Everything else can
+[API.md](API.md) lists every function, field and error code. Only what the
+package's main file exports is its interface. Everything else can
 change in any release.
 
 `just web` builds it and checks what it holds. The runtime is

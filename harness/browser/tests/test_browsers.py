@@ -19,17 +19,16 @@ import os
 import random
 import re
 import shutil
-import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar, NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
-from playwright.async_api import BrowserContext, Error, Page, async_playwright
+from playwright.async_api import Error, Page
 
+from agentconnect_harness.browsers import NO_FILES, NO_KEYS, STORED, Browser, serving
 from agentconnect_harness.directory import run_directory
 from agentconnect_harness.limits import SCHEMA_VERSION
 from agentconnect_harness.relay import RelayProcess, run_relay
@@ -360,16 +359,6 @@ self.onmessage = async ({ ports: [port] }) => port.postMessage(await said());
 """
 
 
-class _Quiet(SimpleHTTPRequestHandler):
-    extensions_map: ClassVar[dict[str, str]] = {
-        **SimpleHTTPRequestHandler.extensions_map,
-        ".wasm": "application/wasm",
-    }
-
-    def log_message(self, format: str, *args: Any) -> None:
-        pass
-
-
 @pytest.fixture(scope="module")
 def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """The page and the module, served from 127.0.0.1."""
@@ -388,106 +377,13 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     (root / "shipped" / "elsewhere.js").write_text(ELSEWHERE)
     for script in ("calls.js", "worker.js"):
         shutil.copy(REPO / "runtime-wasm" / "js" / script, root / "shipped")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/"
-    finally:
-        server.shutdown()
+    with serving(root) as url:
+        yield url
 
 
-ENGINES = ("chromium", "firefox", "webkit")
-
-
-class Browser(NamedTuple):
-    engine: str
-    page: Page
-    # Ends the browser and starts it with the same profile; gives the new page.
-    again: Callable[[], Awaitable[Page]]
-
-
-# Said of a tab that crashed, so that its test's failure isn't read as one.
-LOST = "the browser's own process ended; no check of the member failed"
-
-
-def machine_now() -> str:
-    """The memory the machine has left and who holds most of it, for a tab that
-    crashed: its own log says nothing about either."""
-    lines: list[str] = []
-    with suppress(OSError):
-        wanted = ("MemTotal:", "MemAvailable:", "SwapFree:", "Shmem:")
-        meminfo = Path("/proc/meminfo").read_text().splitlines()
-        lines += [line for line in meminfo if line.startswith(wanted)]
-    with suppress(OSError):
-        # Where the browsers' profiles are (scripts/ram-tmp.sh); only measured.
-        shm = shutil.disk_usage("/dev/shm")  # noqa: S108
-        lines.append(f"shared memory: {shm.used >> 20} MiB used of {shm.total >> 20} MiB")
-    holders: list[tuple[int, str]] = []
-    for proc in Path("/proc").glob("[0-9]*"):
-        with suppress(OSError):
-            status = (proc / "status").read_text()
-            held = re.search(r"^VmRSS:\s+(\d+) kB", status, re.MULTILINE)
-            if held:
-                name = status.partition("\n")[0].removeprefix("Name:").strip()
-                holders.append((int(held[1]) // 1024, f"{name} ({proc.name})"))
-    lines += [f"{mib} MiB {who}" for mib, who in sorted(holders, reverse=True)[:8]]
-    return "\n".join(lines)
-
-
-@pytest.fixture(params=[pytest.param(e, marks=pytest.mark.xdist_group(e)) for e in ENGINES])
-async def browser(
-    request: pytest.FixtureRequest, site: str, tmp_path: Path
-) -> AsyncIterator[Browser]:
-    """The page in each engine, in a fresh profile on disk: WebKit gives OPFS
-    to a persistent context only. `AC_BROWSERS` (comma-separated) narrows the
-    set, for a machine with only some of them installed. What the page and
-    its workers log is printed, so a failing test shows it."""
-    engine = str(request.param)
-    wanted = os.environ.get("AC_BROWSERS", ",".join(ENGINES)).split(",")
-    if engine not in wanted:
-        pytest.skip(f"{engine} is not in AC_BROWSERS")
-    # A browser connects to the session's D-Bus as it starts, where its own
-    # password store would look for the desktop's keyring. It gets an address
-    # with nothing behind it, neither that keyring nor the guard that fails a
-    # test which looks for one (conftest.py).
-    env: dict[str, str | float | bool] = {
-        **os.environ,
-        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}",
-    }
-    async with async_playwright() as p:
-
-        async def start() -> Page:
-            context = await getattr(p, engine).launch_persistent_context(
-                str(tmp_path / "profile"), env=env
-            )
-            contexts.append(context)
-            page = context.pages[0] if context.pages else await context.new_page()
-            page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
-            page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
-            page.on("crash", lambda _: print(f"[{engine} page crashed] {LOST}\n{machine_now()}"))
-            page.on(
-                "worker",
-                lambda w: w.on("console", lambda m: print(f"[{engine} worker] {m.text}")),
-            )
-            await page.goto(site)
-            await page.wait_for_function("window.ready === true")
-            return page
-
-        async def again() -> Page:
-            await contexts.pop().close()
-            return await start()
-
-        contexts: list[BrowserContext] = []
-        try:
-            yield Browser(engine, await start(), again)
-        finally:
-            for context in contexts:
-                await context.close()
-
-
-@pytest.fixture
-def page(browser: Browser) -> Page:
-    return browser.page
+@pytest.fixture(scope="module")
+def ready() -> str:
+    return "window.ready === true"
 
 
 async def reload(page: Page) -> None:
@@ -942,13 +838,6 @@ async def joined(owner: Member, group: str, joiner: Member) -> None:
     )
 
 
-@pytest.fixture
-def listed_relay(site: str, tmp_path: Path) -> Iterator[RelayProcess]:
-    """A relay that lists the page's origin."""
-    with run_relay(tmp_path, {"AC_RELAY_WEB_ORIGINS": site.rstrip("/")}) as relay:
-        yield relay
-
-
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize("kind", ["invite/", "join/"])
 async def test_a_worker_ended_around_a_secrets_write_leaves_nobody_waiting(
@@ -1197,12 +1086,6 @@ async def texts(member: Member, count: int) -> list[str]:
 
 
 # -- the shipped module ---------------------------------------------------------
-
-STORED = """async () => {
-  const files = [];
-  for await (const [name] of (await navigator.storage.getDirectory()).entries()) files.push(name);
-  return [(await indexedDB.databases()).map((d) => d.name).sort(), files.sort()];
-}"""
 
 
 class Shipped:
@@ -1552,14 +1435,6 @@ UNFINISHED = """async (name) => {
   await done(db.transaction("secrets", "readwrite").objectStore("secrets").put({ iv, ct }, mark));
   db.close();
 }"""
-
-NO_FILES = """async (name) =>
-  (await navigator.storage.getDirectory()).removeEntry(name, { recursive: true })"""
-NO_KEYS = """(name) => new Promise((done, fail) => {
-  const gone = indexedDB.deleteDatabase(name);
-  gone.onsuccess = () => done();
-  gone.onerror = gone.onblocked = () => fail(new Error("not deleted"));
-})"""
 
 
 @pytest.mark.timeout(120)

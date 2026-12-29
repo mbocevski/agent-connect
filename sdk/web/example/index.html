@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>AgentConnect in a web page</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <h1>AgentConnect in a web page</h1>
+    <p>
+      This page is a test: use it for nothing that matters. Your member and its keys are in this
+      browser only. If you clear this site's data, the member is gone here for good, but the others
+      still see it in their groups until somebody removes it. Whoever serves this page could change
+      it so that it reads your messages, also those that others write to you, and sends some in
+      your name.
+    </p>
+    <p id="state" role="status">Not open.</p>
+    <p id="recording" role="status"></p>
+    <p id="problem" role="alert"></p>
+
+    <form id="open" autocomplete="off">
+      <h2>Open your member</h2>
+      <label>Relay <input name="relay" required value="wss://relay.example.org" /></label>
+      <label>Account <input name="account" required value="main" pattern="[a-z0-9\-]{1,64}" /></label>
+      <label>Name the others see <input name="displayName" required value="Ada" /></label>
+      <label>Identity you remember <input name="identity" placeholder="none: a new member" /></label>
+      <button>Open</button>
+      <button type="button" id="fresh" hidden></button>
+    </form>
+
+    <main id="app" hidden>
+      <p>You are <code id="identity"></code>. <span id="kept"></span></p>
+      <p>
+        <button type="button" id="restart">Start again</button>
+        <button type="button" id="stop">Stop</button>
+      </p>
+
+      <form id="invite">
+        <h2>Join a group</h2>
+        <label>Invite link <input name="url" required autocomplete="off" /></label>
+        <button>Look at it</button>
+        <p id="invited"></p>
+        <button type="button" id="join" hidden>Ask to join</button>
+      </form>
+
+      <section>
+        <h2>Groups</h2>
+        <ul id="groups"></ul>
+      </section>
+
+      <section id="group" hidden>
+        <h2 id="group-name"></h2>
+        <p id="group-help"></p>
+        <h3>People</h3>
+        <ul id="people"></ul>
+        <h3>Messages</h3>
+        <ol id="messages"></ol>
+        <form id="send">
+          <label>Message <input name="text" required autocomplete="off" /></label>
+          <button>Send</button>
+        </form>
+        <p id="sent" role="status"></p>
+        <!-- For the person only: none of these is inside a form. -->
+        <p>
+          <button type="button" id="leave">Leave</button>
+          <button type="button" id="stay" hidden>Stay</button>
+          <button type="button" id="differ">We saw different codes</button>
+        </p>
+      </section>
+
+      <section id="comparison" hidden>
+        <h2>Compare codes with <span id="with"></span></h2>
+        <p id="step" role="status"></p>
+        <p id="others"></p>
+        <div id="code" hidden>
+          <p><strong id="digits"></strong></p>
+          <ol id="emoji"></ol>
+          <p>Your label: <code id="mine"></code>. Their label: <code id="theirs"></code>.</p>
+          <p>
+            On a call or in person: do they see the same code? And do they see the same two labels,
+            the other way round?
+          </p>
+          <button type="button" id="same">Yes to both</button>
+          <button type="button" id="labels">Same code, other labels</button>
+          <div id="read" hidden>
+            <label>Their own label, as they read it <input id="read-theirs" autocomplete="off" /></label>
+            <label>Your label, as they read it <input id="read-mine" autocomplete="off" /></label>
+            <button type="button" id="read-send">Send the labels</button>
+          </div>
+        </div>
+        <button type="button" id="different">The codes differ</button>
+        <button type="button" id="started" hidden>They say they started it too</button>
+        <button type="button" id="cancel">Give up</button>
+        <button type="button" id="again" hidden>Compare again</button>
+      </section>
+
+      <section>
+        <h2>Notices for you</h2>
+        <ol id="notices"></ol>
+        <button type="button" id="read-notices" hidden>I have read these</button>
+      </section>
+    </main>
+  </body>
+</html>

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { LIST, file } from "../../../runtime-wasm/tests/exports.mjs";
+import { machinePaths } from "./paths.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(readFileSync(`${root}/package.json`, "utf8"));
@@ -108,6 +109,33 @@ test("the types that an application sees need only those written for it", () => 
   assert.deepEqual([...needed].sort(), ["errors", "index", "types", "worker"]);
 });
 
+// Each name that an application can use, and each code: one that isn't in the API's
+// document fails here, and so does a code there that doesn't exist.
+test("the document of the API has every name", () => {
+  const api = text("API.md");
+  const written = new Set([...api.matchAll(/`([a-zA-Z_]+)[^`]*`/g)].map(([, name]) => name));
+  const declared = (file, name) => {
+    const [, body] = text(`dist/${file}.d.ts`).split(new RegExp(`(?:interface|type) ${name}\\b`));
+    return body.split(/\n(?:export|declare|interface|type) /)[0];
+  };
+  const names = (body) => [...body.matchAll(/^ {4}(?:readonly )?(\w+)\??[:(]/gm)].map(([, name]) => name);
+  const words = (body) => [...body.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/"(\w+)"/g)].map(([, word]) => word);
+  const listed = [
+    ...["OpenOptions", "Member"].map((name) => names(declared("index", name))),
+    ...["GroupSummary", "GroupInfo", "GroupMember", "Invite", "Sent"].map((name) => names(declared("types", name))),
+    ...["AnyMessage", "MessageSender", "TextMessage"].map((name) => names(declared("types", name))),
+    ...["Person", "Comparison", "Code", "Confirmed", "Notice"].map((name) => names(declared("types", name))),
+  ];
+  for (const some of listed) assert.ok(some.length > 0);
+  const outcomes = words(declared("types", "LabelsDiffer"));
+  assert.equal(outcomes.length, 5);
+  assert.deepEqual([...listed.flat(), ...outcomes].filter((name) => !written.has(name)), []);
+  const codes = ["Reason", "CallCode"].flatMap((name) => words(declared("errors", name)));
+  const [, errors] = api.split("## `AgentConnectError`");
+  const said = [...errors.matchAll(/^\| `(\w+)` \| /gm)].map(([, code]) => code).filter((code) => code !== "code");
+  assert.deepEqual(said.sort(), codes.sort());
+});
+
 test("it is private and depends on nothing at run time", () => {
   assert.equal(manifest.private, true);
   for (const kind of ["dependencies", "peerDependencies", "optionalDependencies", "bundleDependencies"]) {
@@ -133,6 +161,10 @@ test("what is installed to build it has an allowed licence", () => {
 // error's text. It makes a text and calls nothing.
 const BINDINGS = "dist/wasm/agentconnect_runtime_wasm.js";
 const PRINTS_A_FUNCTION = "\n            return `Function(${name})`;\n";
+
+test("no file says where it was built, or by whom", () => {
+  assert.deepEqual(packed.files.map(({ path }) => path).filter((path) => machinePaths(readFileSync(`${root}/${path}`)).length), []);
+});
 
 test("its code needs no eval and names no other origin", () => {
   for (const path of scripts) {

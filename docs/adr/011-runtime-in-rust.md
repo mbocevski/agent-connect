@@ -608,7 +608,9 @@ So an application on the browser host:
   `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src
   'self'; style-src 'self'; connect-src 'self' https://relay.example.org
   wss://relay.example.org; base-uri 'none'; form-action 'none';
-  frame-ancestors 'none'; require-trusted-types-for 'script'`;
+  frame-ancestors 'none'; require-trusted-types-for 'script'`; the last one
+  needs a default policy in the page that lets scripts of its own origin
+  start the worker;
 - gives the human's handle to its own interface only, never to an agent or
   a tool, and reckons with an agent that controls the browser: that one can
   click whatever the person can;
