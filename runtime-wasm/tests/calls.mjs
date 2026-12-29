@@ -141,7 +141,9 @@ for (const [port, asks] of [[false, true], [true, false], [false, undefined]]) {
 {
   const { ask, person, made } = worker({ port: true });
   assert.deepEqual((await ask("deleteMember", "main", PEER)).slice(0, 2), [false, "no such call"]);
+  // Only `true` says that the person read that nobody knows which member it is.
   assert.deepEqual(await person("deleteMember", "main", PEER, "more"), [true, undefined]);
-  assert.deepEqual(made, [["deleted", "main", PEER]]);
+  assert.deepEqual(await person("deleteMember", "main", PEER, true, "more"), [true, undefined]);
+  assert.deepEqual(made, [["deleted", "main", PEER, false], ["deleted", "main", PEER, true]]);
 }
 console.log("calls: a page asks for what is listed, and names no route");

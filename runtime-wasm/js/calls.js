@@ -117,6 +117,6 @@ export function run({ openMember, deleteMember, onEnd }, scope = globalThis) {
     },
   };
   const agents = { ...own, ...asked(AGENT, () => agent) };
-  const persons = { ...asked(PERSON, () => human), deleteMember: (name, identity) => deleteMember(name, identity) };
+  const persons = { ...asked(PERSON, () => human), deleteMember: (name, identity, unread) => deleteMember(name, identity, unread === true) };
   onEnd(serve(agents, scope, persons, () => (port = true)));
 }

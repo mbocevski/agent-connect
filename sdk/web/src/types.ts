@@ -168,10 +168,8 @@ export interface Person {
 
 /** What a deletion takes away. Show `text` in full before the person confirms. */
 export interface Deletion {
-  /** The member it deletes. If another one is stored by then, `confirm()` fails with
-   * `another`, unless the keys are so damaged that nobody can read whose they are.
-   * `null` if that isn't known, as for one that never opened: then the text has its
-   * `name`. */
+  /** The member it deletes, and no other. `null` if that isn't known, as for one
+   * that never opened, or after `damaged`: then the text has its `name`. */
   readonly identity: string | null;
   /** How many groups it is in, or `null` if that can't be read now. */
   readonly groups: number | null;
@@ -179,8 +177,10 @@ export interface Deletion {
   /** CLICK, from after `deleteMember()` was done; the second one of a double click
    * doesn't count. Stops the member and deletes its identity, groups and messages
    * from this browser for good. It leaves no group and makes no new member.
-   * `held`, `another`, `settings`, `worker`: nothing was deleted. `interrupted`:
-   * nobody knows, and deleting again finishes it. */
+   * `held`, `another`, `damaged`, `settings`, `worker`: nothing was deleted. After
+   * `damaged` nobody can tell which member is stored: the next `deleteMember()` says
+   * so in its text, and deletes it all the same. `interrupted`: nobody knows, and
+   * deleting again finishes it. */
   confirm(): Promise<void>;
 }
 

@@ -110,8 +110,9 @@ function noticeOf({ seq, at, type, group_id, data }: Events[number]): Notice {
 export interface Deleting {
   readonly name: string;
   readonly identity: () => string | null;
-  /** Ends the member for good, and then deletes the one with this identity. */
-  readonly run: (identity: string | null) => Promise<void>;
+  /** Ends the member for good, and then deletes the one with this identity, or with
+   * `unread` the one that can't be read. */
+  readonly run: (identity: string | null, unread: boolean) => Promise<void>;
 }
 
 export class PersonSide {
@@ -129,6 +130,8 @@ export class PersonSide {
   #closed = false;
   /** A deletion was handed out, which waits for a click. */
   #offered = false;
+  /** A deletion found that the stored member can't be read. The next one says so. */
+  #unread = false;
   /** The deletion that was confirmed and isn't over. */
   #going: Promise<void> | undefined;
   #linger: ReturnType<typeof setTimeout> | undefined;
@@ -249,6 +252,7 @@ export class PersonSide {
     this.#offered = true;
     this.#hear();
     const identity = this.#deleting.identity();
+    const unread = this.#unread;
     const since = performance.now();
     const click = () => {
       if (this.#closed) throw refusal("not_running");
@@ -256,14 +260,16 @@ export class PersonSide {
       this.#hear();
       this.#clicks.take(since, true);
     };
-    return deletion({ identity, groups: holds.groups, text: lost(name, identity, holds) }, click, () => this.#delete(identity));
+    const told = { identity: unread ? null : identity, groups: holds.groups, text: lost(name, identity, holds, unread) };
+    return deletion(told, click, () => this.#delete(identity, unread));
   }
 
-  #delete(identity: string | null): Promise<void> {
-    return (this.#going ??= this.#deleting.run(identity).then(
+  #delete(identity: string | null, unread: boolean): Promise<void> {
+    return (this.#going ??= this.#deleting.run(identity, unread).then(
       () => this.close(true),
       (e) => {
         this.#going = undefined;
+        this.#unread = (e as { code?: unknown }).code === "damaged";
         throw e;
       },
     ));

@@ -20,12 +20,16 @@ const OWNS = {
   no: "",
 };
 
-/** What the person reads before they confirm. */
-export function lost(name: string, identity: string | null, { groups, owner }: Holds): string {
-  const who = identity === null ? `the member "${name}" of this site, whose identity isn't known,` : `the member ${identity}`;
+/** What the person reads before they confirm. With `unread`, what is stored couldn't
+ * be read, so it may be another member than `identity`. */
+export function lost(name: string, identity: string | null, { groups, owner }: Holds, unread: boolean): string {
+  const doubt = unread
+    ? `The member that is stored here can't be read, so nobody can tell whether it is ${identity} or another one, such as somebody else's who uses this browser. `
+    : "";
+  const who = identity === null || unread ? `the member "${name}" of this site, whose identity isn't known,` : `the member ${identity}`;
   const many = groups === null ? "its groups" : groups === 1 ? "its place in 1 group" : `its place in ${groups} groups`;
   return (
-    `This deletes ${who} from this browser: its identity, ${many} and all its messages here. It can't be undone. ` +
+    `${doubt}This deletes ${who} from this browser: its identity, ${many} and all its messages here. It can't be undone. ` +
     "The others still see it in their groups until somebody removes it, and nothing tells them. " +
     `To take part again you need a new invite to every group.${OWNS[owner === null ? "unknown" : owner ? "yes" : "no"]}`
   );
@@ -34,10 +38,15 @@ export function lost(name: string, identity: string | null, { groups, owner }: H
 const unknown = () =>
   new AgentConnectError("interrupted", "It isn't known whether this member was deleted. Try again: that finishes it.");
 const untouched = (code: "held" | "another" | "settings" | "worker") => new AgentConnectError(code, `Nothing was deleted. ${HELP[code]}`);
+const unreadable = () =>
+  new AgentConnectError(
+    "damaged",
+    "Nothing was deleted. What is stored here can't be read, so nobody can tell which member it is. Restart the browser and try again. If it stays like this, ask to delete it once more, and read what it says then.",
+  );
 
 /** Deletes the member `name` in a worker of its own from `start`: only the one
- * with `identity`, if that is known. */
-export async function deleteStored(start: () => Worker, name: string, identity: string | null): Promise<void> {
+ * with `identity`, if that is known. With `unread`, also one that can't be read. */
+export async function deleteStored(start: () => Worker, name: string, identity: string | null, unread: boolean): Promise<void> {
   let worker: Worker;
   try {
     worker = start();
@@ -58,11 +67,12 @@ export async function deleteStored(start: () => Worker, name: string, identity: 
         if (asked) return;
         asked = true;
         worker.postMessage(["human"], [port2]);
-        port.postMessage([1, "deleteMember", [name, identity ?? undefined]]);
+        port.postMessage([1, "deleteMember", [name, identity ?? undefined, unread]]);
       });
       port.onmessage = ({ data: [, done, , why] }: MessageEvent<[number, boolean, unknown, unknown]>) => {
         if (done) resolve();
         else if (why === "held" || why === "another" || why === "settings") reject(untouched(why));
+        else if (why === "damaged") reject(unreadable());
         else reject(unknown());
       };
       timer = setTimeout(failed, DELETE_MS);

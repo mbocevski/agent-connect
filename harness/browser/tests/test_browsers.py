@@ -28,7 +28,7 @@ from typing import Any, NamedTuple
 import pytest
 from playwright.async_api import Error, Page
 
-from agentconnect_harness.browsers import NO_FILES, NO_KEYS, STORED, Browser, serving
+from agentconnect_harness.browsers import NO_FILES, NO_KEYS, NO_WRAPPING, STORED, Browser, serving
 from agentconnect_harness.directory import run_directory
 from agentconnect_harness.limits import SCHEMA_VERSION
 from agentconnect_harness.relay import RelayProcess, run_relay
@@ -1523,7 +1523,7 @@ async def test_a_member_that_isnt_stored_is_not_made_when_it_is_asked_for(page: 
 
 # One deletion in a worker of its own, by the person's port: "deleted", the word it
 # refused with, or "stopped" where the worker's name says so.
-DELETE = """([name, identity, stops]) => new Promise((done) => {
+DELETE = """([name, identity, stops, unread]) => new Promise((done) => {
   const worker = new Worker("./shipped/stops.js", { type: "module", name: stops });
   const end = (said) => { worker.terminate(); done(said); };
   const { port1, port2 } = new MessageChannel();
@@ -1531,7 +1531,7 @@ DELETE = """([name, identity, stops]) => new Promise((done) => {
   worker.onmessage = ({ data: [what] }) => {
     if (what !== "ready") return end(what);
     worker.postMessage(["human"], [port2]);
-    port1.postMessage([1, "deleteMember", [name, identity]]);
+    port1.postMessage([1, "deleteMember", [name, identity, unread]]);
   };
 })"""
 
@@ -1544,8 +1544,11 @@ class Deleting(NamedTuple):
         settings = {"relay": {"url": "ws://127.0.0.1:9"}}
         return await self.page.evaluate(START, [name, settings, *identity])
 
-    async def delete(self, name: str, identity: str | None, stops: str = "") -> str:
-        return await self.page.evaluate(DELETE, [name, identity, stops])
+    async def delete(
+        self, name: str, identity: str | None, stops: str = "", *, unread: bool = False
+    ) -> str:
+        """With `unread`, the person read that nobody can tell which member it is."""
+        return await self.page.evaluate(DELETE, [name, identity, stops, unread])
 
     async def picture(self) -> list[str]:
         return await self.page.evaluate(PICTURE)
@@ -1601,7 +1604,9 @@ async def test_a_deletion_that_stopped_leaves_no_member_and_is_finished_later(
     assert await it.delete("main", main, stops) == "stopped"
     await it.lost("main", main)
     # The keystore can't be opened now, and it stops again.
-    assert await it.delete("main", main, "unopenable keys") == "stopped"
+    assert await it.delete("main", main, "unopenable keys") == "damaged"
+    await it.lost("main", main)
+    assert await it.delete("main", main, "unopenable keys", unread=True) == "stopped"
     await it.lost("main", main)
     assert await it.delete("main", main) == "deleted"
     assert await it.stored() == [[], []]
@@ -1626,14 +1631,43 @@ async def test_a_damaged_member_is_deleted_too(page: Page) -> None:
     assert await it.stored() == [[], []]
 
     main = await it.start("main")
-    assert await it.delete("main", main, "damaged half") == "stopped"
+    before = await it.picture()
+    assert await it.delete("main", main, "damaged half") == "damaged"
+    assert await it.picture() == before
+    assert await it.delete("main", main, "damaged half", unread=True) == "stopped"
     await it.lost("main", main)
     assert await it.delete("main", main) == "deleted"
     assert await it.stored() == [[], []]
 
     main = await it.start("main")
-    assert await it.delete("main", main, "unopenable") == "deleted"
+    assert await it.delete("main", main, "unopenable", unread=True) == "deleted"
     assert await it.stored() == [[], []]
+
+    # For good, and not only for this worker.
+    main = await it.start("main")
+    await page.evaluate(NO_WRAPPING, "agentconnect-main")
+    before = await page.evaluate(STORED)
+    assert await it.delete("main", main) == "damaged"
+    assert await page.evaluate(STORED) == before
+    assert await it.delete("main", main, unread=True) == "deleted"
+    assert await it.stored() == [[], []]
+
+
+@pytest.mark.timeout(120)
+async def test_a_member_that_cant_be_read_isnt_taken_for_the_one_that_was_named(page: Page) -> None:
+    """Nothing is deleted as long as nobody knows whose the keys are, unless the
+    person read just that. Even then another one stays, once it can be read."""
+    it = Deleting(page)
+    main, more = await it.start("main"), await it.start("more")
+    before = await it.picture()
+    assert await it.delete("main", more, "unopenable") == "damaged"
+    assert await it.delete("main", main, "unopenable") == "damaged"
+    assert await it.delete("main", more, unread=True) == "another"
+    assert await it.delete("main", more, "briefly", unread=True) == "another"
+    assert await it.picture() == before
+    assert await it.start("main", main) == main
+    assert await it.delete("main", main, unread=True) == "deleted"
+    assert await it.stored() == [["agentconnect-more"], [".agentconnect-storage-more"]]
 
 
 @pytest.mark.timeout(120)

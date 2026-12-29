@@ -1007,7 +1007,7 @@ test("a deletion says first what is lost, and then deletes with a click for it",
 
   const { done, deleting } = await confirmed(deletion);
   await done;
-  assert.deepEqual(deleting.humans, [["deleteMember", "main", ME]]);
+  assert.deepEqual(deleting.humans, [["deleteMember", "main", ME, false]]);
   assert.deepEqual(deleting.agents, []);
   assert.ok(worker.agents.some(([name]) => name === "stop"), "the member was stopped first");
   // It is over: nothing starts, and nothing is deleted again.
@@ -1086,7 +1086,7 @@ test("the person can delete a member that doesn't open", async () => {
   assert.match(deletion.text, /"main"/);
   const { done, deleting } = await confirmed(deletion);
   await done;
-  assert.deepEqual(deleting.humans, [["deleteMember", "main", undefined]]);
+  assert.deepEqual(deleting.humans, [["deleteMember", "main", undefined, false]]);
   assert.deepEqual(LISTENERS.filter((type) => heard[type]), []);
 });
 
@@ -1159,6 +1159,29 @@ test("a deletion that didn't happen says so, and one of unknown outcome can be r
 
   deletes = (_, answers) => answers(true);
   await (await confirmed(await offered())).done;
+});
+
+test("a member that can't be read is deleted only once the person has read that", async () => {
+  await opened();
+  const first = await offered();
+  assert.doesNotMatch(first.text, /can't be read/);
+  const unread = (_, answers) => answers(false, EVIL, "damaged");
+  deletes = unread;
+  const { done } = await confirmed(first);
+  await assert.rejects(done, (e) => e.code === "damaged" && /^Nothing was deleted\..*can't be read/.test(e.message));
+  // What the person read before doesn't stand for it.
+  await refused(first.confirm(), "damaged");
+
+  const second = await offered();
+  assert.equal(second.identity, null, "nobody knows which one it is");
+  assert.match(second.text, /can't be read/);
+  assert.ok(second.text.includes(ME) && second.text.includes('"main"') && second.text.includes("another"));
+  await refused(second.confirm(), "needs_click");
+  deletes = (_, answers) => answers(true);
+  const last = await confirmed(second);
+  await last.done;
+  // Still by its name, so another one is refused if it can be read by then.
+  assert.deepEqual(last.deleting.humans, [["deleteMember", "main", ME, true]]);
 });
 
 test("after stop() nothing deletes the member", async () => {

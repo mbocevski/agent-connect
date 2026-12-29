@@ -179,12 +179,12 @@ export async function openMember(options: OpenOptions): Promise<Member> {
     };
     const request: Ask = async (name, ...args) => answered(await call(name, ...args));
     const messages = onMessage && new Messages(request, onMessage);
-    const remove = async (mine: string | null) => {
+    const remove = async (mine: string | null, unread: boolean) => {
       // Before the first wait: nothing starts the member anew from here on.
       stopping ??= stop();
       await stopping;
       try {
-        await deleteStored(newWorker, name, mine);
+        await deleteStored(newWorker, name, mine, unread);
       } catch (e) {
         // For whoever still waits for it to open.
         reject(e);

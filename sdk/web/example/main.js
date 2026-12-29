@@ -413,16 +413,22 @@ onClick("delete-no", () => show("sure", false));
 async function remove(deletion) {
   deleting = true;
   let end = "This member was deleted from this browser. Forget its identity too.";
+  let unread = false;
   try {
     await record(() => deletion.confirm(), "This member is being deleted.");
   } catch (e) {
     // Nothing has begun: the text stays, for the next click.
     if (e.code === "needs_click") deleting = false;
     else end = "This member was stopped.";
+    // Nobody can tell which member is stored. The next text says so, and only this
+    // `person` has it: the button stays.
+    unread = e.code === "damaged";
+    if (unread) end += " Nothing was deleted: ask for it again, and read what it says then.";
     throw e;
   } finally {
     if (deleting) {
-      for (const id of ["app", "open", "deletion"]) show(id, false);
+      for (const id of ["app", "open", "sure"]) show(id, false);
+      show("deletion", unread);
       say("state", `${end} Reload the page to go on.`);
     }
   }

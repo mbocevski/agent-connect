@@ -8,8 +8,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use agentconnect_core::clock::Clock as _;
-use agentconnect_runtime::identity::{DB_KEY, IDENTITY, load_identity};
-use agentconnect_runtime::platform::{KeyStore as _, KeyStoreError, StorageError, Timer as _};
+use agentconnect_runtime::identity::{DB_KEY, IDENTITY, IdentityError, load_identity};
+use agentconnect_runtime::platform::{KeyStore as _, StorageError, Timer as _};
 use agentconnect_runtime::vfs_data_dir::FIRST_START;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
@@ -110,19 +110,25 @@ pub async fn open_member(
 }
 
 /// Delete the member `name` of this origin for good: its keys, then its databases.
-/// Nothing is made, no group is left, and nobody is told. With `identity`, only if
-/// that member is stored, as far as that can be read. Also one that doesn't open.
-/// Once for each module, which opens no member then.
+/// Nothing is made, no group is left, and nobody is told. With `identity`, no other
+/// member than that one: if what is stored can't be read, nothing is deleted, unless
+/// the person read just that and wants it all the same (`unread`). Also one that
+/// doesn't open. Once for each module, which opens no member then.
 ///
 /// # Errors
 ///
 /// An `Error` whose `why` is a word of [`crate::end::Why`]. With `held` (another
-/// worker or tab has the member), `another` and `settings` nothing was deleted.
-/// With any other, nobody knows how much was: each later start says `lost`, or
-/// opens the member if nothing was, and deleting it again finishes it.
+/// worker or tab has the member), `another`, `damaged` (nobody can tell which member
+/// is stored) and `settings` nothing was deleted. With any other, nobody knows how
+/// much was: each later start says `lost`, or opens the member if nothing was, and
+/// deleting it again finishes it.
 #[wasm_bindgen(js_name = deleteMember)]
-pub async fn delete_member(name: String, identity: Option<String>) -> Result<(), JsValue> {
-    Ok(delete(&name, identity.as_deref()).await?)
+pub async fn delete_member(
+    name: String,
+    identity: Option<String>,
+    unread: bool,
+) -> Result<(), JsValue> {
+    Ok(delete(&name, identity.as_deref(), unread).await?)
 }
 
 fn keystore_name(name: &str) -> String {
@@ -170,18 +176,24 @@ async fn is_stored(name: &str, lock: &OwnerLock, identity: &str) -> Result<(), H
     Ok(())
 }
 
-/// Whose keys are stored, or `None` if nobody's are or they are damaged. Nothing is
-/// made. A read can fail for a moment only, and that must not pass for damage: so
-/// it is tried again for a while.
-async fn stored_identity(store: &str) -> Option<String> {
+/// Whose keys are stored, or `None` if nobody's are. Nothing is made. A read can fail
+/// for a moment only, so it is tried again for a while.
+///
+/// # Errors
+///
+/// [`StorageError::Corrupt`] if nobody can tell.
+async fn stored_identity(store: &str) -> Result<Option<String>, StorageError> {
     let deadline = DateClock.now() + HANDLE_WAIT;
     loop {
         if let Ok(stored) = read_identity(store).await {
-            return stored;
+            return Ok(stored);
         }
         // The mark has taken the place of the keys, for good.
-        if matches!(keystore::is_marked(store).await, Ok(true)) || DateClock.now() >= deadline {
-            return None;
+        if matches!(keystore::is_marked(store).await, Ok(true)) {
+            return Ok(None);
+        }
+        if DateClock.now() >= deadline {
+            return Err(StorageError::Corrupt("the member's keys".into()));
         }
         BrowserTimer
             .sleep_until(DateClock.now() + HANDLE_RETRY)
@@ -189,19 +201,20 @@ async fn stored_identity(store: &str) -> Option<String> {
     }
 }
 
-async fn read_identity(store: &str) -> Result<Option<String>, KeyStoreError> {
+async fn read_identity(store: &str) -> Result<Option<String>, IdentityError> {
     let Some(keys) = BrowserKeyStore::find(store).await? else {
         return Ok(None);
     };
     let stored = match keys.get(IDENTITY) {
-        Ok(Some(_)) => load_identity(&keys, None).ok(),
-        _ => None,
+        Ok(Some(_)) => load_identity(&keys, None).map(|identity| Some(identity.id().to_owned())),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.into()),
     };
     keys.close();
-    Ok(stored.map(|identity| identity.id().to_owned()))
+    stored
 }
 
-async fn delete(name: &str, identity: Option<&str>) -> Result<(), HostError> {
+async fn delete(name: &str, identity: Option<&str>, unread: bool) -> Result<(), HostError> {
     let refused = |e| HostError::Storage(backend(e));
     in_a_worker_as(name)?;
     if OPENED.replace(true) {
@@ -210,12 +223,13 @@ async fn delete(name: &str, identity: Option<&str>) -> Result<(), HostError> {
     let lock = OwnerLock::take(name).await?;
     let store = keystore_name(name);
     // Another tab can have deleted the member and made a new one since the person
-    // read whom this deletes.
-    if let Some(asked) = identity
-        && let Some(stored) = stored_identity(&store).await
-        && asked != stored
-    {
-        return Err(HostError::Another);
+    // read whom this deletes. In doubt nothing is deleted.
+    if let Some(asked) = identity {
+        match stored_identity(&store).await {
+            Ok(Some(stored)) if asked != stored => return Err(HostError::Another),
+            Err(e) if !unread => return Err(e.into()),
+            _ => {}
+        }
     }
     // From the mark on no start opens this member or makes a new one, however much
     // of the files is gone. A keystore that takes no mark is damaged: it goes at

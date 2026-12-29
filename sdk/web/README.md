@@ -207,10 +207,14 @@ deleteButton.onclick = async () => {
 - **Offer to leave the groups first.** Deleting leaves none: the others see the member in
   their groups until somebody removes it. A group that it owns has nobody left who can act
   as its owner.
-- **It is done only when `confirm()` resolves.** `held`, `another`, `settings` and
-  `worker` mean that nothing was deleted. After `interrupted` nobody knows: offer it again,
-  which finishes it. If the page is closed meanwhile, a later start says `lost`, and
-  deleting again finishes that too.
+- **It is done only when `confirm()` resolves.** `held`, `another`, `damaged`,
+  `settings` and `worker` mean that nothing was deleted. After `interrupted` nobody knows:
+  offer it again, which finishes it. If the page is closed meanwhile, a later start says
+  `lost`, and deleting again finishes that too.
+- **In doubt it deletes nothing.** `damaged` means that what is stored can't be read, so
+  nobody can tell whether it is the member that the text named. Call `deleteMember()` again
+  on the same `person`: its text says that now, and `confirm()` then deletes what can't be
+  read. If it turns out to be another member after all, it stays.
 - **It only deletes.** The member is stopped, also if the deletion then fails, and
   `onState` says nothing more. Forget the `identity` that you remembered. For a new member,
   call `openMember` without `identity`, if the person asks for one.

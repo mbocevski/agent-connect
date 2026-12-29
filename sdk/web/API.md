@@ -109,10 +109,10 @@ package's words.
 
 | Name | What it is |
 | --- | --- |
-| `identity` | The member it deletes, or `null` if that isn't known. If another one is stored by then, `confirm()` fails with `another`, unless its keys are too damaged to read |
+| `identity` | The member it deletes, or `null` if that isn't known |
 | `groups` | How many groups it is in, or `null` if that can't be read |
 | `text` | What is lost: show it in full before the person confirms |
-| `confirm()` ● | Stops the member and deletes it from this browser. After `held`, `another`, `settings` and `worker` nothing was deleted; after `interrupted` nobody knows, and deleting again finishes it |
+| `confirm()` ● | Stops the member and deletes it from this browser. After `held`, `another`, `damaged`, `settings` and `worker` nothing was deleted; after `interrupted` nobody knows, and deleting again finishes it |
 
 ### `Comparison`
 
