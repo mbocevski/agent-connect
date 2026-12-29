@@ -105,6 +105,11 @@ differentButton.onclick = () => comparison.different();
   Without the second, somebody can stand between two devices of the same people.
 - **`help`** at each step, and "treat this as different codes" beside it when
   `offerDifferent` is true.
+- **`endedBy` and `stoppedBy`,** by name and `fingerprint`: the members whose
+  changes to the group ended this comparison or the ones before. After two that
+  ended with a warning, `compare` fails with `comparison_stopped`, which names
+  nobody. Compare with `again` if the person wants to go on, and show `stoppedBy`
+  before they answer.
 - **`remaining` after `same`:** the member's devices that aren't confirmed yet.
   Each needs a comparison of its own, with `device`. `null` means that this one is
   confirmed and the others couldn't be read.

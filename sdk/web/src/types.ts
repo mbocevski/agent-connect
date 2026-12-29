@@ -185,6 +185,9 @@ export interface Comparison {
   readonly warning: boolean;
   /** The member whose change to the group ended it, with a warning. */
   readonly endedBy: string | null;
+  /** The members whose changes to the group ended the comparisons with this member
+   * before, once two ended with a warning. Name them before the person answers. */
+  readonly stoppedBy: readonly string[];
   /** Offer "treat this as different codes" beside `help`: `different()`. */
   readonly offerDifferent: boolean;
   /** Resolves with the next state. If the group changed before there was a code,
@@ -257,6 +260,8 @@ export interface Notice {
   readonly groupId: string | null;
   /** Whom it is about. `groupInfo` has the name that goes with it. */
   readonly identity: string | null;
+  /** As in `Comparison`: whose changes ended the comparisons that it is about. */
+  readonly stoppedBy: readonly string[];
   /** What happened and what helps: the package's words, with no name in them and
    * nothing that somebody else wrote. */
   readonly text: string;

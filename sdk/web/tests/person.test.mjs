@@ -427,6 +427,31 @@ test("the end of a comparison says why, and names who ended it by identity", asy
   }
 });
 
+test("whose changes ended the comparisons before is told in every state, by identity", async () => {
+  await opened();
+  const committers = [OTHER, PEER];
+  const stopped = { stopped: true, stop_text: EVIL, committers };
+  const cases = [
+    [{ ...RUN, ...stopped }, "waiting"],
+    [{ ...RUN, ...stopped, unpaired: true, unpaired_text: EVIL }, "waiting"],
+    [{ ...RUN, ...stopped, state: "exchanging" }, "exchanging"],
+    [{ ...DONE, ...stopped }, "code"],
+    [{ ...DONE, ...stopped, answerable: false }, "over"],
+    [{ ...RUN, ...stopped, state: "aborted", reason: "epoch_changed", warning: true, committer: OTHER }, "over"],
+  ];
+  for (const [run, state] of cases) {
+    human.compare = ok(run);
+    const now = await compared();
+    assert.equal(now.state, state);
+    assert.deepEqual(now.stoppedBy, committers, state);
+    assert.ok(!JSON.stringify(now).includes("EVIL"));
+  }
+  for (const run of [RUN, DONE, { ...RUN, ...stopped, committers: [] }]) {
+    human.compare = ok(run);
+    assert.deepEqual((await compared()).stoppedBy, []);
+  }
+});
+
 test("a code whose time is over isn't shown as one, nor as a comparison that waits", async () => {
   await opened();
   for (const run of [{ ...DONE, answerable: false }, { ...RUN, state: "done" }]) {
@@ -859,12 +884,15 @@ test("a notice has the package's text and an identity, nothing that a peer wrote
     notice(3, "mismatch_leave", { outcome: "no_owner" }),
     notice(4, EVIL, { text: EVIL }),
     notice(5, "toString", {}),
+    notice(6, "sas_stopped", { peer: PEER, committers: [OTHER, EVIL, 7, PEER], text: EVIL }),
+    notice(7, "sas_stopped", { peer: PEER, committers: EVIL }),
   ];
   human.events = ok({ events, gap: false, oldest_available: 1 });
   await opened();
   const { notices, more } = await person.notices();
   assert.equal(more, false);
-  assert.deepEqual(notices.map((n) => [n.id, n.identity]), [[1, PEER], [2, PEER], [3, null], [4, null], [5, null]]);
+  assert.deepEqual(notices.map((n) => [n.id, n.identity]), [[1, PEER], [2, PEER], [3, null], [4, null], [5, null], [6, PEER], [7, PEER]]);
+  assert.deepEqual(notices.map((n) => n.stoppedBy), [[], [], [], [], [], [OTHER, PEER], []]);
   assert.match(notices[0].text, /asks everyone to leave/);
   assert.match(notices[2].text, /no owner any more/);
   assert.equal(notices[4].text, notices[3].text);
