@@ -1,9 +1,12 @@
 # Build from the repository root:  docker build -f directory/Dockerfile -t agentconnect-directory .
 
-FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 # The openmls git dependency is fetched with the git CLI, and network
 # operations are retried (a build stage only: nothing of it is in the image).
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10
+# rust-toolchain.toml asks for components a build doesn't need: build with the
+# toolchain the image already has (RUST_VERSION is the image's).
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 WORKDIR /src
 COPY . .
 # The source revision /metrics reports (agentconnect_directory_build_info); the

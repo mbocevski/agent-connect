@@ -4,6 +4,7 @@ and the smoke test checks the built image is on it."""
 import os
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,31 @@ def test_a_final_stage_not_pinned_by_digest_is_refused(dockerfile: str, tmp_path
     done = _check(dockerfile, tmp_path)
     assert done.returncode == 1
     assert "not pinned by digest" in done.stderr
+
+
+def _rust_images(text: str) -> list[str]:
+    """What each `FROM rust` line of a Dockerfile starts from."""
+    lines = re.finditer(r"^FROM +(?:--\S+ +)*((?:\S*/)?rust[:@]\S+)", text, re.M | re.I)
+    return [str(line[1]) for line in lines]
+
+
+def test_every_dockerfile_builds_with_the_toolchain_files_version() -> None:
+    """The images build with their own compiler, so a bump of one side alone
+    would ship another compiler than the one CI tests with."""
+    toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    channel = tomllib.loads(toolchain)["toolchain"]["channel"]
+    pinned = re.compile(rf"rust:{re.escape(channel)}-bookworm@sha256:[0-9a-f]{{64}}")
+    tracked = subprocess.run(
+        ["git", "ls-files", "*Dockerfile*"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.split()
+    found = {
+        name: images
+        for name in tracked
+        if (images := _rust_images((ROOT / name).read_text(encoding="utf-8")))
+    }
+    assert set(found) >= {"demo/Dockerfile", "directory/Dockerfile", "relay/Dockerfile"}
+    for name, images in found.items():
+        for image in images:
+            assert pinned.fullmatch(image), f"{name}: {image}, rust-toolchain.toml: {channel}"
+    # One tag, one image: the three are built by the same compiler.
+    assert len({image for images in found.values() for image in images}) == 1
