@@ -987,6 +987,15 @@ browser_tests_run() {
         | .status, (.conclusion // ""), .databaseId, (.attempt // 1), .url end' <<<"$runs" 2>/dev/null
 }
 
+# Succeeds on a run's jobs when each engine's job is there and passed: a run
+# is a success also with a job skipped or gone.
+# shellcheck disable=SC2016  # jq variables, not shell ones
+browsers_passed='
+    .jobs as $jobs
+    | all(("chromium", "firefox", "webkit") as $engine
+        | [$jobs[] | select(.name == "browsers (\($engine))")];
+        length > 0 and all(.[]; .conclusion == "success"))'
+
 # Waits for the train's browser tests, if it has them due. Succeeds when they
 # passed or weren't due, fails when they didn't (train_run is then their URL);
 # stops on a timeout. A job that never got a runner is run again, as for ci.
@@ -995,7 +1004,7 @@ browser_tests_run() {
 wait_for_browser_tests() {
     [[ "$browser_due" == 1 ]] || return 0
     local start="$SECONDS" run status conclusion id attempt url jobs verdict
-    local reruns=0 asked="" said_at="" cut
+    local reruns=0 asked="" said_at="" cut unread=0 passed
     while :; do
         status="" conclusion="" id="" attempt="" url=""
         if run="$(browser_tests_run)" && [[ -n "$run" ]]; then
@@ -1008,9 +1017,28 @@ wait_for_browser_tests() {
             } <<<"$run" || true
         fi
         if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
-            browser_due=0
-            echo "batch $train_branch browser-tests: green ($url)"
-            return 0
+            passed=""
+            if jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null)"; then
+                passed="$(jq -r "$browsers_passed" <<<"$jobs" 2>/dev/null || true)"
+            fi
+            case "$passed" in
+                true)
+                    browser_due=0
+                    echo "batch $train_branch browser-tests: green ($url)"
+                    return 0
+                    ;;
+                false)
+                    browser_due=0
+                    stop_batch "browser-tests of $train_branch is a success without a passed job for each of chromium, firefox and webkit; the batch was not judged ($url)"
+                    ;;
+            esac
+            unread=$((unread + 1))
+            if ((unread >= 3)); then
+                browser_due=0
+                stop_batch "couldn't read the jobs of browser-tests of $train_branch; the batch was not judged ($url)"
+            fi
+            sleep "$poll_secs"
+            continue
         fi
         if [[ "$status" == "completed" && "$asked " != *" $attempt "* ]]; then
             verdict=""

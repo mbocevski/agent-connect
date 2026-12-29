@@ -186,7 +186,20 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     log(f"delete {ref}")
     og("update-ref", "-d", f"refs/{ref}")
 elif args[0] == "api" and "/actions/runs/77/jobs" in args[1]:
-    mode = state.get("browser")
+    mode = state.get("browser", "green")
+    if mode == "unstarted" and state.get("browser_attempt", 1) > 1:
+        mode = "green"
+    if mode == "green":
+        passed = [[e, "success"] for e in ("chromium", "firefox", "webkit")]
+        engines = state.get("engine_jobs", passed)
+        if engines == "unreadable":
+            print("HTTP 502", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"jobs": [
+            {"name": f"browsers ({e})", "conclusion": c,
+             "runner_name": "r", "steps": [{"name": "s"}]}
+            for e, c in engines]}))
+        sys.exit(0)
     lost = mode == "unstarted"
     ends = {"unstarted": "cancelled", "timeout": "cancelled"}
     jobs = [{
@@ -2242,6 +2255,35 @@ def test_red_browser_tests_split_the_batch(world: World) -> None:
     assert result.returncode == 1
     assert "batch split: #1 | #2" in result.stdout
     assert world.merged() == ["1"]
+
+
+_PASSED = [["chromium", "success"], ["firefox", "success"]]
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [],
+        _PASSED,
+        [*_PASSED, ["webkit", "skipped"]],
+        [*_PASSED, ["webkit", "cancelled"]],
+        [*_PASSED, ["webkit", None]],
+        "unreadable",
+    ],
+    ids=["none", "missing", "skipped", "cancelled", "unfinished", "unreadable"],
+)
+def test_a_successful_run_without_each_engine_passed_is_not_green(
+    world: World, jobs: object
+) -> None:
+    _browser_prs(world, 1)
+    world.update(engine_jobs=jobs)
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "the batch was not judged" in result.stderr
+    assert "browser-tests: green" not in result.stdout
+    assert "batch split" not in result.stdout
+    assert world.merged() == []
+    assert world.train_branches() == []
 
 
 def test_browser_tests_cut_off_at_their_limit_stop_the_batch_unsplit(world: World) -> None:

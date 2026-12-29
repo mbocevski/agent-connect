@@ -115,7 +115,7 @@ def test_workflows_keep_the_shape_the_job_ids_are_read_in() -> None:
 
 def test_each_engine_of_the_set_has_its_job() -> None:
     """The train reads the run's result, so an engine left out would pass."""
-    tests = (REPO / "harness/browser/tests/test_browsers.py").read_text(encoding="utf-8")
+    tests = (REPO / "harness/src/agentconnect_harness/browsers.py").read_text(encoding="utf-8")
     engines = re.search(r"^ENGINES = \((.*)\)$", tests, re.M)
     assert engines
     text = WORKFLOW.read_text(encoding="utf-8")
@@ -125,6 +125,13 @@ def test_each_engine_of_the_set_has_its_job() -> None:
     assert "AC_BROWSERS: ${{ matrix.engine }}" in text
     assert "fail-fast: false" in text
     assert "continue-on-error" not in text
+    # A job that an `if` skips leaves the run a success.
+    assert not re.search(r"^ {4}if:", text, re.M)
+    # The train asks for each engine's job by name.
+    train = (REPO / "scripts/merge-train.sh").read_text(encoding="utf-8")
+    asked = re.search(r"all\(\((.*)\) as \$engine$", train, re.M)
+    assert asked
+    assert re.findall(r'"(\w+)"', asked[1]) == re.findall(r'"(\w+)"', engines[1])
     assert not re.search(r"^ {8}(include|exclude):", text, re.M)
 
 
