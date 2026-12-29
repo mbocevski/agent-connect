@@ -402,12 +402,12 @@
   {
     "status": 409,
     "code": "resync_unsupported",
-    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, or nobody in the group would answer it. The message says what helps. One that came back to the group stays there, and only the human can confirm it from then on."
+    "meaning": "Ask for a way back into a group: this instance can't. This version doesn't ask, the relay doesn't take the request, nobody in the group would answer it, or the instance had already confirmed the group and dropped the keys for it. The message says what helps. One that came back to the group stays there, and only the human can confirm it from then on."
   },
   {
     "status": 409,
     "code": "resync_unaccounted",
-    "meaning": "Confirm a group that this instance came back to: somebody who was in it is left to account for. The message names them. Also if you say that somebody left who is in the group: compare short codes with them."
+    "meaning": "Confirm a group that this instance came back to: somebody who was in it is left to account for. The message names them. Also if you say that somebody left who is in the group: compare short codes with them. Or what this instance had kept of its return can't be read: ask for another way back, or leave."
   },
   {
     "status": 409,

@@ -1638,6 +1638,15 @@ def test_resync_shows_the_ways_before_it_asks_again(fake: Fake) -> None:
     assert fake.run("resync", GID, "--json").exit_code == 2  # it can't ask
     assert fake.run("resync", GID, input="y\n").exit_code == 0
     assert fake.calls.count(asked) == 1
+    # It isn't offered where it isn't possible: the runtime says why.
+    view = _back(fake, ways=["confirm", "leave"])
+    for key in ("answered_by", "changes"):
+        del view[key]
+    refused = ApiClientError(409, "resync_unsupported", "had already confirmed the group")
+    fake.routes[f"POST /v0/groups/{GID}/resync"] = refused
+    said = fake.run("resync", GID).output
+    assert "had already confirmed the group" in said
+    assert "another way back" not in said
     # An owner's last way is a new group.
     _back(fake, ways=["new_group"])
     said = fake.run("resync", GID, input="n\n").stdout
@@ -1667,9 +1676,12 @@ def test_resync_confirms_by_the_persons_word_only(fake: Fake) -> None:
     assert conforms(out[1], SCHEMAS["resync"])
     body = {"shown": "seen.1", "out": ["ac:v0:eve"]}
     assert fake.posts("/resync/confirm") == [(True, body)] * 2
-    # Nobody's codes would say anything.
-    _back(fake, ways=["ask_again", "leave"], hint=None)
-    assert "you can't confirm this group" in confirm("--yes").output
+    # Nobody's codes would say anything, or nothing is known of the return.
+    for left, why in (([_missing(BOB, here=True)], "whose codes"), ([], "can't be read")):
+        _back(fake, ways=["ask_again", "leave"], hint=None, to_account_for=left)
+        said = confirm("--yes").output
+        assert "you can't confirm this group" in said
+        assert why in said
     # Somebody else's word was enough meanwhile.
     fake.routes[f"GET /v0/groups/{GID}/resync"] = {"status": "confirmed"}
     assert confirm().stdout == "The group is confirmed.\n"

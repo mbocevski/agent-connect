@@ -288,6 +288,8 @@ pub(in crate::node) fn unsettled<T: Transport + 'static, M: Timer + 'static>(
     // Enough others spoke for it: the person only has to look at it. What they
     // say counts for nothing once the person doubted it.
     let open = match back.verdict(&kept.heard, anchored) {
+        // No account of the members would be enough.
+        _ if kept.unreadable => BTreeSet::new(),
         Verdict::Human | Verdict::Confirmed if !kept.doubted => BTreeSet::new(),
         _ => back.unaccounted(&kept.compared, out),
     };

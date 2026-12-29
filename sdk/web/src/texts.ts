@@ -46,7 +46,7 @@ const KINDS: Readonly<Record<string, string>> = {
   group_resynced:
     "This device lost track of the group and is back in it. What was sent there meanwhile can't be read here, and nobody in the group is confirmed any more: compare codes again.",
   group_unconfirmed:
-    "This device lost track of the group and came back to it. Nobody has confirmed yet that it is the real group, so what is sent there waits. The other members' devices may still confirm it. If they don't, leave the group and ask a member you trust, on a call or in person, for a new invite.",
+    "This device lost track of the group and came back to it. Nobody has confirmed yet that it is the real group, so what is sent from here waits. The other members' devices may still confirm it. If they don't, leave the group and ask a member you trust, on a call or in person, for a new invite.",
   held_dropped: "Messages that waited for approval were dropped: there were too many, or their sender's device is gone from the group.",
   held_expired: "A message waited for approval for too long and was dropped.",
   held_set_aside: "A message that waited for approval can't be read any more. It is never delivered.",
@@ -54,7 +54,7 @@ const KINDS: Readonly<Record<string, string>> = {
   message_failed: "A message couldn't be handled and is lost. Ask its sender to send it again.",
   message_held: "A message is held back until a person approves it. This app can't do that.",
   messages_waiting:
-    "What is sent to the group waits here. Either nobody has confirmed yet that it is the real group, or somebody is being removed from it first. It goes out by itself after that.",
+    "What is sent from here to the group waits. Either nobody has confirmed yet that it is the real group, or somebody is being removed from it first. It goes out by itself after that.",
   mismatch_leave: "Leaving the group after different codes has ended.",
   owner_succeeded: "The group's admins chose a new owner.",
   queue_unserved: "Messages wait, and nothing has taken them for a while. Reload the page.",

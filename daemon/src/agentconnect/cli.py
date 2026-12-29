@@ -2569,7 +2569,9 @@ def resync(  # noqa: PLR0913, PLR0917
         if confirm:
             _confirm_group(api, gid, info, view, left or [], yes=yes, as_json=as_json)
             return
-        if unconfirmed and not _confirm("Ask for another way back?", yes=yes, as_json=as_json):
+        # Where no other way back is possible, the refusal says why.
+        asks = unconfirmed and "ask_again" in view["ways"]
+        if asks and not _confirm("Ask for another way back?", yes=yes, as_json=as_json):
             raise CliError("declined", "nothing was asked", EXIT_REFUSED)
         out = api.request("POST", f"/v0/groups/{gid}/resync")
         if as_json:
@@ -2614,7 +2616,10 @@ def _confirm_group(  # noqa: PLR0913
         raise CliError("not_back", msg, EXIT_FAILED)
     if view["status"] == "unconfirmed":
         if "confirm" not in view["ways"]:
-            msg = "you can't confirm this group: nobody is in it whose codes would say anything"
+            why = "what this device had kept of its return to it can't be read"
+            if view.get("to_account_for"):
+                why = "nobody is in it whose codes would say anything"
+            msg = f"you can't confirm this group: {why}"
             raise CliError("cannot_confirm", msg, EXIT_REFUSED)
         codes, gone = to_account_for(view, gid)
         if codes:

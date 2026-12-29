@@ -455,6 +455,7 @@ async fn an_unreadable_return_is_doubted() {
         let shown = w.looks();
         assert_eq!(shown["status"], "unconfirmed");
         assert_eq!(shown["ways"], json!(["ask_again", "leave"]));
+        assert_eq!(shown["to_account_for"], json!([]));
         w.node.tell_waiting_changes().unwrap();
         w.compares(w.cat.client.instance());
         let proof = HumanDigest::for_tests("human token");
