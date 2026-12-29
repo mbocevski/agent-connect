@@ -12,7 +12,7 @@ agentconnect-core = { "build-args" = "--features test-hooks --locked" }
 [dependency-groups]
 browser = ["playwright>=1.66.1"]
 dev = [
-    "hypothesis>=6.177.1",
+    "hypothesis>=6.179.0",
     "jsonschema>=4.26.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
