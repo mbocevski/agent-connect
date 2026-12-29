@@ -240,3 +240,64 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         assert violations == []
     finally:
         await cluster.close()
+
+
+# An application of its own over the package, with one button to ask for the
+# deletion and one to confirm it. `tried` is what `confirm()` answers.
+APPLICATION = """async (options) => {
+  const { openMember } = await import("/pkg/index.js");
+  const app = (globalThis.app = {});
+  const button = (id, act) => {
+    const made = document.createElement("button");
+    [made.id, made.textContent, made.onclick] = [id, id, act];
+    document.body.prepend(made);
+    return made;
+  };
+  app.open = async (known) => {
+    app.member = await openMember({ ...options, ...known, onPerson: (it) => (app.person = it) });
+    return app.member.identity;
+  };
+  app.tried = () => app.offer.confirm().then(() => "deleted", (error) => error.code);
+  const ask = async () => void (app.offer = await app.person.deleteMember());
+  button("ask", () => (app.asked = ask()));
+  app.sure = button("confirm", () => {});
+  return await app.open({});
+}"""
+
+
+@pytest.mark.parametrize("built", ["to-serve"], indirect=True)
+async def test_only_a_click_of_the_person_deletes_the_member(
+    page: Page, made: None, listed_relay: RelayProcess
+) -> None:
+    async def asked() -> None:
+        await page.click("#ask")
+        await page.evaluate("app.asked")
+
+    options = {"relay": listed_relay.ws_url, "name": "own", "displayName": "own"}
+    identity = await page.evaluate(APPLICATION, options)
+    stored = await page.evaluate(STORED)
+
+    # The person did click, to ask. So the browser itself would allow what needs
+    # a click, and only the package can tell that none was made to confirm.
+    await asked()
+    refused = await page.evaluate("""async () => {
+      const said = [await app.tried()];
+      app.sure.click();
+      said.push(await app.tried());
+      app.sure.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      said.push(await app.tried());
+      return [said, navigator.userActivation.isActive];
+    }""")
+    assert refused == [["needs_click"] * 3, True]
+
+    # The member is as it was: it opens again as itself.
+    assert await page.evaluate(STORED) == stored
+    await page.evaluate("app.member.stop()")
+    assert await page.evaluate("(identity) => app.open({ identity })", identity) == identity
+
+    await asked()
+    await page.click("#confirm")
+    assert await page.evaluate("app.tried()") == "deleted"
+    assert await page.evaluate(STORED) == [[], []]
+    again = "(identity) => app.open({ identity }).catch((error) => error.code)"
+    assert await page.evaluate(again, identity) == "gone"
