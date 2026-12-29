@@ -1,1 +1,0 @@
-- `agentconnect trust revoke`, `introduce` and `trust allow-agent-introductions` accept a conversation id that starts with `-`; they took it for an option and stopped with a usage error.
