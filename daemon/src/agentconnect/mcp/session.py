@@ -69,6 +69,7 @@ REPEATABLE = frozenset(
         "knocks",
         "listing_status",
         "take",
+        "waiting",
     }
 )
 
@@ -112,6 +113,11 @@ class Session:
         self._unwritten: OrderedDict[object, _Batch] = OrderedDict()
         self._unacked: list[_Batch] = []  # written, but the ack didn't go through
         self._acking: set[asyncio.Task[None]] = set()
+
+    @property
+    def clock(self) -> Clock:
+        """The session's clock."""
+        return self._clock
 
     @property
     def mode(self) -> Literal["host", "attach"]:
@@ -287,6 +293,19 @@ class Session:
 
     async def listing_status(self) -> dict[str, Any]:
         return await self._call("listing_status")
+
+    async def waiting(
+        self, after: int | None, group: str | None, addressed_only: bool
+    ) -> dict[str, Any]:
+        """The queue's waiting rows without leasing them; never retries acks:
+        the event loop must not do work on the agent's behalf."""
+        backend = await self._backend()
+        try:
+            return await backend.waiting(after, group, addressed_only)
+        except OwnerGoneError as e:
+            if not e.sent:  # nothing listens there any more
+                await self._recover(backend)
+            raise ToolError("not_running", "the runtime isn't answering", 503) from None
 
     async def take(
         self, group: str | None, addressed_only: bool, wait_secs: float

@@ -141,6 +141,9 @@ class Backend(Protocol):
     async def knocks(self) -> dict[str, Any]: ...
     async def listing_status(self) -> dict[str, Any]: ...
     async def take(self, group: str | None, addressed_only: bool, wait_secs: float) -> Pulls: ...
+    async def waiting(
+        self, after: int | None, group: str | None, addressed_only: bool
+    ) -> dict[str, Any]: ...
     async def ack(self, lease: str, delivery_ids: Sequence[str]) -> list[str]: ...
     async def release(self, lease: str, delivery_ids: Sequence[str]) -> None: ...
     async def close(self) -> None: ...
@@ -237,6 +240,16 @@ class _Routes(ABC):
 
     async def listing_status(self) -> dict[str, Any]:
         return await self._request("GET", "/v0/listing")
+
+    async def waiting(
+        self, after: int | None, group: str | None, addressed_only: bool
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"addressed_only": int(addressed_only)}
+        if after is not None:
+            params["after"] = after
+        if group is not None:
+            params["group"] = group
+        return await self._request("GET", "/v0/deliveries/waiting", **params)
 
 
 def _open_node(config: Config, source: ConfigSource, clock: Clock, options: Options) -> ac.Node:
@@ -370,7 +383,13 @@ class AttachBackend(_Routes):
         self, method: str, path: str, body: dict[str, Any] | None = None, **params: Any
     ) -> dict[str, Any]:
         try:
-            resp = await self._http.request(method, path, json=body, params=params or None)
+            resp = await self._http.request(
+                method,
+                path,
+                json=body,
+                params=params or None,
+                timeout=4 if path == "/v0/deliveries/waiting" else httpx.USE_CLIENT_DEFAULT,
+            )
         except PeerMismatchError as e:
             raise ToolError(e.code, str(e), 503) from None
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:

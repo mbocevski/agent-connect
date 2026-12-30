@@ -20,7 +20,7 @@ from agentconnect.mcp.tools import HUMAN_ONLY_NOTE, UNTRUSTED_NOTE
 from agentconnect.runtime import Options
 from agentconnect.tokens import HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.mcp import McpClient, McpInstance
 from agentconnect_sdk import AgentConnect
 from agentconnect_sdk.embedded import EmbeddedHost
@@ -86,9 +86,9 @@ async def approve_join(inviter: McpInstance) -> None:
     assert code == 0, out
 
 
-async def mcp_owner(cluster: Cluster) -> Node:
+async def mcp_owner(cluster: Cluster, data_dir: Path | None = None) -> Node:
     """A daemon whose delivery queue is left to the sessions attached to it."""
-    return await cluster.node("owner", default_adapter="mcp")
+    return await cluster.node("owner", default_adapter="mcp", data_dir=data_dir)
 
 
 async def joined_pair(cluster: Cluster) -> tuple[McpInstance, McpInstance, str]:
@@ -632,3 +632,169 @@ async def test_the_command_serves_stdio_and_stops_on_eof_and_sigterm(
         logged = (tmp_path / f"{stop}.log").read_text(encoding="utf-8")
         assert '"mcp_session"' in logged
         assert "Bearer" not in logged
+
+
+# -- MCP Events (SEP-3415) ---------------------------------------------------------------
+
+EVENT_NAME = "agentconnect.message"
+SUB_ID = "io.modelcontextprotocol/subscriptionId"
+
+
+async def joined_modern_pair(
+    cluster: Cluster, root: Path, *, attach: bool = False
+) -> tuple[McpInstance, McpInstance, str]:
+    """Two modern-protocol sessions in a group: Alice created it, Bob joined
+    and Alice's human approved. With ``attach`` Bob attaches to a daemon.
+    ``root`` is a short directory, so the local API sockets fit."""
+    alice = await cluster.mcp("alice", data_dir=root / "alice", modern=True)
+    owner = None
+    if attach:
+        owner = await mcp_owner(cluster, root / "owner")
+        bob = await cluster.mcp("bob", data_dir=root / "owner", modern=True)
+    else:
+        bob = await cluster.mcp("bob", data_dir=root / "bob", modern=True)
+    made = await alice.client.ok("agentconnect_create_group", {"purpose": "Events"})
+    gid = str(made["group_id"])
+    invite = await alice.client.ok("agentconnect_invite", {"group": gid})
+    await bob.client.ok("agentconnect_accept", {"url": invite["url"]})
+    await approve_join(alice)
+    if owner is not None:
+        await owner.wait(lambda: (owner.group_info(gid) or {}).get("status") == "active")
+    else:
+        await bob.wait(lambda: (g := bob.group(gid)) is not None and g["status"] == "active")
+    await alice.wait(lambda: len((alice.group(gid) or {})["members"]) == 2)
+    return alice, bob, gid
+
+
+def event_notes(client: McpClient, method: str, sub: int | str) -> list[dict[str, Any]]:
+    return [
+        m
+        for m in client.notifications
+        if m.get("method") == method and m.get("params", {}).get("_meta", {}).get(SUB_ID) == sub
+    ]
+
+
+async def open_events(
+    cluster: Cluster, session: McpInstance, **params: Any
+) -> tuple[int, dict[str, Any]]:
+    rid, _future = session.client.start_request(
+        "events/stream", {"name": EVENT_NAME, "cursor": None, **params}
+    )
+    await cluster.advance(
+        1,
+        until=lambda: bool(event_notes(session.client, "notifications/events/active", rid)),
+    )
+    return rid, event_notes(session.client, "notifications/events/active", rid)[0]["params"]
+
+
+@pytest.mark.parametrize("attach", [False, True], ids=["hosted", "attached"])
+async def test_events_announce_a_message_that_wait_returns(
+    cluster: Cluster, attach: bool, sockdir: Path
+) -> None:
+    alice, bob, gid = await joined_modern_pair(cluster, sockdir, attach=attach)
+    rid, active = await open_events(cluster, bob)
+    # Messages already waiting are not announced: drain them after subscribing.
+    assert (await bob.client.ok("agentconnect_wait", {"timeout_s": 0}))["messages"] == []
+
+    sent = await alice.client.ok("agentconnect_send", {"group": gid, "text": "hello event"})
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: len(event_notes(bob.client, "notifications/events/event", rid)) == 1,
+    )
+    params = event_notes(bob.client, "notifications/events/event", rid)[0]["params"]
+    assert set(params) == {"eventId", "name", "timestamp", "data", "cursor", "_meta"}
+    assert params["eventId"] == params["cursor"]
+    assert params["eventId"].startswith("m")
+    assert params["name"] == EVENT_NAME
+    assert params["_meta"] == {SUB_ID: rid}
+    assert params["data"] == {"group_id": gid, "addressed_to_me": True}
+    assert "hello event" not in json.dumps(params)
+    assert active["_meta"] == {SUB_ID: rid}
+
+    # The event announced the message but took no lease: the wait returns it
+    # once, and a second wait gets nothing.
+    got = await bob.client.ok("agentconnect_wait", {"timeout_s": 0})
+    (msg,) = got["messages"]
+    assert msg["msg_id"] == sent["msg_id"]
+    assert msg["text"].endswith("hello event")
+    assert (await bob.client.ok("agentconnect_wait", {"timeout_s": 0}))["messages"] == []
+
+
+async def test_events_held_and_withdrawn_messages_are_silent(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    alice, bob, gid = await joined_modern_pair(cluster, sockdir)
+    rid, _active = await open_events(cluster, bob)
+    code, out = await asyncio.to_thread(
+        human_cli, bob, "safety", "set", gid, "require_approval=inbound", "--json"
+    )
+    assert code == 0, out
+    held = await alice.client.ok("agentconnect_send", {"group": gid, "text": "held"})
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, held["msg_id"]) == "held")
+    await cluster.advance(1)
+    assert bob.read("/v0/deliveries/waiting?after=0")["waiting"] == []
+    assert event_notes(bob.client, "notifications/events/event", rid) == []
+    (item,) = bob.read("/v0/approvals")["messages"]
+    code, out = await asyncio.to_thread(
+        human_cli, bob, "approvals", "approve", item["hold_id"], "--yes"
+    )
+    assert code == 0, out
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: len(event_notes(bob.client, "notifications/events/event", rid)) == 1,
+    )
+    params = event_notes(bob.client, "notifications/events/event", rid)[0]["params"]
+    assert params["data"] == {"group_id": gid, "addressed_to_me": True}
+    (msg,) = (await bob.client.ok("agentconnect_wait", {"timeout_s": 0}))["messages"]
+    assert msg["msg_id"] == held["msg_id"]
+
+    # A withdrawn message leaves the queue before a read, so it is never
+    # announced: Alice sends another, and Bob's human declares a mismatch
+    # while the stream sleeps, which drops what waits.
+    code, out = await asyncio.to_thread(
+        human_cli, bob, "safety", "set", gid, "require_approval=off", "--json"
+    )
+    assert code == 0, out
+    gone = await alice.client.ok("agentconnect_send", {"group": gid, "text": "withdrawn"})
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, gone["msg_id"]) == "done")
+    token = (bob.data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+
+    def mismatch() -> tuple[int, Any]:
+        return bob.host.node.call(
+            "POST",
+            f"/v0/groups/{gid}/sas/mismatch",
+            token=token,
+            restricted_socket=False,
+            body=b"{}",
+        )
+
+    status, answer = await asyncio.to_thread(mismatch)
+    assert status == 200, answer
+    await bob.wait(lambda: bob.read("/v0/deliveries/waiting?after=0")["waiting"] == [])
+    await cluster.advance(1)
+    assert len(event_notes(bob.client, "notifications/events/event", rid)) == 1
+    assert event_notes(bob.client, "notifications/events/terminated", rid) == []
+
+
+async def test_events_resume_with_a_cursor_after_a_restart(cluster: Cluster, sockdir: Path) -> None:
+    alice, bob, gid = await joined_modern_pair(cluster, sockdir)
+    _rid, active = await open_events(cluster, bob)
+    cursor = active["cursor"]
+    await bob.stop()
+    data_dir = bob.data_dir
+    sent = await alice.client.ok("agentconnect_send", {"group": gid, "text": "after restart"})
+    bob = await cluster.mcp("bob-2", data_dir=data_dir, modern=True)
+    rid, resumed = await open_events(cluster, bob, cursor=cursor)
+    assert resumed["cursor"] == cursor
+    assert resumed["truncated"] is False
+    await advance_until(
+        cluster.advance,
+        1,
+        lambda: len(event_notes(bob.client, "notifications/events/event", rid)) >= 1,
+    )
+    event = event_notes(bob.client, "notifications/events/event", rid)[0]["params"]
+    assert event["data"]["group_id"] == gid
+    (msg,) = (await bob.client.ok("agentconnect_wait", {"timeout_s": 0}))["messages"]
+    assert msg["msg_id"] == sent["msg_id"]

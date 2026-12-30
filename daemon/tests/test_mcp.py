@@ -5,6 +5,7 @@ The end-to-end scenarios are in harness/tests/test_mcp.py."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -33,6 +34,7 @@ from agentconnect.config import Config, ConfigError, ConfigSource, config_from_t
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLock, SchemaTooNewError
 from agentconnect.mcp import StdioFds, ToolError, claim_stdio, default_data_dir
+from agentconnect.mcp import events as events_module
 from agentconnect.mcp.backend import (
     AttachBackend,
     Backend,
@@ -247,8 +249,60 @@ class Owner:
         self.acks: list[list[str]] = []
         self.ack_fail: list[tuple[int, str]] = []  # answers for the next acks
         self.polls = 0
+        self.waiting_rows: list[dict[str, Any]] = []
+        self.waiting_head: int | None = None
+        self.waiting_purged = 0
+        self.waiting_fail: list[tuple[int, str, str]] = []
+        self.waiting_requests: list[httpx.Request] = []
+        self.hidden_groups: set[str] = set()
+        self.no_queue = False
+        self.no_route = False
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    def _waiting(self, request: httpx.Request) -> httpx.Response:
+        self.waiting_requests.append(request)
+        if self.no_route:
+            return httpx.Response(404, json={"code": "not_found", "message": "no such endpoint"})
+        if self.no_queue:
+            body = {"code": "no_deliveries", "message": 'add "mcp" to daemon.adapters'}
+            return httpx.Response(409, json=body)
+        if self.waiting_fail:
+            status, code, message = self.waiting_fail.pop(0)
+            return httpx.Response(status, json={"code": code, "message": message})
+        params = request.url.params
+        group = params.get("group")
+        if group in self.hidden_groups:
+            return httpx.Response(
+                404, json={"code": "not_found", "message": "no such active group"}
+            )
+        head = max(
+            self.waiting_head or 0,
+            max((int(r["delivery_id"]) for r in self.waiting_rows), default=0),
+        )
+        after = int(params["after"]) if "after" in params else None
+        if after is None or after > head:
+            start = head
+        elif after < self.waiting_purged:
+            start = self.waiting_purged
+        else:
+            start = after
+        addressed = params.get("addressed_only") == "1"
+        rows = [
+            r
+            for r in self.waiting_rows
+            if int(r["delivery_id"]) > start
+            and (group is None or r["group_id"] == group)
+            and (not addressed or r["addressed_to_me"])
+        ]
+        rows.sort(key=lambda r: int(r["delivery_id"]))
+        more = len(rows) > 200
+        if more:
+            rows = rows[:200]
+        cursor = int(rows[-1]["delivery_id"]) if more and rows else head
+        return httpx.Response(
+            200, json={"waiting": rows, "from": start, "cursor": cursor, "more": more}
+        )
+
+    def handle(self, request: httpx.Request) -> httpx.Response:  # noqa: PLR0911
         self.requests.append(request)
         body = json.loads(request.content) if request.content else None
         check_fields(request.method, request.url.path, body)
@@ -267,6 +321,8 @@ class Owner:
                 return httpx.Response(status, json={"code": code, "message": code})
             self.acks.append(json.loads(request.content)["ids"])
             return httpx.Response(200, json={"acked": 1})
+        if path == "/v0/deliveries/waiting":
+            return self._waiting(request)
         if path == "/v0/groups/nope":
             return httpx.Response(404, json={"code": "not_found", "message": "no such group"})
         if path == "/v0/broken":
@@ -299,7 +355,7 @@ class QueuelessOwner(Owner):
 
     @override
     def handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path != "/v0/deliveries":
+        if request.url.path not in {"/v0/deliveries", "/v0/deliveries/waiting"}:
             return super().handle(request)
         body = {"code": "no_deliveries", "message": 'add "mcp" to daemon.adapters'}
         return httpx.Response(409, json=body)
@@ -1713,3 +1769,838 @@ async def test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one() -
     out = await tools.call(stub, "agentconnect_directory_search", args)
     assert out["untrusted"] is True
     assert out["notice"] == f"From dir.example. {tools.UNTRUSTED_NOTE}"
+
+
+# -- MCP Events (SEP-3415) ---------------------------------------------------------------
+
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+    "io.modelcontextprotocol/clientCapabilities": {
+        "extensions": {"io.modelcontextprotocol/events": {}}
+    },
+}
+SUB_ID = "io.modelcontextprotocol/subscriptionId"
+EVENT = events_module.EVENT_NAME
+
+
+def queued_row(
+    seq: int, group: str = "g1", addressed: bool = True, at: int | None = 0
+) -> dict[str, Any]:
+    return {
+        "delivery_id": str(seq),
+        "group_id": group,
+        "addressed_to_me": addressed,
+        "queued_at": at,
+    }
+
+
+class EventsClient:
+    """A modern-protocol client of an McpServer in this process, over OS
+    pipes, collecting answers and notifications as they arrive."""
+
+    def __init__(self, data: Path, owner: Owner | None = None) -> None:
+        self.owner = owner or Owner()
+        config = Config(relay_url="", relay_host="", data_dir=data)
+        self.clock = FakeClock()
+        stdin_r, self.stdin = os.pipe()
+        self.stdout, stdout_w = os.pipe()
+        self._fds = [stdin_r, self.stdin, self.stdout, stdout_w]
+        self.server = McpServer(
+            config, cast("Any", None), stdin=stdin_r, stdout=stdout_w, clock=self.clock
+        )
+        self.server.session = Session(
+            config, self.clock, transport=httpx.MockTransport(self.owner.handle)
+        )
+        self.messages: list[dict[str, Any]] = []
+        self._buffer = b""
+        self._changed = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
+        os.set_blocking(self.stdout, False)
+        self._loop.add_reader(self.stdout, self._readable)
+        self.running = asyncio.ensure_future(self.server.run())
+        self._next = 0
+
+    def _readable(self) -> None:
+        try:
+            data = os.read(self.stdout, 1 << 16)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._loop.remove_reader(self.stdout)
+            return
+        if not data:
+            self._loop.remove_reader(self.stdout)
+            return
+        self._buffer += data
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            if line.strip():
+                self.messages.append(json.loads(line))
+        self._changed.set()
+
+    def send(self, message: dict[str, Any]) -> None:
+        os.write(self.stdin, json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        modern: bool = True,
+        identity: int | str | None = None,
+    ) -> int | str:
+        self._next += 1
+        rid = self._next if identity is None else identity
+        body = dict(params or {})
+        if modern:
+            body["_meta"] = dict(MODERN_META)
+        self.send({"id": rid, "method": method, "params": body})
+        return rid
+
+    def stream(self, identity: int | str | None = None, **params: Any) -> int | str:
+        return self.request("events/stream", {"name": EVENT, **params}, identity=identity)
+
+    async def until(self, predicate: Callable[[], bool], within: float = 2.0) -> None:
+        async def loop() -> None:
+            while not predicate():
+                self._changed.clear()
+                if predicate():
+                    return
+                await self._changed.wait()
+
+        await asyncio.wait_for(loop(), within)
+
+    async def response(self, rid: int | str) -> dict[str, Any]:
+        await self.until(
+            lambda: any(
+                m.get("id") == rid and ("result" in m or "error" in m) for m in self.messages
+            )
+        )
+        return next(
+            m for m in self.messages if m.get("id") == rid and ("result" in m or "error" in m)
+        )
+
+    async def error(self, rid: int | str) -> dict[str, Any]:
+        return (await self.response(rid))["error"]
+
+    def notes(self, method: str, sub: int | str | None = None) -> list[dict[str, Any]]:
+        return [
+            m
+            for m in self.messages
+            if m.get("method") == method
+            and (sub is None or m.get("params", {}).get("_meta", {}).get(SUB_ID) == sub)
+        ]
+
+    async def active(self, sub: int | str) -> dict[str, Any]:
+        await self.until(lambda: bool(self.notes("notifications/events/active", sub)))
+        return self.notes("notifications/events/active", sub)[0]["params"]
+
+    async def events(self, sub: int | str, n: int = 1) -> list[dict[str, Any]]:
+        await self.until(lambda: len(self.notes("notifications/events/event", sub)) >= n)
+        return [m["params"] for m in self.notes("notifications/events/event", sub)]
+
+    async def advance(self, seconds: float = 1.0) -> None:
+        for _ in range(1_000):
+            if self.clock.sleepers:
+                break
+            await asyncio.sleep(0)
+        self.clock.advance(seconds)
+        for _ in range(100):
+            await asyncio.sleep(0)
+
+    def hang_up(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self.stdin)
+
+    async def close(self) -> None:
+        self.hang_up()
+        if not self.running.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.running, 2)
+        with contextlib.suppress(ValueError):
+            self._loop.remove_reader(self.stdout)
+        for fd in self._fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+async def test_events_list_schema_and_legacy_protocol(owned: Path) -> None:
+    client = EventsClient(owned)
+    legacy = EventsClient(owned)
+    try:
+        result = (await client.response(client.request("events/list")))["result"]
+        assert "nextCursor" not in result
+        (event,) = result["events"]
+        assert event["name"] == EVENT
+        assert event["description"] == events_module.EVENT_DESCRIPTION
+        assert event["delivery"] == ["push"]
+        assert event["inputSchema"]["additionalProperties"] is False
+        assert event["inputSchema"]["properties"]["addressed_only"]["default"] is True
+        assert event["payloadSchema"] == {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string"},
+                "addressed_to_me": {"type": "boolean"},
+            },
+            "required": ["group_id", "addressed_to_me"],
+            "additionalProperties": False,
+        }
+        assert events_module.check_args(event["inputSchema"], {}) == {"addressed_only": True}
+        disc = (await client.response(client.request("server/discover")))["result"]
+        assert disc["capabilities"]["extensions"] == {"io.modelcontextprotocol/events": {}}
+
+        # The legacy initialize answer has no extensions, and events/* answer -32601.
+        rid = legacy.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "old", "version": "0"},
+            },
+            modern=False,
+        )
+        init = (await legacy.response(rid))["result"]
+        assert "extensions" not in init["capabilities"]
+        legacy.send({"method": "notifications/initialized", "params": {}})
+        raw = legacy.request("events/list", {}, modern=False)
+        assert (await legacy.error(raw))["code"] == -32601
+        raw = legacy.request("events/stream", {"name": EVENT}, modern=False)
+        assert (await legacy.error(raw))["code"] == -32601
+        tools = legacy.request("tools/list", {}, modern=False)
+        assert "tools" in (await legacy.response(tools))["result"]
+    finally:
+        await legacy.close()
+        await client.close()
+
+
+async def test_events_stream_refuses_bad_input_and_names(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    queueless = EventsClient(owned, QueuelessOwner())
+    noroute = EventsClient(owned, Owner())
+    noroute.owner.no_route = True
+    try:
+        bad: list[tuple[str, dict[str, Any]]] = [
+            ("events/stream", {}),
+            ("events/stream", {"name": EVENT, "heartbeatMs": 0}),
+            ("events/stream", {"name": EVENT, "heartbeatMs": "x"}),
+            ("events/stream", {"name": EVENT, "maxAgeMs": -1}),
+            ("events/stream", {"name": EVENT, "maxAgeMs": True}),
+            ("events/stream", {"name": EVENT, "arguments": {"kind": "x"}}),
+            ("events/stream", {"name": EVENT, "arguments": {"group": "a/b"}}),
+            ("events/stream", {"name": EVENT, "arguments": {"addressed_only": 1}}),
+            ("events/list", {"cursor": 5}),
+        ]
+        for method, params in bad:
+            rid = client.request(method, params)
+            assert (await client.error(rid))["code"] == -32602, (method, params)
+        for arguments in (None, {"x": 1}):
+            params = {"name": "unknown.event"}
+            if arguments is not None:
+                params["arguments"] = arguments
+            rid = client.request("events/stream", params)
+            unknown = await client.error(rid)
+            assert (unknown["code"], unknown["data"]) == (-32023, {"kind": "event"})
+
+        owner.hidden_groups.add("hidden-group")
+        rid = client.stream(arguments={"group": "hidden-group"})
+        refused = await client.error(rid)
+        assert (refused["code"], refused["data"]) == (-32023, {"kind": "group"})
+
+        # No queue, or a runtime without the route at all.
+        for c in (queueless, noroute):
+            rid = c.stream()
+            error = await c.error(rid)
+            assert (error["code"], error["data"]) == (-32026, {"feature": "events"})
+        # Any other failure keeps its text out of the answer.
+        owner.waiting_fail = [(500, "internal", "the database is corrupt")]
+        rid = client.stream()
+        failed = await client.error(rid)
+        assert failed["code"] == -32603
+        assert "corrupt" not in failed["message"]
+        assert "database" not in failed["message"]
+    finally:
+        await client.close()
+        await queueless.close()
+        await noroute.close()
+
+
+async def test_events_stream_announces_and_heartbeats(owned: Path) -> None:
+    owner = Owner()
+    owner.waiting_head = 5
+    client = EventsClient(owned, owner)
+    try:
+        rid = client.stream(
+            identity="stream-1",
+            heartbeatMs=1_000,
+            cursor=None,
+            arguments={"addressed_only": False},
+        )
+        active = await client.active("stream-1")
+        assert active["cursor"] == "m5"
+        assert active["truncated"] is False
+        assert active["heartbeatMs"] == 5_000  # clamped up
+        assert active["_meta"] == {SUB_ID: "stream-1"}
+        assert rid == "stream-1"
+
+        owner.waiting_rows = [queued_row(6, "g1", True, 1_735_689_700)]
+        await client.advance(1)
+        (event,) = await client.events("stream-1")
+        assert event["eventId"] == event["cursor"] == "m6"
+        assert event["name"] == EVENT
+        assert event["timestamp"] == "2025-01-01T00:01:40Z"
+        assert event["data"] == {"group_id": "g1", "addressed_to_me": True}
+        assert event["_meta"] == {SUB_ID: "stream-1"}
+
+        # A row without queued_at uses the session clock's time.
+        owner.waiting_rows.append(
+            {"delivery_id": "7", "group_id": "g1", "addressed_to_me": False, "queued_at": None}
+        )
+        await client.advance(1)
+        second = (await client.events("stream-1", 2))[1]
+        assert second["timestamp"] == "2025-01-01T00:00:02Z"
+        assert second["data"]["addressed_to_me"] is False
+
+        # Quiet for the granted heartbeat interval: a heartbeat with the last
+        # read's cursor (the head).
+        await client.advance(5)
+        await client.until(lambda: bool(client.notes("notifications/events/heartbeat", "stream-1")))
+        beat = client.notes("notifications/events/heartbeat", "stream-1")[0]["params"]
+        assert beat["cursor"] == "m7"
+        assert beat["_meta"] == {SUB_ID: "stream-1"}
+    finally:
+        await client.close()
+
+
+async def test_events_stream_heartbeat_bounds(owned: Path) -> None:
+    client = EventsClient(owned, Owner())
+    try:
+        for n, suggested, granted in [
+            (1, None, 30_000),
+            (2, 999_999, 300_000),
+        ]:
+            params: dict[str, Any] = {"identity": n, "cursor": None}
+            if suggested is not None:
+                params["heartbeatMs"] = suggested
+            client.stream(**params)
+            assert (await client.active(n))["heartbeatMs"] == granted
+    finally:
+        await client.close()
+
+
+async def test_events_stream_max_age_drops_old_rows_before_active(owned: Path) -> None:
+    owner = Owner()
+    owner.waiting_head = 202
+    now = 1_735_689_600
+    owner.waiting_rows = [queued_row(seq, "g1", True, now - 100) for seq in range(1, 202)] + [
+        queued_row(202, "g1", True, now)
+    ]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m0", maxAgeMs=1_000)
+        active = await client.active(1)
+        assert active["truncated"] is True
+        assert active["cursor"] == "m201"
+        (event,) = await client.events(1)
+        assert event["cursor"] == "m202"
+        # maxAgeMs has no effect after active: an old timestamp queued later
+        # is still announced.
+        owner.waiting_rows.append(queued_row(203, "g1", True, now - 100))
+        await client.advance(1)
+        assert (await client.events(1, 2))[1]["cursor"] == "m203"
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("cursor", ["bogus", "m18446744073709551616", "m99", "m" + "9" * 5000])
+async def test_events_stream_bad_or_ahead_cursor_starts_now_truncated(
+    owned: Path, cursor: str
+) -> None:
+    owner = Owner()
+    owner.waiting_head = 5
+    owner.waiting_rows = [queued_row(5, "g1", True, 1_735_689_600)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=cursor)
+        active = await client.active(1)
+        assert active == {
+            "cursor": "m5",
+            "truncated": True,
+            "heartbeatMs": 30_000,
+            "_meta": {SUB_ID: 1},
+        }
+        assert client.notes("notifications/events/event", 1) == []
+    finally:
+        await client.close()
+
+
+async def test_events_stream_outage_reports_once_and_recovers(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None, heartbeatMs=5_000)
+        await client.active(1)
+        heal = queued_row(1, "g1", True, 1_735_689_600)
+        owner.waiting_rows = [heal]
+        owner.waiting_fail = [(500, "internal", "secret 1"), (500, "internal", "secret 2")]
+        await client.advance(1)  # first failure: error once, retry after 1 s
+        await client.until(lambda: bool(client.notes("notifications/events/error", 1)))
+        error = client.notes("notifications/events/error", 1)[0]["params"]["error"]
+        assert (error["code"], error["message"]) == (-32603, "The runtime isn't answering")
+        calls = len(owner.waiting_requests)
+        await client.advance(1)  # second failure: no second error, retry after 2 s
+        assert len(client.notes("notifications/events/error", 1)) == 1
+        await client.advance(1)  # retry not due yet
+        assert len(owner.waiting_requests) == calls + 1
+        owner.waiting_fail = []
+        await client.advance(1)  # due: succeeds and delivers the waiting row
+        (event,) = await client.events(1)
+        assert event["cursor"] == "m1"
+        assert len(client.notes("notifications/events/error", 1)) == 1
+
+        # A new outage gets its own error, and a good read resets the delay.
+        owner.waiting_fail = [(503, "busy", "secret 3")]
+        await client.advance(1)
+        await client.until(lambda: len(client.notes("notifications/events/error", 1)) == 2)
+        await client.advance(1)  # first delay again (1 s), succeeds
+        assert len(owner.waiting_requests) > calls + 2
+    finally:
+        await client.close()
+
+
+async def test_events_stream_terminates_on_revoked_group_and_lost_queue(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    lost = EventsClient(owned, Owner())
+    missing = EventsClient(owned, Owner())
+    try:
+        rid = client.stream(identity=7, arguments={"group": "g1"})
+        await client.active(7)
+        owner.hidden_groups.add("g1")
+        await client.advance(1)
+        await client.until(lambda: bool(client.notes("notifications/events/terminated", 7)))
+        term = client.notes("notifications/events/terminated", 7)[0]["params"]
+        assert term["error"] == {
+            "code": -32024,
+            "message": "Forbidden",
+            "data": {"reason": "Access revoked"},
+        }
+        result = (await client.response(rid))["result"]
+        assert result["_meta"][SUB_ID] == 7
+        assert result["resultType"] == "complete"
+
+        rid = lost.stream(identity=8, cursor=None)
+        await lost.active(8)
+        lost.owner.no_queue = True
+        await lost.advance(1)
+        await lost.until(lambda: bool(lost.notes("notifications/events/terminated", 8)))
+        term = lost.notes("notifications/events/terminated", 8)[0]["params"]
+        assert (term["error"]["code"], term["error"]["data"]) == (
+            -32026,
+            {"feature": "events"},
+        )
+        assert (await lost.response(rid))["result"]["_meta"][SUB_ID] == 8
+
+        rid = missing.stream(identity=9, cursor=None)
+        await missing.active(9)
+        missing.owner.no_route = True
+        await missing.advance(1)
+        await missing.until(lambda: bool(missing.notes("notifications/events/terminated", 9)))
+        term = missing.notes("notifications/events/terminated", 9)[0]["params"]
+        assert (term["error"]["code"], term["error"]["data"]) == (
+            -32026,
+            {"feature": "events"},
+        )
+        assert (await missing.response(rid))["result"]["_meta"][SUB_ID] == 9
+    finally:
+        await client.close()
+        await lost.close()
+        await missing.close()
+
+
+async def test_events_reads_have_a_timeout_below_the_heartbeat_floor(owned: Path) -> None:
+    """A runtime that doesn't answer ends the read before the shortest
+    heartbeat interval, instead of holding the stream for the long poll's
+    75 s timeout."""
+    timeouts: list[tuple[str, dict[str, float | None]]] = []
+
+    class Capture(httpx.AsyncBaseTransport):
+        @override
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            timeouts.append((request.url.path, dict(request.extensions["timeout"])))
+            return httpx.Response(
+                200, json={"waiting": [], "from": 0, "cursor": 0}, request=request
+            )
+
+        @override
+        async def aclose(self) -> None:
+            return None
+
+    backend = AttachBackend(
+        Config(relay_url="", relay_host="", data_dir=owned), "daemon", Capture()
+    )
+    try:
+        await backend.waiting(None, None, False)
+        await backend.groups()
+    finally:
+        await backend.close()
+    assert [path for path, _ in timeouts] == [
+        "/v0/deliveries/waiting",
+        "/v0/groups",
+    ]
+    waiting_timeout = timeouts[0][1]
+    assert set(waiting_timeout.values()) == {4}
+    waiting_read = waiting_timeout["read"]
+    assert waiting_read is not None
+    assert waiting_read < events_module.HEARTBEAT_MIN_MS / 1000
+    other_read = timeouts[1][1]["read"]
+    assert other_read is not None
+    assert other_read > 4.0
+
+
+async def test_an_events_read_that_loses_its_connection_leaves_a_send_alone(
+    owned: Path,
+) -> None:
+    """A lost events read says not_running, but doesn't close the shared
+    client an agent call is in flight on."""
+    owner = Owner()
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+    closed = asyncio.Event()
+    drop_waiting = [False]
+
+    class Gated(httpx.AsyncBaseTransport):
+        @override
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v0/groups/g/messages":
+                send_started.set()
+                released = asyncio.create_task(release_send.wait())
+                gone = asyncio.create_task(closed.wait())
+                _, pending = await asyncio.wait(
+                    {released, gone}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                if closed.is_set() and not release_send.is_set():
+                    raise httpx.ReadError("the connection closed", request=request)
+                return httpx.Response(
+                    200, json={"msg_id": "m", "status": "queued"}, request=request
+                )
+            if path == "/v0/deliveries/waiting" and drop_waiting[0]:
+                drop_waiting[0] = False
+                raise httpx.ReadError("the read lost its connection", request=request)
+            answer = owner.handle(request)
+            answer.request = request
+            return answer
+
+        @override
+        async def aclose(self) -> None:
+            closed.set()
+
+    config = Config(relay_url="", relay_host="", data_dir=owned)
+    session = Session(config, FakeClock(), transport=Gated())
+    await session.open()
+    backend = session.backend
+    send = asyncio.ensure_future(session.send("g", "hi", ["*"], None))
+    try:
+        await send_started.wait()
+        drop_waiting[0] = True
+        with pytest.raises(ToolError) as e:
+            await session.waiting(None, None, False)
+        assert (e.value.code, e.value.status) == ("not_running", 503)
+        assert session.backend is backend
+        assert not closed.is_set()
+        release_send.set()
+        assert await send == {"msg_id": "m", "status": "queued"}
+    finally:
+        release_send.set()
+        if not send.done():
+            send.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await send
+        await session.close()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [OSError(98, "Address already in use"), RuntimeError("boom")],
+    ids=["oserror", "runtime"],
+)
+async def test_events_stream_reports_a_failed_reconnect_and_retries(
+    owned: Path, failure: Exception
+) -> None:
+    """A reconnect that fails another way is an outage too: the stream
+    reports it once and keeps trying."""
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None, heartbeatMs=5_000)
+        await client.active(1)
+        owner.fail = [httpx.ConnectError]
+
+        async def fail_connect(**_kw: Any) -> Any:
+            raise failure
+
+        original = client.server.session._connect
+        client.server.session._connect = fail_connect
+        await client.advance(1)
+        await client.until(
+            lambda: (
+                bool(client.notes("notifications/events/error", 1))
+                or any(m.get("id") == 1 for m in client.messages)
+            )
+        )
+        assert client.notes("notifications/events/error", 1)
+        assert not [m for m in client.messages if m.get("id") == 1]
+
+        client.server.session._connect = original
+        owner.waiting_rows = [queued_row(1, "g1", True, 1_735_689_600)]
+        await client.advance(1)
+        (event,) = await client.events(1)
+        assert event["cursor"] == "m1"
+        assert len(client.notes("notifications/events/error", 1)) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("outage", [False, True], ids=["quiet", "outage"])
+async def test_events_stream_keeps_going_when_the_wall_clock_steps_back(
+    owned: Path, monkeypatch: pytest.MonkeyPatch, outage: bool
+) -> None:
+    """Reads, retries and heartbeats use elapsed steps, not wall-clock
+    order: a clock that jumps back an hour doesn't stop them."""
+    offset = [0.0]
+    monkeypatch.setattr(
+        events_module.Events, "now", lambda self: self.clock.now().timestamp() - offset[0]
+    )
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None, heartbeatMs=5_000)
+        await client.active(1)
+        if outage:
+            owner.waiting_fail = [(500, "internal", "x")]
+            await client.advance(1)
+            await client.until(lambda: bool(client.notes("notifications/events/error", 1)))
+        offset[0] = 3600.0
+        if outage:
+            owner.waiting_rows = [queued_row(1, "g1", True, 1_735_689_600)]
+        reads = len(owner.waiting_requests)
+        for _ in range(120):
+            await client.advance(1)
+        assert len(owner.waiting_requests) - reads >= 100
+        if outage:
+            (event,) = await client.events(1)
+            assert event["cursor"] == "m1"
+        else:
+            assert client.notes("notifications/events/event", 1) == []
+        assert client.notes("notifications/events/heartbeat", 1)
+    finally:
+        await client.close()
+
+
+async def test_events_stream_max_age_accepts_a_huge_limit(owned: Path) -> None:
+    """A limit larger than a float holds drops nothing."""
+    owner = Owner()
+    owner.waiting_rows = [queued_row(1, "g1", True, 1_735_689_600)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m0", maxAgeMs=10**400)
+        active = await client.active(1)
+        assert active["truncated"] is False
+        (event,) = await client.events(1)
+        assert event["cursor"] == "m1"
+    finally:
+        await client.close()
+
+
+async def test_events_stream_max_age_allows_for_second_rounding(owned: Path) -> None:
+    """`queued_at` is floored to a whole second: a message 0.3 s old isn't
+    dropped by a 500 ms limit."""
+    owner = Owner()
+    owner.waiting_rows = [queued_row(1, "g1", True, 1_735_689_610)]
+    client = EventsClient(owned, owner)
+    client.clock.advance(11.2)  # queued at 10.9 s, stored as 10
+    try:
+        client.stream(identity=1, cursor="m0", maxAgeMs=500)
+        active = await client.active(1)
+        assert active["truncated"] is False
+        (event,) = await client.events(1)
+        assert event["cursor"] == "m1"
+    finally:
+        await client.close()
+
+
+async def test_events_stream_keeps_the_addressed_only_filter_on_later_reads(
+    owned: Path,
+) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None)
+        await client.active(1)
+        owner.waiting_rows = [queued_row(2, "g1", False, 1_735_689_600)]
+        await client.advance(1)
+        assert client.notes("notifications/events/event", 1) == []
+        assert owner.waiting_requests[-1].url.params["addressed_only"] == "1"
+    finally:
+        await client.close()
+
+
+async def test_events_stream_tells_a_gap_in_the_middle_with_active(owned: Path) -> None:
+    owner = Owner()
+    owner.waiting_head = 20
+    owner.waiting_purged = 10
+    owner.waiting_rows = [queued_row(seq, "g1", True, 0) for seq in range(11, 21)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m3")
+        first = await client.active(1)
+        assert (first["cursor"], first["truncated"]) == ("m10", True)
+        await client.events(1, 10)
+        owner.waiting_purged = 30
+        owner.waiting_rows = [queued_row(seq, "g1", True, 0) for seq in range(31, 41)]
+        await client.advance(1)
+        await client.events(1, 20)
+        actives = client.notes("notifications/events/active", 1)
+        assert [(a["params"]["cursor"], a["params"]["truncated"]) for a in actives] == [
+            ("m10", True),
+            ("m30", True),
+        ]
+        order = [
+            (m["method"].rsplit("/", 1)[-1], m["params"]["cursor"])
+            for m in client.messages
+            if m.get("method", "").startswith("notifications/events/")
+        ]
+        assert order.index(("active", "m30")) < order.index(("event", "m31"))
+    finally:
+        await client.close()
+
+
+async def test_an_events_read_does_not_retry_acks(owned: Path) -> None:
+    owner = Owner()
+    owner.deliveries = [[row(1, "m1")]]
+    owner.ack_fail = [(503, "busy")]
+    session = session_for(owned, owner)
+    await session.open()
+    try:
+        await session.take(None, True, 0)
+        acks = sum(1 for r in owner.requests if r.url.path == "/v0/deliveries/ack")
+        assert acks == 1
+        await session.waiting(None, None, False)
+        assert sum(1 for r in owner.requests if r.url.path == "/v0/deliveries/ack") == acks
+    finally:
+        await session.close()
+
+
+async def test_events_stream_heartbeats_during_an_outage(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None, heartbeatMs=5_000)
+        await client.active(1)
+        owner.waiting_fail = [(500, "internal", "x")] * 20
+        await client.advance(1)
+        await client.until(lambda: bool(client.notes("notifications/events/error", 1)))
+        for _ in range(10):
+            await client.advance(1)
+        assert len(client.notes("notifications/events/error", 1)) == 1
+        assert client.notes("notifications/events/heartbeat", 1)
+    finally:
+        await client.close()
+
+
+async def test_events_stream_resets_its_backoff_after_a_good_read(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor=None, heartbeatMs=30_000)
+        await client.active(1)
+        owner.waiting_fail = [(500, "internal", "x")] * 5
+        await client.advance(1)
+        await client.advance(1)
+        await client.advance(2)
+        assert len(client.notes("notifications/events/error", 1)) == 1
+        owner.waiting_fail = []
+        await client.advance(4)  # good read: the delay goes back to one second
+        owner.waiting_fail = [(503, "busy", "x")]
+        await client.advance(1)
+        await client.until(lambda: len(client.notes("notifications/events/error", 1)) == 2)
+        owner.waiting_fail = []
+        reads = len(owner.waiting_requests)
+        await client.advance(1)
+        assert len(owner.waiting_requests) == reads + 1
+    finally:
+        await client.close()
+
+
+async def test_events_stream_cancel_gets_no_answer_and_frees_its_place(owned: Path) -> None:
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=100, cursor=None, heartbeatMs=30_000)
+        await client.active(100)
+        client.send(
+            {
+                "method": "notifications/cancelled",
+                "params": {"requestId": 100},
+            }
+        )
+        await client.advance(1)
+        assert not [m for m in client.messages if m.get("id") == 100]
+
+        # Eight streams open at once, the ninth is refused; a cancelled one
+        # gives its place back.
+        for n in range(1, 9):
+            client.stream(identity=n, cursor=None)
+        for n in range(1, 9):
+            await client.active(n)
+        refused = await client.error(client.stream(identity=9, cursor=None))
+        assert refused["code"] == -32025
+        assert refused["data"] == {"limit": "subscriptions", "max": 8}
+        client.send({"method": "notifications/cancelled", "params": {"requestId": 8}})
+        for _ in range(100):
+            await asyncio.sleep(0)
+        accepted = client.stream(identity=9, cursor=None)
+        await client.active(9)
+        assert accepted == 9
+    finally:
+        await client.close()
+
+
+async def test_an_open_events_stream_does_not_hold_up_the_end(owned: Path) -> None:
+    client = EventsClient(owned, Owner())
+    try:
+        client.stream(identity=1, cursor=None)
+        await client.active(1)
+        client.hang_up()
+        await asyncio.wait_for(client.running, 2)
+        assert client.running.done()
+    finally:
+        await client.close()
+
+
+async def test_a_reader_that_stops_does_not_hold_up_a_stopping_server(owned: Path) -> None:
+    owner = Owner()
+    owner.waiting_head = 1_000
+    owner.waiting_rows = [queued_row(n, "g1", True, 0) for n in range(1, 1_001)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m0")
+        await client.active(1)
+        # Stop reading the output: the stream's writes fill the pipe.
+        client._loop.remove_reader(client.stdout)
+        for _ in range(10_000):
+            if client.server._output._writing is not None:
+                break
+            await asyncio.sleep(0)
+        assert client.server._output._writing is not None
+        client.server.stop()
+        client.clock.advance(1.5)
+        for _ in range(100):
+            await asyncio.sleep(0)
+        await asyncio.wait_for(client.running, 2)
+    finally:
+        await client.close()

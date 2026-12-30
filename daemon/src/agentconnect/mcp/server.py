@@ -38,6 +38,7 @@ from mcp.server.stdio import stdio_server
 
 from agentconnect import __version__, log
 from agentconnect.config import AGENT_NAME, ConfigSource, load_source, named_data_dir
+from agentconnect.mcp import events
 from agentconnect.mcp.backend import INTERRUPTED, ToolError
 from agentconnect.mcp.session import Session, current_request
 from agentconnect.mcp.tools import BY_NAME, HUMAN_ONLY_NOTE, INSTRUCTIONS, TOOLS, Tool, call
@@ -231,13 +232,15 @@ def build_server(session: Session, requests: Requests) -> Server[Any]:
             params.name, args, call_tool(session, params.name, args, ctx.request_id)
         )
 
-    return Server(
+    server = Server(
         SERVER_NAME,
         version=__version__,
         instructions=INSTRUCTIONS,
         on_list_tools=list_tools,
         on_call_tool=on_call,
     )
+    events.install(server, session)
+    return server
 
 
 def _msg_ids(message: dict[str, Any]) -> list[str]:
@@ -271,7 +274,13 @@ class Requests:
         if message.get("method") == "notifications/cancelled":
             params = message.get("params")
             self._settle(params.get("requestId") if isinstance(params, dict) else None)
-        elif "method" in message and isinstance(message.get("id"), str | int):
+        elif (
+            "method" in message
+            and isinstance(message.get("id"), str | int)
+            # An open events/stream is not an unanswered request: the SDK
+            # owns its cancellation and the end of the input must not wait.
+            and message.get("method") != "events/stream"
+        ):
             self._open[str(message["id"])] += 1
 
     def written(self, message: dict[str, Any]) -> None:
@@ -702,13 +711,17 @@ class McpServer:
         try:
             await self._reader.open()
             server = build_server(self.session, self._requests)
+            # The extension is advertised on the modern handshake only: the
+            # legacy initialize answer was built before it is set.
+            options = server.create_initialization_options()
+            server.extensions[events.EXTENSION] = {}
             # The SDK iterates `stdin`, and writes and flushes `stdout`, no more.
             stdin = cast("anyio.AsyncFile[str]", self._lines())
             stdout = cast("anyio.AsyncFile[str]", self._output)
             async with stdio_server(stdin, stdout) as (read, write):
                 if ready is not None:
                     ready.set()
-                await server.run(read, write, server.create_initialization_options())
+                await server.run(read, write, options)
         finally:
             self._reader.close()
             await self.session.close()

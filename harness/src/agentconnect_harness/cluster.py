@@ -667,12 +667,14 @@ class Cluster:
         data_dir: Path | None = None,
         start: bool = True,
         tables: dict[str, dict[str, Any]] | None = None,
+        modern: bool = False,
     ) -> McpInstance:
         """An ``agentconnect mcp`` server in this process (started unless
         ``start=False``), on its own proxy to the relay and the cluster's
         clock. Its data directory is ``<tmp>/<name>`` unless given: pass
         another instance's (or a node's) to attach to it. ``tables`` adds
-        whole tables to its config."""
+        whole tables to its config. ``modern`` starts its client on protocol
+        revision 2026-07-28."""
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         self._proxies.append(proxy)
@@ -695,7 +697,9 @@ class Cluster:
         config = config_from_tables(
             source.tables, source.root_owned, source.path, source.environ
         ).with_overrides(relay_rest_url=self.rest_url or self.relay.http_url)
-        instance = McpInstance(name, config, source, self.clock, self.rng.getrandbits(63))
+        instance = McpInstance(
+            name, config, source, self.clock, self.rng.getrandbits(63), modern=modern
+        )
         self.mcps.append(instance)
         if start:
             await instance.start()
