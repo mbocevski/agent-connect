@@ -331,6 +331,34 @@ def test_the_seed_is_copied_under_a_shared_lock_and_swapped_under_an_exclusive_o
     assert scene.seeds() != before
 
 
+def test_every_checkout_computes_the_same_name_with_a_tool_missing(scene: Scene) -> None:
+    """Each checkout runs its own copy of the script, at its own path, and the
+    shell's "command not found" would name it."""
+    work = scene.published()
+    used: list[list[str]] = []
+    for checkout in ("one", "two"):
+        scripts = scene.tmp / checkout / "scripts"
+        scripts.mkdir(parents=True)
+        for script in ("seed-target.sh", "target-dir.sh", "clean-workspace-artifacts.sh"):
+            shutil.copy2(REPO / "scripts" / script, scripts / script)
+        shutil.rmtree(scene.seeds()[0])
+        subprocess.run(
+            [
+                "bash",
+                str(scripts / "seed-target.sh"),
+                "publish",
+                str(work),
+                str(scene.target(work)),
+            ],
+            env=scene.env(CXX="no-such-compiler"),
+            capture_output=True,
+            check=True,
+        )
+        used.append([seed.name for seed in scene.seeds()])
+    assert len(used[0]) == 1
+    assert used[0] == used[1]
+
+
 def test_a_folder_a_cargo_builds_into_is_not_published(scene: Scene) -> None:
     work = scene.checkout("first")
     scene.root.mkdir(mode=0o700)

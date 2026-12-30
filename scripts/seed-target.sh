@@ -103,7 +103,11 @@ key() {
         for tool in "${CC:-cc}" "${CXX:-c++}" ld as make cmake perl; do
             read -ra words <<<"$tool"
             echo "== $tool"
-            "${words[@]}" --version 2>&1 || true
+            # Asked first: the shell's "command not found" names this script's
+            # path, which differs from checkout to checkout.
+            if command -v "${words[0]}" >/dev/null 2>&1; then
+                "${words[@]}" --version 2>&1 || true
+            fi
         done
         getconf GNU_LIBC_VERSION 2>/dev/null || true
         uname -m
