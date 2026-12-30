@@ -615,5 +615,16 @@ def test_no_recipe_or_script_wraps_a_push_in_the_lock() -> None:
             ]
             assert not any("push" in line for line in code)
             continue
+        if path.name == "seed-target.sh":
+            # Locks of its own, held while a build folder is copied or swapped:
+            # never the suite lock, and nothing is pushed under them.
+            code = [line.strip() for line in text.splitlines() if not line.lstrip().startswith("#")]
+            assert [line for line in code if "flock" in line or "suite-lock" in line] == [
+                "for tool in flock sha256sum cargo rustc jq; do",
+                "flock -s -w 120 9 || exit 1",
+                '[[ ! -f "$locked" ]] || copy=(flock -n "$locked" "${copy[@]}")',
+                "flock -x -w 120 9 || exit 1",
+            ]
+            continue
         assert "flock" not in text, path.name
         assert "suite-lock" not in text, path.name
