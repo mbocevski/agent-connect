@@ -14,7 +14,7 @@ use crate::delivery::conformance::{Takeable, check_withdraw_in};
 use crate::delivery::{Adapter, Outcome};
 use crate::delivery_queue::{
     ADAPTER_NAME, Ask, Batch, HOLDER_KEEP_SECS, LEASE_SECS, MAX_BATCH, MAX_WAIT_SECS, QUEUE_KEEP,
-    Taken,
+    Taken, WAITING_LIMIT, WaitingRead,
 };
 use crate::node::api::Caller;
 use crate::node::test_support::{node_on, open_at, without_instance_mark};
@@ -96,10 +96,20 @@ fn snapshot(node: &TestNode) -> Value {
             "event_id": text(&r[1]),
             "group_id": match &r[2] { SqlValue::Null => Value::Null, v => Value::from(text(v)) },
             "addressed": int(&r[3]),
-            "payload": text(&r[4]),
+            "payload": without_queued_at_text(&text(&r[4])),
         })).collect::<Vec<_>>(),
         "handled": handled.iter().map(|r| text(&r[0])).collect::<Vec<_>>(),
     })
+}
+
+/// A stored payload without the queue's own `queued_at`, as the Python
+/// queue recorded it: the Rust queue adds it on insert.
+fn without_queued_at_text(raw: &str) -> String {
+    let Ok(Json::Object(mut fields)) = crate::pyjson::loads(raw.as_bytes(), 64) else {
+        return raw.to_owned();
+    };
+    fields.retain(|(k, _)| k != "queued_at");
+    crate::pyjson::dumps_sorted(&Json::Object(fields))
 }
 
 /// The seq of msg-N's row (`dN`), or `-N` when none is queued; `all`, what
@@ -1266,4 +1276,387 @@ async fn a_notice_that_isnt_recorded_is_told_at_the_next_start() {
     );
     assert_eq!(text(&kept[0][0]), "1");
     node.stop().await;
+}
+
+/// Another group of the node's store, for group filters.
+fn group_row(node: &TestNode, group: &str, status: &str, hidden: i64, tier: i64) {
+    in_store(node, &mut |tx| {
+        tx.execute(
+            "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
+             last_own_commit_at, hidden, tier) VALUES (?, 'g', 'p', 'a', ?, 0, 0, ?, ?)",
+            &[
+                SqlValue::Text(group.into()),
+                SqlValue::Text(status.into()),
+                SqlValue::Integer(hidden),
+                SqlValue::Integer(tier),
+            ],
+        )
+        .map(drop)
+    })
+    .unwrap();
+}
+
+/// Deliver one message in `group`, addressed or not.
+async fn put_in(node: &TestNode, queue: &Queue, n: u32, group: &str, addressed: bool) {
+    let delivery = Json::from(&json!({
+        "group_id": group, "msg_id": format!("msg-{n}"), "kind": "a2a.message",
+        "body": {"parts": [{"text": format!("t{n}")}]},
+        "sender": {"identity": "ac:v0:peer", "instance_id": "p1", "display_name": null,
+                   "verified": false, "trust": "unverified", "anchor": null},
+        "to": ["*"], "addressed_to_me": addressed, "scope": "g", "trust_state": {},
+        "origin": "agent", "hop": 0, "inner": {}, "untrusted": true, "frame_text": true,
+        "tier": null,
+    }));
+    pending_row(node, &delivery);
+    let outcome = queue.deliver(&view(group), &delivery).outcome.await;
+    assert_eq!(outcome, Outcome::Ack);
+}
+
+fn wait_rows(w: &WaitingRead) -> Vec<(i64, Option<String>, bool, Option<i64>)> {
+    w.rows
+        .iter()
+        .map(|r| (r.seq, r.group_id.clone(), r.addressed, r.queued_at))
+        .collect()
+}
+
+fn purged_rows(node: &TestNode) -> i64 {
+    let rows = query(node, "SELECT value FROM kv WHERE key = 'queue/purged/mcp'");
+    rows.first().map_or(0, |r| text(&r[0]).parse().unwrap())
+}
+
+/// A waiting read lists the queue in order, honours its filters, lists a
+/// leased row too, and changes nothing: after an ack, a withdrawal or a
+/// drained queue the head stays where it was.
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::too_many_lines)] // every read the route makes, in order
+async fn a_waiting_read_lists_the_queue_without_leasing_or_changing_it() {
+    let start: i64 = 1_735_689_600;
+    let other = "OOOOOOOOOOOOOOOOOOOOOA";
+    let hidden = "HHHHHHHHHHHHHHHHHHHHHA";
+    let tier = "BBBBBBBBBBBBBBBBBBBBBA";
+    let left = "DDDDDDDDDDDDDDDDDDDDDA";
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    group_row(&node, other, "active", 0, 0);
+    group_row(&node, hidden, "active", 1, 0);
+    group_row(&node, tier, "active", 0, 1);
+    group_row(&node, left, "left", 0, 0);
+    put_in(&node, &queue, 1, GROUP, false).await;
+    put_in(&node, &queue, 2, GROUP, true).await;
+    put_in(&node, &queue, 3, other, false).await;
+    put_in(&node, &queue, 4, GROUP, true).await;
+
+    // A lease hides nothing from the read.
+    let batch = queue
+        .take(
+            &Ask {
+                limit: 1,
+                ..Ask::default()
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    let leased: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(leased, [1]);
+
+    // Absent `after`: from the head, so nothing already waiting.
+    let now = queue.waiting_after(None, None, false).unwrap().unwrap();
+    assert_eq!((now.from, now.cursor, now.more), (4, 4, false));
+    assert_eq!(now.rows.len(), 0);
+
+    let all = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!((all.from, all.cursor, all.more), (0, 4, false));
+    assert_eq!(
+        wait_rows(&all),
+        [
+            (1, Some(GROUP.into()), false, Some(start)),
+            (2, Some(GROUP.into()), true, Some(start)),
+            (3, Some(other.into()), false, Some(start)),
+            (4, Some(GROUP.into()), true, Some(start)),
+        ]
+    );
+    assert_eq!(
+        queue.leased_now(),
+        [1],
+        "the read took neither the lease nor the row"
+    );
+
+    let addressed = queue.waiting_after(Some(0), None, true).unwrap().unwrap();
+    assert_eq!(
+        wait_rows(&addressed)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [2, 4]
+    );
+    let of_group = queue
+        .waiting_after(Some(0), Some(GROUP), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wait_rows(&of_group).iter().map(|r| r.0).collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    let of_other = queue
+        .waiting_after(Some(0), Some(other), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wait_rows(&of_other).iter().map(|r| r.0).collect::<Vec<_>>(),
+        [3]
+    );
+    let later = queue.waiting_after(Some(2), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            later.from,
+            later.cursor,
+            wait_rows(&later).iter().map(|r| r.0).collect::<Vec<_>>()
+        ),
+        (2, 4, vec![3, 4])
+    );
+    let at_head = queue.waiting_after(Some(4), None, false).unwrap().unwrap();
+    assert!((at_head.from, at_head.cursor) == (4, 4) && at_head.rows.is_empty());
+    let above = queue.waiting_after(Some(99), None, false).unwrap().unwrap();
+    assert_eq!(
+        (above.from, above.cursor, above.rows.len()),
+        (4, 4, 0),
+        "above the head reads from the head"
+    );
+    for group in [hidden, tier, left, "missing-group"] {
+        assert!(
+            queue
+                .waiting_after(Some(0), Some(group), false)
+                .unwrap()
+                .is_none(),
+            "{group}"
+        );
+    }
+
+    // Acking the leased row removes it, and the read still starts at `after`.
+    let lease = batch.lease.clone();
+    assert_eq!(queue.ack(&lease, &leased).unwrap(), leased);
+    let acked = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            acked.from,
+            acked.cursor,
+            wait_rows(&acked).iter().map(|r| r.0).collect::<Vec<_>>()
+        ),
+        (0, 4, vec![2, 3, 4])
+    );
+
+    // Withdrawing the last row removes it too; the head is still 4.
+    crate::after_commit::transaction(|| {
+        in_store(&node, &mut |tx| {
+            let w = queue.withdraw_in(tx, GROUP, "ac:v0:peer", None).unwrap();
+            if let Some(forget) = w.forget {
+                crate::after_commit::after_commit(forget);
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    let left_rows = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            left_rows.from,
+            left_rows.cursor,
+            wait_rows(&left_rows)
+                .iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>()
+        ),
+        (0, 4, vec![3])
+    );
+
+    // Drain it: the head remains, so a cursor at it still reads nothing.
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
+    let drained = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        (drained.from, drained.cursor, drained.rows.len()),
+        (0, 4, 0)
+    );
+    let from_head = queue.waiting_after(None, None, false).unwrap().unwrap();
+    assert_eq!((from_head.from, from_head.cursor), (4, 4));
+}
+
+/// A waiting read lists only the queue's own adapter's rows: another
+/// adapter's rows in the shared table are never offered to MCP.
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_read_lists_only_the_queues_own_rows() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put_in(&node, &queue, 1, GROUP, false).await;
+    in_store(&node, &mut |tx| {
+        assert!(crate::store::queue::add(
+            tx,
+            "sdk",
+            "sdk-1",
+            &Json::from(&json!({"group": {"id": GROUP}, "queued_at": 7})),
+            QUEUE_KEEP,
+            false,
+        )?);
+        Ok(())
+    })
+    .unwrap();
+    let waiting = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        wait_rows(&waiting).iter().map(|r| r.0).collect::<Vec<_>>(),
+        [1]
+    );
+}
+
+/// Eviction moves the position a cursor below it reads from to the highest
+/// evicted `seq`, never lowering it; an ack is not a gap.
+#[tokio::test(flavor = "current_thread")]
+async fn eviction_moves_from_and_an_ack_does_not() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    let payload = Json::from(&json!({"group": {"id": GROUP}, "queued_at": 7}));
+    let add = |n: u32, keep: i64| {
+        in_store(&node, &mut |tx| {
+            assert!(crate::store::queue::add(
+                tx,
+                ADAPTER_NAME,
+                &format!("e-{n}"),
+                &payload,
+                keep,
+                false
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    };
+    for n in 1..=3 {
+        add(n, 3);
+    }
+    assert_eq!(purged_rows(&node), 0);
+    add(4, 3);
+    assert_eq!(purged_rows(&node), 1);
+    let below = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            below.from,
+            below.cursor,
+            wait_rows(&below).iter().map(|r| r.0).collect::<Vec<_>>()
+        ),
+        (1, 4, vec![2, 3, 4])
+    );
+    add(5, 3);
+    let moved = queue.waiting_after(Some(1), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            moved.from,
+            moved.cursor,
+            wait_rows(&moved).iter().map(|r| r.0).collect::<Vec<_>>()
+        ),
+        (2, 5, vec![3, 4, 5])
+    );
+    assert_eq!(wait_rows(&moved)[0].3, Some(7));
+    // A later add that evicts nothing leaves the mark where it was.
+    add(6, 10);
+    assert_eq!(purged_rows(&node), 2);
+    let still = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!((still.from, still.cursor), (2, 6));
+}
+
+/// An ack does not advance the eviction mark either: a cursor below it still
+/// reads from itself.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ack_does_not_move_from() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    put(&node, &queue, 2, "ac:v0:peer", "p1").await;
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
+    let w = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(
+        (
+            w.from,
+            w.cursor,
+            w.rows.iter().map(|r| r.seq).collect::<Vec<_>>()
+        ),
+        (0, 2, vec![2])
+    );
+}
+
+/// A page is [`WAITING_LIMIT`] rows: `more` says there are more, `cursor`
+/// the last returned row's `seq`, and a page that holds the rest ends at the
+/// head.
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_is_200_rows_long() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    in_store(&node, &mut |tx| {
+        for n in 1..=205 {
+            tx.execute(
+                "INSERT INTO adapter_events (adapter, event_id, payload, group_id, addressed) \
+                 VALUES (?, ?, ?, ?, 0)",
+                &[
+                    SqlValue::Text(ADAPTER_NAME.into()),
+                    SqlValue::Text(format!("e-{n}")),
+                    SqlValue::Text(format!(
+                        r#"{{"group": {{"id": "{GROUP}"}}, "queued_at": 7}}"#
+                    )),
+                    SqlValue::Text(GROUP.into()),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let first = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!((first.from, first.cursor, first.more), (0, 200, true));
+    assert_eq!(first.rows.len(), WAITING_LIMIT);
+    assert_eq!((first.rows[0].seq, first.rows[199].seq), (1, 200));
+    let second = queue
+        .waiting_after(Some(first.cursor), None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!((second.from, second.cursor, second.more), (200, 205, false));
+    assert_eq!(
+        second.rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        (201..=205).collect::<Vec<_>>()
+    );
+    let exact = queue.waiting_after(Some(5), None, false).unwrap().unwrap();
+    assert_eq!(
+        (exact.cursor, exact.more, exact.rows.len()),
+        (205, false, 200)
+    );
+    assert_eq!((exact.rows[0].seq, exact.rows[199].seq), (6, 205));
+}
+
+/// The queue stores `queued_at` beside the payload and a take never returns
+/// it, in the batch or its `Debug`.
+#[tokio::test(flavor = "current_thread")]
+async fn queued_at_is_stored_and_never_in_a_take() {
+    let start: i64 = 1_735_689_600;
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    let stored = query(
+        &node,
+        "SELECT json_extract(payload, '$.queued_at'), payload FROM adapter_events",
+    );
+    assert_eq!(int(&stored[0][0]), start);
+    assert!(text(&stored[0][1]).contains("\"queued_at\""));
+    let batch = queue
+        .take(&Ask::default(), std::future::pending())
+        .await
+        .unwrap();
+    let item = &batch.items[0];
+    assert_eq!(
+        item.payload.get("queued_at"),
+        None,
+        "a take answers as before: no queued_at"
+    );
+    assert!(item.payload.get("msg_id").is_some());
+    assert!(!format!("{batch:?}").contains("queued_at"));
+    let w = queue.waiting_after(Some(0), None, false).unwrap().unwrap();
+    assert_eq!(wait_rows(&w), [(1, Some(GROUP.into()), false, Some(start))]);
 }

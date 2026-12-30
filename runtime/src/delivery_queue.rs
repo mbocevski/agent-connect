@@ -64,9 +64,13 @@ pub const CONTENT_KINDS: [&str; 4] = [
 ];
 
 pub use crate::retention::QUEUE_KEEP;
+pub use crate::store::queue::WaitingRow;
 
 /// The most messages one take returns (`MAX_BATCH`).
 pub const MAX_BATCH: usize = 50;
+
+/// The most rows one waitless read returns (`GET /v0/deliveries/waiting`).
+pub const WAITING_LIMIT: usize = 200;
 
 /// How long a taken, unacknowledged message stays hidden, in seconds
 /// (`LEASE_SECS`).
@@ -144,6 +148,22 @@ crate::redact::redacting_debug!(Taken {
     shown: [delivery_id],
     hidden: [payload],
 });
+
+/// What one read of the queue reports without taking anything
+/// (`GET /v0/deliveries/waiting`): the rows, the position really read from,
+/// where to read again, and whether more wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingRead {
+    /// The rows waiting, oldest first, at most [`WAITING_LIMIT`].
+    pub rows: Vec<WaitingRow>,
+    /// The position the read really started from.
+    pub from: i64,
+    /// Where a continued read starts: the last row's `seq` when `more`, else
+    /// the queue's head.
+    pub cursor: i64,
+    /// Whether more rows wait than were returned.
+    pub more: bool,
+}
 
 /// What a take asks for (`take`'s parameters).
 #[derive(Clone, Debug, Default)]
@@ -284,8 +304,12 @@ impl<M: Timer> DeliveryQueue<M> {
         if !CONTENT_KINDS.contains(&kind) {
             return Ok(true);
         }
-        let payload = payloads::message_payload(view, delivery);
+        let mut payload = payloads::message_payload(view, delivery);
         let key = payloads::delivery_key(&payload);
+        let queued_at = i64::try_from(self.clock.unix_millis() / 1000).unwrap_or(i64::MAX);
+        if let Json::Object(fields) = &mut payload {
+            fields.push(("queued_at".into(), Json::Number(queued_at.into())));
+        }
         let addressed = matches!(delivery.get("addressed_to_me"), Some(Json::Bool(true)));
         let text = |of: Option<&Json>| match of {
             Some(Json::String(s)) => s.clone(),
@@ -311,6 +335,57 @@ impl<M: Timer> DeliveryQueue<M> {
             self.changed.notify_waiters();
         }
         Ok(true)
+    }
+
+    /// Read the queue after `after` (absent: from the head) without leasing,
+    /// taking none of the takes' lock, and changing nothing. `None` when
+    /// `group` isn't an active group visible to the main agent. At most
+    /// [`WAITING_LIMIT`] rows; `from` is the position really read (after,
+    /// head if `after` is absent or above it, or the highest evicted seq if
+    /// `after` is below it), and `cursor` where a continued read starts.
+    ///
+    /// # Errors
+    ///
+    /// [`QueueError`]: no store, or the store's failure.
+    pub fn waiting_after(
+        &self,
+        after: Option<i64>,
+        group: Option<&str>,
+        addressed_only: bool,
+    ) -> Result<Option<WaitingRead>, QueueError> {
+        let limit = i64::try_from(WAITING_LIMIT + 1).unwrap_or(i64::MAX);
+        self.tx(|tx| {
+            if let Some(group_id) = group {
+                let visible = crate::store::groups::get(tx, group_id)?
+                    .is_some_and(|g| g.status == "active" && !g.hidden && !g.tier);
+                if !visible {
+                    return Ok::<_, StorageError>(None);
+                }
+            }
+            let head = queue::head(tx)?;
+            let purged = queue::purged(tx, &self.name)?;
+            let from = match after {
+                None => head,
+                Some(a) if a > head => head,
+                Some(a) if a < purged => purged,
+                Some(a) => a,
+            };
+            let mut rows = queue::waiting(tx, &self.name, from, group, addressed_only, limit)?;
+            let more = rows.len() > WAITING_LIMIT;
+            if more {
+                rows.truncate(WAITING_LIMIT);
+            }
+            let cursor = match rows.last() {
+                Some(row) if more => row.seq,
+                _ => head,
+            };
+            Ok(Some(WaitingRead {
+                rows,
+                from,
+                cursor,
+                more,
+            }))
+        })
     }
 
     /// The seqs under a lease that hasn't run out (`_leased`). A record
@@ -482,7 +557,7 @@ impl<M: Timer> DeliveryQueue<M> {
                 .into_iter()
                 .map(|(delivery_id, payload)| Taken {
                     delivery_id,
-                    payload,
+                    payload: without_queued_at(payload),
                 })
                 .collect(),
             more,
@@ -567,6 +642,15 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// A stored payload without the queue's own `queued_at`: what a take and
+/// `GET /v0/deliveries` return, as before it was stored.
+fn without_queued_at(mut payload: Json) -> Json {
+    if let Json::Object(fields) = &mut payload {
+        fields.retain(|(k, _)| k != "queued_at");
+    }
+    payload
 }
 
 fn ready(outcome: Outcome) -> Handover {
