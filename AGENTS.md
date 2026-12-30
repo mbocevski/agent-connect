@@ -219,6 +219,16 @@ Python. Don't use `pip install` or global venvs.
   push there is, the `--force-with-lease` push of your own branch after you
   restacked it, set the same keepalive yourself:
   `GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6'`.
+- A new build folder of the pre-push hook doesn't start from nothing. After its
+  tests pass, the hook keeps a copy of the dependencies' builds, with everything
+  of the workspace removed, beside its build folders (`/tmp/ac-target-<uid>/.seed-*`),
+  and copies it into a build folder that is missing or empty
+  (`scripts/seed-target.sh`). The copy is a reflink, so it needs a file system
+  that has them, such as btrfs or XFS, with the seed and the build folder on
+  the same one; without that, or with another toolchain, `Cargo.lock` or system
+  compiler, or a seed older than seven days, the build is a normal one and the
+  push's output says so. The merge train, coverage, CI and releases never use
+  it. If you suspect a build, remove its folder and set `AC_NO_SEED=1`.
 - One push doesn't run the fast tier: a branch that was only rebased onto
   `main` (what `just update-branch` pushes when nothing conflicted). The hook
   (`scripts/hooks/fast-tests.sh`) skips it only when the branch's own commits

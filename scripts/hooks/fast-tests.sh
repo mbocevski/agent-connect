@@ -130,6 +130,11 @@ run_tests() {
             fi
         fi
     fi
+    # A new build folder starts from the dependencies an earlier push built
+    # (scripts/seed-target.sh says when not, and why nothing else).
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        "$root/scripts/seed-target.sh" use "$root" "$CARGO_TARGET_DIR" || true
+    fi
     echo "fast-tests: running the fast tier: $1"
     out="$(mktemp)" || exit 1
     # Compiled first, outside the suite lock, so the next run in line isn't held
@@ -154,6 +159,9 @@ run_tests() {
     if [[ "$status" == 0 ]]; then
         grep '^suite-lock: ' "$out" || true
         echo "fast-tests: passed in $((SECONDS - started)) s"
+        if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+            "$root/scripts/seed-target.sh" publish "$root" "$CARGO_TARGET_DIR" || true
+        fi
     else
         cat "$out"
         echo "fast-tests: failed (exit $status)"
