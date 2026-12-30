@@ -359,6 +359,72 @@ def test_every_checkout_computes_the_same_name_with_a_tool_missing(scene: Scene)
     assert used[0] == used[1]
 
 
+def test_the_seed_still_builds_after_the_folder_it_came_from_is_gone(scene: Scene) -> None:
+    """`just clean-merged` removes a worktree's build folder. A dependency's
+    build script leaves paths into it behind: a generated file, and a library
+    in OUT_DIR that the workspace's tests link."""
+    dep = scene.tmp / "dep"
+    _write(dep / "c.c", "int answer(void) { return 42; }\n")
+    _write(
+        dep / "build.rs",
+        "use std::process::Command;\n"
+        "fn main() {\n"
+        '    let out = std::env::var("OUT_DIR").unwrap();\n'
+        "    let run = |c: &mut Command| assert!(c.status().unwrap().success());\n"
+        '    run(Command::new("cc").args(["-c", "c.c", "-o"]).arg(format!("{out}/c.o")));\n'
+        '    let lib = format!("{out}/libanswer.a");\n'
+        '    run(Command::new("ar").arg("crs").arg(lib).arg(format!("{out}/c.o")));\n'
+        '    std::fs::write(format!("{out}/one.rs"), "pub const ONE: u8 = 1;").unwrap();\n'
+        '    println!("cargo:rustc-link-search=native={out}");\n'
+        '    println!("cargo:rustc-link-lib=static=answer");\n'
+        "}\n",
+    )
+    _write(
+        dep / "src" / "lib.rs",
+        'include!(concat!(env!("OUT_DIR"), "/one.rs"));\n'
+        'extern "C" {\n    fn answer() -> i32;\n}\n'
+        "pub fn f() -> u8 {\n    assert_eq!(unsafe { answer() }, 42);\n    ONE\n}\n",
+    )
+    _old(dep)
+    work = scene.published()
+    second = scene.checkout("second")
+    scene.seed("use", second)
+    shutil.rmtree(scene.target(work))
+    shutil.rmtree(work)
+    built = scene.cargo(second, "test", "--all-targets", "--verbose")
+    assert built.returncode == 0, built.stdout + built.stderr
+    assert "Fresh dep" in built.stderr
+
+
+def test_what_a_killed_run_left_is_removed_once_it_is_old(scene: Scene) -> None:
+    work = scene.published()
+    kept = [scene.root / "other.seed-2-123456", scene.root / "other"]
+    gone = [
+        scene.root / ".seed-tmp.1",
+        scene.root / "other.seed-4242",
+        scene.target(work).with_name(f"{scene.target(work).name}.seed-4242"),
+    ]
+    for folder in kept + gone:
+        folder.mkdir(exist_ok=True)
+    scene.seed("publish", work)
+    assert all(folder.exists() for folder in kept + gone)
+    # An hour on: `find` is told that everything is that old.
+    real = shutil.which("find")
+    assert real is not None
+    shim = scene.tmp / "bin" / "find"
+    _write(
+        shim,
+        "#!/bin/bash\n"
+        'args=(); for a; do [[ "$a" != +60 ]] || a=-60; args+=("$a"); done\n'
+        f'exec {real} "${{args[@]}}"\n',
+    )
+    shim.chmod(0o755)
+    scene.seed("publish", work)
+    assert not any(folder.exists() for folder in gone)
+    assert all(folder.exists() for folder in kept)
+    assert len(scene.seeds()) == 1
+
+
 def test_a_folder_a_cargo_builds_into_is_not_published(scene: Scene) -> None:
     work = scene.checkout("first")
     scene.root.mkdir(mode=0o700)

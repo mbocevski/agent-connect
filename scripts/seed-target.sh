@@ -175,10 +175,19 @@ if [[ "$cmd" == use ]]; then
 fi
 
 mine "$target" && [[ -f "$target/debug/.cargo-lock" ]] || exit 0
+# Left by runs that were killed: this script's own folders, and `use`'s copies
+# beside the hook's build folders. By change time: a copy keeps the seed's
+# other times.
+find "$root" -maxdepth 1 -regextype posix-extended \
+    \( -name '.seed-tmp.*' -o -regex '.*/[^./][^/]*\.seed-[0-9]+' \) \
+    -cmin +60 -exec rm -rf -- {} + 2>/dev/null
+# The same beside a build folder that isn't under the root.
+for left in "$target".seed-*; do
+    [[ "${left#"$target".seed-}" =~ ^[0-9]+$ && ! -L "$left" ]] || continue
+    [[ -z "$(find "$left" -maxdepth 0 -cmin +60 2>/dev/null)" ]] || rm -rf -- "$left"
+done
 # Once a day is enough.
 [[ -z "$(find "$seed/.ac-seed" -maxdepth 0 -mmin -1440 2>/dev/null)" ]] || exit 0
-# Left by runs that were killed.
-find "$root" -maxdepth 1 -name '.seed-tmp.*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null
 tmp="$root/.seed-tmp.$$"
 mkdir -m 700 "$tmp" || exit 0
 # Not while a cargo builds into the source: it holds these locks.
