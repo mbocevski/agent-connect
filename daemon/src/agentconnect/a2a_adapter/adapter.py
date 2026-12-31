@@ -912,6 +912,7 @@ class A2AAdapter:
         self._card_json = convert.to_json(card)
         self._client, self._plain = client, plain
         LOG.info("a2a_card_loaded", signature=status, skills=len(card.skills))
+        _warn_card_limit(self._card_json)
         if self._capabilities_changed is not None:
             try:
                 self._capabilities_changed()
@@ -984,3 +985,19 @@ def _other_endpoint(card: AgentCard, configured: str | None) -> str | None:
         if found is None or (configured is not None and found != want):
             return interface.url
     return None
+
+
+def _warn_card_limit(card_json: dict[str, Any]) -> None:
+    import agentconnect_core as ac  # noqa: PLC0415
+
+    over = ac.card_limit(json.dumps(card_json))
+    if over is None:
+        return
+    limit, value, maximum = over
+    LOG.warning(
+        "a2a_card_over_limit",
+        limit=limit,
+        value=value,
+        max=maximum,
+        warning=f"{limit}: {value}, at most {maximum}",
+    )

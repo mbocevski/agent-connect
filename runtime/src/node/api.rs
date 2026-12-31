@@ -44,6 +44,18 @@ use serde_json::Value;
 
 use crate::pyjson::Json;
 
+fn own_card_refused_view(over: crate::schemas::CardLimit) -> Json {
+    Json::Object(vec![
+        ("limit".into(), Json::String(over.limit.into())),
+        ("value".into(), Json::Number(over.value.into())),
+        ("max".into(), Json::Number(over.max.into())),
+        (
+            "warning".into(),
+            Json::String(format!("own Agent Card won't be sent ({})", over.summary())),
+        ),
+    ])
+}
+
 use crate::errors::ApiError;
 use crate::inbound::{Failure, Kind};
 #[cfg(feature = "native")]
@@ -598,6 +610,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 "databases_unusable".into(),
                 crate::pyjson::Json::Array(unusable),
             ));
+        }
+        if let (Some(running), crate::pyjson::Json::Object(fields)) =
+            (self.adapters.running.get(), &mut status)
+            && let Some(over) = running
+                .registry
+                .own_card_limit(matches!(caller, Caller::Human(_)))
+        {
+            fields.push(("own_card_refused".into(), own_card_refused_view(over)));
         }
         Ok(status)
     }

@@ -2309,6 +2309,20 @@ fn is_one_line_text(value: &str, max: usize) -> bool {
     core::listing::is_one_line_text(value, max)
 }
 
+/// Check an Agent Card JSON text against the runtime's ADR-006 limits
+/// (`agentconnect_runtime::schemas::card_limit`): `(limit, value, max)` when
+/// over a limit, else `None`.
+#[pyfunction]
+fn card_limit(card_json: &str) -> PyResult<Option<(String, usize, usize)>> {
+    let parsed = agentconnect_runtime::pyjson::loads(
+        card_json.as_bytes(),
+        agentconnect_runtime::limits::MAX_PAYLOAD_DEPTH,
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(agentconnect_runtime::schemas::card_limit(&parsed)
+        .map(|over| (over.limit.to_owned(), over.value, over.max)))
+}
+
 /// Parses an introduction and runs checks 2 to 6 of ADR-007 Decision 5
 /// against what the recipient knows: its group, the inner message's
 /// `sender`, `instance_id` and `origin`, this identity `me`, the sender
@@ -2699,6 +2713,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(is_one_line_text, m)?,
         wrap_pyfunction!(json::load_json, m)?,
         wrap_pyfunction!(json::part_kind, m)?,
+        wrap_pyfunction!(card_limit, m)?,
     ] {
         m.add_function(f)?;
     }

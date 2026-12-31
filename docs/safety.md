@@ -376,7 +376,9 @@ What the policy checks, in order:
    a card the A2A types can't parse is `malformed` (dropped, a violation),
    so a signature is never skipped because it couldn't be read. A card
    over the limits below (at most 4 signatures) is refused before any of
-   its signatures is verified, so the work spent on one card is bounded.
+   its signatures is verified (`own_card_refused` names the exceeded limit,
+   value and maximum for your own card), so the work spent on one card is
+   bounded.
    Its signature is then verified, on the card as received, against the
    keys pinned in `a2a.card_keys_file`, and a card that fails is dropped
    (`bad_signature`, a violation). Every known A2A v1.0 field is then kept

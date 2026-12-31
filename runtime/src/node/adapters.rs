@@ -192,6 +192,21 @@ impl<M: Timer + 'static> Adapters<M> {
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|e| e.handlers.name())
     }
+
+    /// The first card-limit refusal among the registered adapters visible to
+    /// the caller (`include_restricted` includes restricted-tier adapters).
+    pub(super) fn own_card_limit(
+        &self,
+        include_restricted: bool,
+    ) -> Option<crate::schemas::CardLimit> {
+        self.entries
+            .iter()
+            .filter(|e| include_restricted || !e.restricted)
+            .find_map(|e| {
+                let card = lock(&e.capabilities).agent_card.clone()?;
+                crate::schemas::card_limit(&card)
+            })
+    }
 }
 
 /// What an adapter learns about the group (`GroupView`), if it still

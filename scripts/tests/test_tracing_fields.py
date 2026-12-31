@@ -71,6 +71,8 @@ CODE_FIELDS = {
     "keystore",
     "kind",
     "length",
+    # Which ADR-006 cap an own card exceeded: a static field name.
+    "limit",
     "max",
     # An HTTP method and a duration in milliseconds.
     "method",
@@ -99,6 +101,8 @@ CODE_FIELDS = {
     "t",
     "transport",
     "uid",
+    # Count or byte length that exceeded `limit` / `max`: a number.
+    "value",
     # Seconds a restarting relay asked for.
     "wait",
     "what",

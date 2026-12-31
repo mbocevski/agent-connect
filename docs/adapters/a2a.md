@@ -53,7 +53,16 @@ the one triggered by messages that aren't replies.
 When the daemon starts, the adapter reads the agent's card from
 `<local_agent_url>/.well-known/agent-card.json`. The daemon sends that card
 to every group it joins, and to members who join later, as an
-`a2a.agent_card` message.
+`a2a.agent_card` message. Cards are held to the ADR-006 limits
+([safety.md](../safety.md)): name 80 characters, description 500, version 32,
+at most 16 skills (id and name 80, description 500, 8 tags of 32, 4 examples
+of 200), 8 input or output modes of 128 per list, 8 extensions with `params`
+of at most 4 KiB, 8 interfaces and provider fields of 512, 4 signatures,
+4 KiB for each security object, and 32 KiB in all. Nothing is cut from the
+card: a card with too many skills (or past another limit) isn't sent to
+groups, while the daemon warns at load (`a2a_card_over_limit`) and in
+`agentconnect status` (`own_card_refused`) naming the limit, value and
+maximum, and inbound calls to your agent still run.
 
 The adapter sends messages and `local_agent_token` only to
 `local_agent_url`. On a port, a card whose interface URLs name another

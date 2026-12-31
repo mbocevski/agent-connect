@@ -80,6 +80,13 @@ pub trait CardHost {
 
     /// A warning: `event`, with one field (an adapter's name or a code).
     fn warn(&self, event: &'static str, field: (&'static str, &str));
+
+    /// `own_card_refused` when the card exceeds an ADR-006 limit (`limit`,
+    /// `value`, `max`, never text from the card).
+    fn warn_card_limit(&self, over: crate::schemas::CardLimit) {
+        let _ = over;
+        self.warn("own_card_refused", ("code", "bad_request"));
+    }
 }
 
 /// Where a card kept back while a connection in `group_id` ends is marked.
@@ -147,6 +154,10 @@ pub fn queue_card<H: CardHost + ?Sized>(
     };
     if crate::agent_card::parse_card(&card).is_none() {
         host.warn("own_card_refused", ("code", "malformed"));
+        return Ok(());
+    }
+    if let Some(over) = crate::schemas::card_limit(&card) {
+        host.warn_card_limit(over);
         return Ok(());
     }
     match host.queue(group_id, AGENT_CARD, &card, Some(to))? {

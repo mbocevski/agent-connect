@@ -155,10 +155,34 @@ pub const SCHEMA_KINDS: [&str; 9] = [
     "a2a.task_cancel",
 ];
 
-/// The body doesn't fit its kind's schema.
-struct Malformed;
+/// One limit an Agent Card exceeded: a fixed name, the card's value, and
+/// the maximum allowed (never any text from the card).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardLimit {
+    /// Fixed limit name (`skills`, `skill.tags`, `name`, `card`, …).
+    pub limit: &'static str,
+    /// What the card had.
+    pub value: usize,
+    /// The maximum allowed.
+    pub max: usize,
+}
 
-type Shaped<T> = Result<T, Malformed>;
+impl CardLimit {
+    /// Short summary (`skills: 30, at most 16`).
+    #[must_use]
+    pub fn summary(self) -> String {
+        format!("{}: {}, at most {}", self.limit, self.value, self.max)
+    }
+}
+
+/// The body doesn't fit its kind's schema.
+enum Bad {
+    Malformed,
+    Limit(CardLimit),
+}
+use Bad::Malformed;
+
+type Shaped<T> = Result<T, Bad>;
 type Object = Map<String, Value>;
 
 /// Whether a `parts` key appears anywhere (or the body nests too deep).
@@ -364,22 +388,57 @@ fn beacon(body: &Object) -> Shaped<Object> {
 
 /// A card string, kept exactly as sent (a signature covers it): over the
 /// cap it is refused, never cut.
-fn capped(value: Option<&Value>, longest: usize) -> Shaped<Value> {
+fn capped(value: Option<&Value>, longest: usize, limit: &'static str) -> Shaped<Value> {
     match value {
-        Some(Value::String(s)) if chars(s) <= longest => Ok(Value::String(s.clone())),
+        Some(Value::String(s)) => {
+            let len = chars(s);
+            if len > longest {
+                return Err(Bad::Limit(CardLimit {
+                    limit,
+                    value: len,
+                    max: longest,
+                }));
+            }
+            Ok(Value::String(s.clone()))
+        }
         _ => Err(Malformed),
     }
 }
 
-fn capped_list(value: Option<&Value>, most: usize, longest: usize) -> Shaped<Value> {
-    match value {
-        Some(Value::Array(list)) if list.len() <= most => Ok(Value::Array(
-            list.iter()
-                .map(|v| capped(Some(v), longest))
-                .collect::<Shaped<_>>()?,
-        )),
-        _ => Err(Malformed),
+fn capped_list(
+    value: Option<&Value>,
+    most: usize,
+    longest: usize,
+    list_limit: &'static str,
+    item_limit: &'static str,
+) -> Shaped<Value> {
+    let Some(Value::Array(list)) = value else {
+        return Err(Malformed);
+    };
+    if list.len() > most {
+        return Err(Bad::Limit(CardLimit {
+            limit: list_limit,
+            value: list.len(),
+            max: most,
+        }));
     }
+    Ok(Value::Array(
+        list.iter()
+            .map(|v| capped(Some(v), longest, item_limit))
+            .collect::<Shaped<_>>()?,
+    ))
+}
+
+fn small_card(value: Value, most: usize, limit: &'static str) -> Shaped<Value> {
+    let len = canonical_len(&value);
+    if len > most {
+        return Err(Bad::Limit(CardLimit {
+            limit,
+            value: len,
+            max: most,
+        }));
+    }
+    Ok(value)
 }
 
 /// An object with its known fields only: an unknown field is no field of
@@ -408,31 +467,68 @@ fn reshape(
 fn list_of(
     value: Option<&Value>,
     most: usize,
+    limit: &'static str,
     each: impl Fn(&Value) -> Shaped<Value>,
 ) -> Shaped<Value> {
-    match value {
-        Some(Value::Array(list)) if list.len() <= most => {
-            Ok(Value::Array(list.iter().map(each).collect::<Shaped<_>>()?))
-        }
-        _ => Err(Malformed),
+    let Some(Value::Array(list)) = value else {
+        return Err(Malformed);
+    };
+    if list.len() > most {
+        return Err(Bad::Limit(CardLimit {
+            limit,
+            value: list.len(),
+            max: most,
+        }));
     }
+    Ok(Value::Array(list.iter().map(each).collect::<Shaped<_>>()?))
 }
 
 fn skill(skill: &Value) -> Shaped<Value> {
     let mut out = known(Some(skill), &SKILL_FIELDS)?;
-    let id = capped(out.get("id"), MAX_SKILL_NAME)?;
+    let id = capped(out.get("id"), MAX_SKILL_NAME, "skill.id")?;
     out.insert("id".into(), id);
-    reshape(&mut out, "name", |v| capped(v, MAX_SKILL_NAME))?;
-    reshape(&mut out, "description", |v| capped(v, MAX_CARD_DESCRIPTION))?;
-    reshape(&mut out, "tags", |v| capped_list(v, MAX_TAGS, MAX_TAG))?;
-    reshape(&mut out, "examples", |v| {
-        capped_list(v, MAX_EXAMPLES, MAX_EXAMPLE)
+    reshape(&mut out, "name", |v| {
+        capped(v, MAX_SKILL_NAME, "skill.name")
     })?;
-    for key in ["inputModes", "outputModes"] {
-        reshape(&mut out, key, |v| capped_list(v, MAX_MODES, MAX_MODE))?;
-    }
+    reshape(&mut out, "description", |v| {
+        capped(v, MAX_CARD_DESCRIPTION, "skill.description")
+    })?;
+    reshape(&mut out, "tags", |v| {
+        capped_list(v, MAX_TAGS, MAX_TAG, "skill.tags", "skill.tag")
+    })?;
+    reshape(&mut out, "examples", |v| {
+        capped_list(
+            v,
+            MAX_EXAMPLES,
+            MAX_EXAMPLE,
+            "skill.examples",
+            "skill.example",
+        )
+    })?;
+    reshape(&mut out, "inputModes", |v| {
+        capped_list(
+            v,
+            MAX_MODES,
+            MAX_MODE,
+            "skill.inputModes",
+            "skill.inputMode",
+        )
+    })?;
+    reshape(&mut out, "outputModes", |v| {
+        capped_list(
+            v,
+            MAX_MODES,
+            MAX_MODE,
+            "skill.outputModes",
+            "skill.outputMode",
+        )
+    })?;
     reshape(&mut out, "securityRequirements", |v| {
-        small(v.cloned().unwrap_or(Value::Null), MAX_OBJECT_BYTES)
+        small_card(
+            v.cloned().unwrap_or(Value::Null),
+            MAX_OBJECT_BYTES,
+            "skill.securityRequirements",
+        )
     })?;
     Ok(Value::Object(out))
 }
@@ -446,12 +542,18 @@ fn boolean(value: Option<&Value>) -> Shaped<Value> {
 
 fn extension(ext: &Value) -> Shaped<Value> {
     let mut out = known(Some(ext), &EXTENSION_FIELDS)?;
-    let uri = capped(out.get("uri"), MAX_URI)?;
+    let uri = capped(out.get("uri"), MAX_URI, "extension.uri")?;
     out.insert("uri".into(), uri);
-    reshape(&mut out, "description", |v| capped(v, MAX_CARD_DESCRIPTION))?;
+    reshape(&mut out, "description", |v| {
+        capped(v, MAX_CARD_DESCRIPTION, "extension.description")
+    })?;
     reshape(&mut out, "required", boolean)?;
     reshape(&mut out, "params", |v| {
-        small(Value::Object(object(v)?.clone()), MAX_PARAMS_BYTES)
+        small_card(
+            Value::Object(object(v)?.clone()),
+            MAX_PARAMS_BYTES,
+            "extension.params",
+        )
     })?;
     Ok(Value::Object(out))
 }
@@ -462,15 +564,20 @@ fn card_capabilities(caps: Option<&Value>) -> Shaped<Value> {
         reshape(&mut out, key, boolean)?;
     }
     reshape(&mut out, "extensions", |v| {
-        list_of(v, MAX_EXTENSIONS, extension)
+        list_of(v, MAX_EXTENSIONS, "extensions", extension)
     })?;
     Ok(Value::Object(out))
 }
 
 fn interface(interface: &Value) -> Shaped<Value> {
     let mut out = known(Some(interface), &INTERFACE_FIELDS)?;
-    for key in INTERFACE_FIELDS {
-        reshape(&mut out, key, |v| capped(v, MAX_URI))?;
+    for (key, limit) in [
+        ("url", "interface.url"),
+        ("protocolBinding", "interface.protocolBinding"),
+        ("protocolVersion", "interface.protocolVersion"),
+        ("tenant", "interface.tenant"),
+    ] {
+        reshape(&mut out, key, |v| capped(v, MAX_URI, limit))?;
     }
     Ok(Value::Object(out))
 }
@@ -478,52 +585,98 @@ fn interface(interface: &Value) -> Shaped<Value> {
 /// A card in its A2A v1.0 shape, every known field as sent, or refused.
 fn card(body: &Object) -> Shaped<Object> {
     let mut out = known(Some(&Value::Object(body.clone())), &CARD_FIELDS)?;
-    let name = capped(out.get("name"), MAX_CARD_NAME)?;
+    let name = capped(out.get("name"), MAX_CARD_NAME, "name")?;
     if name.as_str().is_none_or(|n| n.chars().all(py_space)) {
         return Err(Malformed);
     }
     out.insert("name".into(), name);
-    for (key, longest) in [
-        ("description", MAX_CARD_DESCRIPTION),
-        ("version", MAX_CARD_VERSION),
-        ("documentationUrl", MAX_URI),
-        ("iconUrl", MAX_URI),
+    for (key, longest, limit) in [
+        ("description", MAX_CARD_DESCRIPTION, "description"),
+        ("version", MAX_CARD_VERSION, "version"),
+        ("documentationUrl", MAX_URI, "documentationUrl"),
+        ("iconUrl", MAX_URI, "iconUrl"),
     ] {
-        reshape(&mut out, key, |v| capped(v, longest))?;
+        reshape(&mut out, key, |v| capped(v, longest, limit))?;
     }
-    reshape(&mut out, "skills", |v| list_of(v, MAX_SKILLS, skill))?;
-    for key in ["defaultInputModes", "defaultOutputModes"] {
-        reshape(&mut out, key, |v| capped_list(v, MAX_MODES, MAX_MODE))?;
-    }
+    reshape(&mut out, "skills", |v| {
+        list_of(v, MAX_SKILLS, "skills", skill)
+    })?;
+    reshape(&mut out, "defaultInputModes", |v| {
+        capped_list(
+            v,
+            MAX_MODES,
+            MAX_MODE,
+            "defaultInputModes",
+            "defaultInputMode",
+        )
+    })?;
+    reshape(&mut out, "defaultOutputModes", |v| {
+        capped_list(
+            v,
+            MAX_MODES,
+            MAX_MODE,
+            "defaultOutputModes",
+            "defaultOutputMode",
+        )
+    })?;
     reshape(&mut out, "capabilities", card_capabilities)?;
     reshape(&mut out, "provider", |v| {
         Ok(Value::Object(
             known(v, &PROVIDER_FIELDS)?
                 .into_iter()
-                .map(|(k, v)| Ok((k, capped(Some(&v), MAX_URI)?)))
+                .map(|(k, v)| {
+                    let limit = if k == "organization" {
+                        "provider.organization"
+                    } else {
+                        "provider.url"
+                    };
+                    Ok((k, capped(Some(&v), MAX_URI, limit)?))
+                })
                 .collect::<Shaped<_>>()?,
         ))
     })?;
     reshape(&mut out, "supportedInterfaces", |v| {
-        list_of(v, MAX_INTERFACES, interface)
+        list_of(v, MAX_INTERFACES, "supportedInterfaces", interface)
     })?;
     reshape(&mut out, "signatures", |v| {
-        list_of(v, MAX_SIGNATURES, |s| {
-            small(
+        list_of(v, MAX_SIGNATURES, "signatures", |s| {
+            small_card(
                 Value::Object(known(Some(s), &SIGNATURE_FIELDS)?),
                 MAX_OBJECT_BYTES,
+                "signature",
             )
         })
     })?;
-    for key in ["securitySchemes", "securityRequirements"] {
+    for (key, limit) in [
+        ("securitySchemes", "securitySchemes"),
+        ("securityRequirements", "securityRequirements"),
+    ] {
         reshape(&mut out, key, |v| {
-            small(v.cloned().unwrap_or(Value::Null), MAX_OBJECT_BYTES)
+            small_card(v.cloned().unwrap_or(Value::Null), MAX_OBJECT_BYTES, limit)
         })?;
     }
-    if canonical_len(&Value::Object(out.clone())) > MAX_CARD_BYTES {
-        return Err(Malformed);
+    let total = canonical_len(&Value::Object(out.clone()));
+    if total > MAX_CARD_BYTES {
+        return Err(Bad::Limit(CardLimit {
+            limit: "card",
+            value: total,
+            max: MAX_CARD_BYTES,
+        }));
     }
     Ok(out)
+}
+
+/// The first ADR-006 card limit `body` exceeds, if `body` is a card object
+/// over a cap; `None` when it fits (or isn't a card object).
+#[must_use]
+pub fn card_limit(body: &Json) -> Option<CardLimit> {
+    let Value::Object(map) = Value::from(body) else {
+        return None;
+    };
+    match card(&map) {
+        Err(Bad::Limit(over)) => Some(over),
+        _ => None,
+    }
 }
 
 fn cancel(body: &Object) -> Shaped<Object> {
