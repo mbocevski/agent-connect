@@ -1836,6 +1836,10 @@ class EventsClient:
         self._loop.add_reader(self.stdout, self._readable)
         self.running = asyncio.ensure_future(self.server.run())
         self._next = 0
+        self._streams: set[asyncio.Task[Any]] = set()
+        self._barrier_ids: set[str] = set()
+        self._barrier_answers: dict[str, dict[str, Any]] = {}
+        self._barrier_seq = 0
 
     def _readable(self) -> None:
         try:
@@ -1852,7 +1856,11 @@ class EventsClient:
         while b"\n" in self._buffer:
             line, self._buffer = self._buffer.split(b"\n", 1)
             if line.strip():
-                self.messages.append(json.loads(line))
+                message = json.loads(line)
+                if message.get("id") in self._barrier_ids:
+                    self._barrier_answers[message["id"]] = message
+                else:
+                    self.messages.append(message)
         self._changed.set()
 
     def send(self, message: dict[str, Any]) -> None:
@@ -1877,7 +1885,7 @@ class EventsClient:
     def stream(self, identity: int | str | None = None, **params: Any) -> int | str:
         return self.request("events/stream", {"name": EVENT, **params}, identity=identity)
 
-    async def until(self, predicate: Callable[[], bool], within: float = 2.0) -> None:
+    async def until(self, predicate: Callable[[], bool], within: float = 10.0) -> None:
         async def loop() -> None:
             while not predicate():
                 self._changed.clear()
@@ -1886,6 +1894,78 @@ class EventsClient:
                 await self._changed.wait()
 
         await asyncio.wait_for(loop(), within)
+
+    async def wait_until(self, predicate: Callable[[], bool], within: float = 10.0) -> None:
+        """Wait for a condition that no message announces, polling it until
+        the real-time limit: the limit only ends a hung test."""
+
+        async def loop() -> None:
+            while not predicate():  # noqa: ASYNC110 - a condition no message announces
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(loop(), within)
+
+    @staticmethod
+    def _task_has_code(task: asyncio.Task[Any], code: Any) -> bool:
+        coro = task.get_coro()
+        while coro is not None:
+            frame = getattr(coro, "cr_frame", None)
+            if frame is not None and frame.f_code is code:
+                return True
+            if getattr(coro, "cr_code", None) is code:
+                return True
+            coro = getattr(coro, "cr_await", None)
+        return False
+
+    def _stream_tasks(self) -> list[asyncio.Task[Any]]:
+        code = events_module.Events.stream.__code__
+        for task in asyncio.all_tasks(self._loop):
+            if not task.done() and self._task_has_code(task, code):
+                self._streams.add(task)
+        self._streams = {task for task in self._streams if not task.done()}
+        return list(self._streams)
+
+    def open_streams(self) -> int:
+        code = events_module.Events.stream.__code__
+        return sum(
+            1
+            for task in asyncio.all_tasks(self._loop)
+            if not task.done() and self._task_has_code(task, code)
+        )
+
+    def _sleep_future(self, task: asyncio.Task[Any]) -> asyncio.Future[Any] | None:
+        coro = task.get_coro()
+        while coro is not None:
+            frame = getattr(coro, "cr_frame", None)
+            if frame is not None and frame.f_code is FakeClock._sleep.__code__:
+                fut = frame.f_locals.get("fut")
+                return fut if isinstance(fut, asyncio.Future) else None
+            coro = getattr(coro, "cr_await", None)
+        return None
+
+    def _asleep(self, task: asyncio.Task[Any]) -> bool:
+        fut = self._sleep_future(task)
+        return (
+            fut is not None
+            and not fut.done()
+            and any(entry[2] is fut for entry in self.clock._sleepers)
+        )
+
+    async def _barrier(self) -> None:
+        """A short request of its own, with an id no test uses and no trace
+        in ``messages``: its answer means every notification sent before it
+        has come through the same writer."""
+        self._barrier_seq += 1
+        rid = f"events-list-barrier-{self._barrier_seq}"
+        self._barrier_ids.add(rid)
+        try:
+            self.send({"id": rid, "method": "events/list", "params": {"_meta": dict(MODERN_META)}})
+            await self.until(lambda: rid in self._barrier_answers)
+            answer = self._barrier_answers[rid]
+        finally:
+            self._barrier_ids.discard(rid)
+            self._barrier_answers.pop(rid, None)
+        assert "result" in answer, answer
 
     async def response(self, rid: int | str) -> dict[str, Any]:
         await self.until(
@@ -1916,14 +1996,37 @@ class EventsClient:
         await self.until(lambda: len(self.notes("notifications/events/event", sub)) >= n)
         return [m["params"] for m in self.notes("notifications/events/event", sub)]
 
-    async def advance(self, seconds: float = 1.0) -> None:
-        for _ in range(1_000):
-            if self.clock.sleepers:
-                break
-            await asyncio.sleep(0)
+    async def advance(self, seconds: float = 1.0, *, barrier: bool = True) -> None:
+        """Move the fake clock and let the streams do the work it wakes.
+
+        Wait until the open streams sleep on the fake clock, move it, wait
+        until each stream that was due sleeps again or has finished, then
+        send a barrier request of its own and wait for its answer. With
+        ``barrier=False`` (a test that holds the output on purpose) it only
+        moves the clock."""
+        if not barrier:
+            self.clock.advance(seconds)
+            return
+
+        await self.wait_until(lambda: all(self._asleep(task) for task in self._stream_tasks()))
+        sleeping = [(task, self._sleep_future(task)) for task in self._stream_tasks()]
         self.clock.advance(seconds)
-        for _ in range(100):
-            await asyncio.sleep(0)
+        still = {entry[2] for entry in self.clock._sleepers}
+        due = [(task, fut) for task, fut in sleeping if fut is not None and fut not in still]
+
+        def settled() -> bool:
+            for task, old in due:
+                if task.done():
+                    continue
+                if not self._task_has_code(task, events_module.Events.stream.__code__):
+                    return False
+                fut = self._sleep_future(task)
+                if fut is None or fut is old or not self._asleep(task):
+                    return False
+            return True
+
+        await self.wait_until(settled)
+        await self._barrier()
 
     def hang_up(self) -> None:
         with contextlib.suppress(OSError):
@@ -1933,7 +2036,7 @@ class EventsClient:
         self.hang_up()
         if not self.running.done():
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.running, 2)
+                await asyncio.wait_for(self.running, 10)
         with contextlib.suppress(ValueError):
             self._loop.remove_reader(self.stdout)
         for fd in self._fds:
@@ -2593,6 +2696,7 @@ async def test_events_stream_cancel_gets_no_answer_and_frees_its_place(owned: Pa
                 "params": {"requestId": 100},
             }
         )
+        await client.wait_until(lambda: client.open_streams() == 0)
         await client.advance(1)
         assert not [m for m in client.messages if m.get("id") == 100]
 
@@ -2606,8 +2710,7 @@ async def test_events_stream_cancel_gets_no_answer_and_frees_its_place(owned: Pa
         assert refused["code"] == -32025
         assert refused["data"] == {"limit": "subscriptions", "max": 8}
         client.send({"method": "notifications/cancelled", "params": {"requestId": 8}})
-        for _ in range(100):
-            await asyncio.sleep(0)
+        await client.wait_until(lambda: client.open_streams() == 7)
         accepted = client.stream(identity=9, cursor=None)
         await client.active(9)
         assert accepted == 9
@@ -2621,7 +2724,7 @@ async def test_an_open_events_stream_does_not_hold_up_the_end(owned: Path) -> No
         client.stream(identity=1, cursor=None)
         await client.active(1)
         client.hang_up()
-        await asyncio.wait_for(client.running, 2)
+        await asyncio.wait_for(client.running, 10)
         assert client.running.done()
     finally:
         await client.close()
@@ -2637,15 +2740,10 @@ async def test_a_reader_that_stops_does_not_hold_up_a_stopping_server(owned: Pat
         await client.active(1)
         # Stop reading the output: the stream's writes fill the pipe.
         client._loop.remove_reader(client.stdout)
-        for _ in range(10_000):
-            if client.server._output._writing is not None:
-                break
-            await asyncio.sleep(0)
+        await client.wait_until(lambda: client.server._output._writing is not None)
         assert client.server._output._writing is not None
         client.server.stop()
-        client.clock.advance(1.5)
-        for _ in range(100):
-            await asyncio.sleep(0)
-        await asyncio.wait_for(client.running, 2)
+        await client.advance(1.5, barrier=False)  # the output is held on purpose
+        await asyncio.wait_for(client.running, 10)
     finally:
         await client.close()
