@@ -2320,5 +2320,32 @@
     "query": "",
     "human": false,
     "restricted": false
+  },
+  {
+    "method": "GET",
+    "path": "/v0/deliveries/waiting",
+    "handler": "_deliveries_waiting",
+    "summary": "Messages waiting in the agent's delivery queue without leasing them (the MCP server's event stream, [adapters/mcp.md](adapters/mcp.md)): in `seq` order, at most 200, each with its `delivery_id`, `group_id`, `addressed_to_me` and `queued_at` (null when the row has none). `from` is the position read: `after`, the queue's head when `after` is absent or above it, or the highest evicted `seq` when `after` is below it; a reader sees a gap when `from` differs from the `after` it sent. `cursor` is the last row's `seq` when `more`, else the head. A leased message is listed too: the read takes no lease and changes nothing. Needs \"mcp\" in daemon.adapters, else `409 no_deliveries`; `404 not_found` for a group that is unknown, hidden, not active or the restricted tier's.",
+    "request": null,
+    "response": {
+      "waiting": [
+        {
+          "delivery_id": "str",
+          "group_id": {
+            "$opt": "str"
+          },
+          "addressed_to_me": "bool",
+          "queued_at": {
+            "$opt": "int"
+          }
+        }
+      ],
+      "from": "int",
+      "cursor": "int",
+      "more": "bool"
+    },
+    "query": "`after`: only rows with a greater `seq`; omitted reads from the queue's head. `group`: only that group. `addressed_only`: `1` or `0` (default 0).",
+    "human": false,
+    "restricted": false
   }
 ]

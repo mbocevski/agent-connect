@@ -487,6 +487,11 @@ fn check_written(name: &str) {
 }
 
 #[test]
+fn the_waiting_route_answers_as_written() {
+    check_written("runtime-api-routes-deliveries-waiting.json");
+}
+
+#[test]
 fn a_groups_view_is_as_written() {
     check_written("runtime-api-routes-group-info.json");
 }

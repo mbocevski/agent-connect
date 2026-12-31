@@ -1,8 +1,8 @@
 //! The MCP host's deliveries: `GET /v0/deliveries`, a long poll on the
-//! node's delivery queue, and `POST /v0/deliveries/ack` and `.../release`
-//! (`ApiServer._deliveries`, `DeliveryPoll`, `_deliveries_ack`,
-//! `_deliveries_release`). They answer 409 `no_deliveries` unless the queue
-//! is one of the node's adapters (`ApiServer._queue`).
+//! node's delivery queue; `POST /v0/deliveries/ack` and `.../release`; and
+//! `GET /v0/deliveries/waiting`, a read of the queue that takes no lease.
+//! They answer 409 `no_deliveries` unless the queue is one of the node's
+//! adapters (`ApiServer._queue`).
 //!
 //! The poll waits for messages while watching its client and the server,
 //! as `DeliveryPoll.run` does: a client that leaves first leases nothing,
@@ -16,14 +16,19 @@ use std::sync::atomic::Ordering;
 
 use super::{Request, Served, refuse};
 use crate::api_server::params::{query_int, str_field};
-use crate::delivery_queue::{Ask, Batch, DeliveryQueue, MAX_BATCH};
+use crate::delivery_queue::{Ask, Batch, DeliveryQueue, MAX_BATCH, WaitingRead};
 use crate::errors::ApiError;
 use crate::node::Node;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 
 /// The handler names this group serves.
-pub(super) const NAMES: &[&str] = &["_deliveries", "_deliveries_ack", "_deliveries_release"];
+pub(super) const NAMES: &[&str] = &[
+    "_deliveries",
+    "_deliveries_ack",
+    "_deliveries_release",
+    "_deliveries_waiting",
+];
 
 /// The files in testdata that record the Python's answers for this group's
 /// routes.
@@ -31,6 +36,7 @@ pub(super) const NAMES: &[&str] = &["_deliveries", "_deliveries_ack", "_deliveri
 pub(super) const VECTORS: &[&str] = &[
     "runtime-api-routes-deliveries.json",
     "runtime-api-routes-deliveries-none.json",
+    "runtime-api-routes-deliveries-waiting.json",
 ];
 
 /// This group's route `handler` on `node` for `req`; `None` for a name it
@@ -44,6 +50,7 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: b
         "_deliveries" => poll(node, req),
         "_deliveries_ack" => ack(node, req),
         "_deliveries_release" => release(node, req),
+        "_deliveries_waiting" if ALL => waiting(node, req),
         _ => return None,
     })
 }
@@ -143,6 +150,62 @@ fn answer(batch: Batch) -> Json {
         ("lease".into(), Json::String(batch.lease)),
         ("more".into(), Json::Bool(batch.more)),
         ("untrusted".into(), Json::Bool(true)),
+    ])
+}
+
+/// `GET /v0/deliveries/waiting`: `after` (an integer at least 0; absent
+/// reads from the head), `group`, `addressed_only` (`0` or `1`). It answers
+/// the rows waiting without leasing any, in one transaction.
+fn waiting<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    Box::pin(async move {
+        let addressed = req.params.non_empty("addressed_only").unwrap_or("0");
+        if addressed != "0" && addressed != "1" {
+            return Err(bad("addressed_only must be 0 or 1"));
+        }
+        let after = if req.params.non_empty("after").is_some() {
+            Some(query_int(&req.params, "after")?)
+        } else {
+            None
+        };
+        let group = req.params.non_empty("group").map(str::to_owned);
+        let queue = queue(node)?;
+        let found = queue
+            .waiting_after(after, group.as_deref(), addressed == "1")
+            .map_err(|_| internal())?
+            .ok_or_else(|| refuse(404, "not_found", "no such active group"))?;
+        Ok(waiting_answer(found))
+    })
+}
+
+/// A waiting read's answer, in the route's key order.
+fn waiting_answer(found: WaitingRead) -> Json {
+    let waiting = found
+        .rows
+        .into_iter()
+        .map(|row| {
+            Json::Object(vec![
+                ("delivery_id".into(), Json::String(row.seq.to_string())),
+                (
+                    "group_id".into(),
+                    row.group_id.map_or(Json::Null, Json::String),
+                ),
+                ("addressed_to_me".into(), Json::Bool(row.addressed)),
+                (
+                    "queued_at".into(),
+                    row.queued_at
+                        .map_or(Json::Null, |at| Json::Number(at.into())),
+                ),
+            ])
+        })
+        .collect();
+    Json::Object(vec![
+        ("waiting".into(), Json::Array(waiting)),
+        ("from".into(), Json::Number(found.from.into())),
+        ("cursor".into(), Json::Number(found.cursor.into())),
+        ("more".into(), Json::Bool(found.more)),
     ])
 }
 
@@ -341,6 +404,7 @@ mod tests {
             ("_deliveries", Json::Object(Vec::new())),
             ("_deliveries_ack", body("l", &["1"])),
             ("_deliveries_release", body("l", &["1"])),
+            ("_deliveries_waiting", Json::Object(Vec::new())),
         ] {
             let call = Call::new(&[], json, Watch::detached(), &polls);
             let req = call.request();
@@ -468,4 +532,162 @@ mod tests {
             .unwrap_err();
         assert_eq!((refused.status, refused.code.as_str()), (429, "busy"));
     }
+    fn queued_in(
+        node: &TestNode,
+        event_id: &str,
+        group: &str,
+        addressed: bool,
+        queued_at: Option<i64>,
+    ) {
+        let mut fields = vec![
+            ("event".into(), Json::String("message".into())),
+            (
+                "group".into(),
+                Json::Object(vec![("id".into(), Json::String(group.into()))]),
+            ),
+        ];
+        if let Some(at) = queued_at {
+            fields.push(("queued_at".into(), Json::Number(at.into())));
+        }
+        let payload = Json::Object(fields);
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::queue::add(tx, ADAPTER_NAME, event_id, &payload, QUEUE_KEEP, addressed)
+                    .map(drop)
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the rows, the filters, the refusals and the lease check in order
+    async fn a_waiting_read_answers_rows_without_leasing_and_refuses_bad_queries_and_groups() {
+        let (_dir, node) = node(true);
+        let fixture = "fIdXQ_h9VnIUKzSKeIp6xw";
+        let other = "OOOOOOOOOOOOOOOOOOOOOA";
+        let hidden = "HHHHHHHHHHHHHHHHHHHHHA";
+        let tier = "BBBBBBBBBBBBBBBBBBBBBA";
+        let left = "DDDDDDDDDDDDDDDDDDDDDA";
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                for (group, status, is_hidden, is_tier) in [
+                    (other, "active", 0, 0),
+                    (hidden, "active", 1, 0),
+                    (tier, "active", 0, 1),
+                    (left, "left", 0, 0),
+                ] {
+                    tx.execute(
+                        "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
+                         last_own_commit_at, hidden, tier) VALUES (?, 'g', 'p', 'a', ?, 0, 0, ?, ?)",
+                        &[
+                            crate::platform::SqlValue::Text(group.into()),
+                            crate::platform::SqlValue::Text(status.into()),
+                            crate::platform::SqlValue::Integer(is_hidden),
+                            crate::platform::SqlValue::Integer(is_tier),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        queued_in(&node, "e-1", fixture, false, Some(10));
+        queued_in(&node, "e-2", fixture, true, Some(20));
+        queued_in(&node, "e-3", fixture, false, None);
+        queued_in(&node, "e-4", other, false, Some(30));
+
+        let polls = Arc::new(Polls::default());
+        let held: Vec<_> = (0..4).map(|_| polls.wait(&Caller::Agent).unwrap()).collect();
+        let call = Call::new(&[("after", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve::<_, _, true>(&*node, "_deliveries_waiting", &call.request())
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(field(&answer, "from"), &Json::Number(0.into()));
+        assert_eq!(field(&answer, "cursor"), &Json::Number(4.into()));
+        assert_eq!(field(&answer, "more"), &Json::Bool(false));
+        let Json::Array(rows) = field(&answer, "waiting") else {
+            panic!("waiting is not a list");
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(text(field(&rows[0], "delivery_id")), "1");
+        assert_eq!(text(field(&rows[0], "group_id")), fixture);
+        assert_eq!(field(&rows[0], "addressed_to_me"), &Json::Bool(false));
+        assert_eq!(field(&rows[0], "queued_at"), &Json::Number(10.into()));
+        assert_eq!(field(&rows[2], "queued_at"), &Json::Null);
+        assert_eq!(field(&rows[3], "group_id"), &Json::String(other.into()));
+
+        // Absent `after` starts from the head; after above head too.
+        for query in [vec![], vec![("after", "99")]] {
+            let call = Call::new(&query, Json::Null, Watch::detached(), &polls);
+            let answer = serve::<_, _, true>(&*node, "_deliveries_waiting", &call.request())
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(field(&answer, "from"), &Json::Number(4.into()));
+            assert_eq!(field(&answer, "cursor"), &Json::Number(4.into()));
+            assert_eq!(field(&answer, "waiting"), &Json::Array(Vec::new()));
+        }
+        // A group filter keeps only its rows.
+        let call = Call::new(
+            &[("after", "0"), ("group", other)],
+            Json::Null,
+            Watch::detached(),
+            &polls,
+        );
+        let answer = serve::<_, _, true>(&*node, "_deliveries_waiting", &call.request())
+            .unwrap()
+            .await
+            .unwrap();
+        let Json::Array(rows) = field(&answer, "waiting") else {
+            panic!("waiting is not a list");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(field(&rows[0], "group_id")), other);
+
+        // Unknown, hidden, tier and left groups are all "no such active group".
+        for group in [hidden, tier, left, "missing-group"] {
+            let call = Call::new(
+                &[("group", group)],
+                Json::Null,
+                Watch::detached(),
+                &polls,
+            );
+            let refused = serve::<_, _, true>(&*node, "_deliveries_waiting", &call.request())
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.status, refused.code.as_str()),
+                (404, "not_found"),
+                "{group}"
+            );
+        }
+        // Bad queries are refused.
+        for query in [
+            vec![("after", "-1")],
+            vec![("after", "x")],
+            vec![("addressed_only", "2")],
+        ] {
+            let call = Call::new(&query, Json::Null, Watch::detached(), &polls);
+            let refused = serve::<_, _, true>(&*node, "_deliveries_waiting", &call.request())
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert_eq!((refused.status, refused.code.as_str()), (400, "bad_request"), "{query:?}");
+        }
+
+        // Nothing was leased: a poll still takes all four. The reads above
+        // succeeded with all four poll slots of this token held.
+        drop(held);
+        let call = Call::new(&[("timeout", "0")], Json::Null, Watch::detached(), &polls);
+        let answer = serve::<_, _, true>(&*node, "_deliveries", &call.request())
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(ids(&answer).len(), 4);
+    }
+
 }

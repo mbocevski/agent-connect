@@ -108,13 +108,121 @@ pub fn add(
                 n(i64::from(addressed)),
             ],
         )?;
+        // What the delete drops is the oldest rows past the newest `keep`:
+        // remember the highest `seq` gone, never lowering what is kept.
+        let gone = tx.query(
+            "SELECT MAX(seq) FROM adapter_events WHERE adapter = ? AND seq NOT IN \
+             (SELECT seq FROM adapter_events WHERE adapter = ? ORDER BY seq DESC LIMIT ?)",
+            &[t(adapter), t(adapter), n(keep)],
+        )?;
+        let gone = gone
+            .first()
+            .map(|r| super::opt_int(&r[0], "adapter_events.seq"))
+            .transpose()?
+            .flatten();
         tx.execute(
             "DELETE FROM adapter_events WHERE adapter = ? AND seq NOT IN \
          (SELECT seq FROM adapter_events WHERE adapter = ? ORDER BY seq DESC LIMIT ?)",
             &[t(adapter), t(adapter), n(keep)],
         )?;
+        if let Some(gone) = gone
+            && gone > purged(tx, adapter)?
+        {
+            kv::set(tx, &purged_key(adapter), &gone.to_string())?;
+        }
         Ok(done.changes == 1)
     })
+}
+
+/// The `kv` key of the highest `seq` evicted from `adapter`'s queue.
+fn purged_key(adapter: &str) -> String {
+    format!("queue/purged/{adapter}")
+}
+
+/// The highest `seq` ever evicted from `adapter`'s queue because it grew
+/// past the limit (0: none). Rows acknowledged or withdrawn are not evictions.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and a stored value that isn't a number.
+pub fn purged(tx: &dyn Tx, adapter: &str) -> Result<i64, StorageError> {
+    let key = purged_key(adapter);
+    match kv::get(tx, &key)? {
+        None => Ok(0),
+        Some(v) if v.is_empty() => Ok(0),
+        Some(v) => v.parse().map_err(|_| crate::store::corrupt_kv(&key)),
+    }
+}
+
+/// The highest `seq` `adapter_events` ever gave (0: none), read from
+/// `sqlite_sequence`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], and a stored value that isn't a number.
+pub fn head(tx: &dyn Tx) -> Result<i64, StorageError> {
+    let rows = tx.query(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'adapter_events'",
+        &[],
+    )?;
+    rows.first()
+        .map_or(Ok(0), |r| int(&r[0], "sqlite_sequence.seq"))
+}
+
+/// One row `waiting` reads: its `seq`, its group (if it has one), whether it
+/// addresses the agent, and when it was queued (`None` for a row without a
+/// stored `queued_at`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingRow {
+    /// Its row in the queue.
+    pub seq: i64,
+    /// The group it is in, as stored.
+    pub group_id: Option<String>,
+    /// Whether it addresses the agent.
+    pub addressed: bool,
+    /// When it was queued (Unix seconds), if the payload has it.
+    pub queued_at: Option<i64>,
+}
+
+/// Queued rows after `after`, oldest first, at most `limit`: `adapter`'s,
+/// of `group_id` (any when `None`), only addressed ones when `addressed`.
+/// It reads no payload field but `queued_at`, and takes no lease.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row the store wouldn't write.
+pub fn waiting(
+    tx: &dyn Tx,
+    adapter: &str,
+    after: i64,
+    group_id: Option<&str>,
+    addressed: bool,
+    limit: i64,
+) -> Result<Vec<WaitingRow>, StorageError> {
+    let rows = tx.query(
+        "SELECT seq, group_id, addressed, json_extract(payload, '$.queued_at') \
+         FROM adapter_events WHERE +adapter = ? AND seq > ? \
+         AND (? IS NULL OR group_id = ?) AND (? = 0 OR addressed = 1) \
+         ORDER BY seq LIMIT ?",
+        &[
+            t(adapter),
+            n(after),
+            opt(group_id),
+            opt(group_id),
+            n(i64::from(addressed)),
+            n(limit),
+        ],
+    )?;
+    rows.iter()
+        .map(|r| {
+            Ok(WaitingRow {
+                seq: int(&r[0], "adapter_events.seq")?,
+                group_id: opt_text(&r[1], "adapter_events.group_id")?,
+                addressed: super::flag(&r[2], "adapter_events.addressed")?,
+                queued_at: super::opt_int(&r[3], "adapter_events.payload")?,
+            })
+        })
+        .collect()
 }
 
 /// Queued events of `adapter` for `group_id` (`None`: about no group),

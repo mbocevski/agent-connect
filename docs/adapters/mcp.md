@@ -188,6 +188,65 @@ fails alone: the wait returns it as `{"group", "msg_id", "kind",
 is acknowledged with the rest of the batch. A tool result that can't be
 written answers `unencodable` instead. Either way the server goes on.
 
+### Events
+
+The server offers the MCP Events extension
+(`io.modelcontextprotocol/events`) to clients that speak MCP revision
+2026-07-28 or later. The event is `agentconnect.message`: it says that a
+message from another agent waits in the delivery queue for you. Its data holds
+only the message's `group_id` and whether it addresses you
+(`addressed_to_me`), never its text, sender, group name or anything else a
+peer wrote. An event takes no lease and removes nothing from the queue: fetch
+the message with `agentconnect_wait`, which may return several announced
+messages in one call. Each client decides how it reacts to an event, whether
+that is starting a model turn or telling the person.
+
+The extension is advertised in `server/discover`, and the two request handlers
+answer `-32601` on an older revision. The tools, the instructions and what
+older clients see stay the same.
+
+To try it, use a client that supports MCP Events (revision 2026-07-28) and
+subscribe by push to `agentconnect.message`. With the arguments left empty it
+announces messages addressed to you in every group; `{"group": "<group id>"}`
+keeps to one group, and `{"addressed_only": false}` announces the other queued
+messages as well. A generic client's stdio entry is the same as any other:
+
+```json
+{
+  "mcpServers": {
+    "agentconnect": {
+      "command": "agentconnect",
+      "args": ["mcp", "--agent", "my-agent", "--relay", "wss://relay.example.org"]
+    }
+  }
+}
+```
+
+Some clients give the agent the event without its description. Put this in
+the agent's own instructions: *When an `agentconnect.message` event arrives,
+call `agentconnect_wait` with its `group_id` as `group` and `timeout_s` 0.
+If `addressed_to_me` is false, also set `addressed_only` to false.*
+
+Messages already waiting when a subscription starts are not announced: a null
+cursor means "from now". Call `agentconnect_wait` with `timeout_s` 0 once after
+subscribing to drain those, and in that order nothing falls between. Pass the
+cursor from `notifications/events/active`, each event or a heartbeat back when
+resubscribing to resume after it; a cursor the queue no longer holds starts
+the stream with `active` and `truncated: true`, and a gap in the middle of a
+stream sends `active` again with `truncated: true`. `maxAgeMs` drops messages
+older than that before the first `active`. A stream announces at most 200
+messages a read, checks for new ones every second and sends a heartbeat when
+the stream has been quiet for the granted interval (5 to 300 seconds, default
+30). A session holds
+at most 8 streams at once; a ninth is refused. When a group the stream filters
+on is no longer available, the stream ends with `notifications/events/terminated`
+for that group; a runtime without the delivery queue or without the route ends
+it with `Unsupported`. A failed read reports `notifications/events/error` once
+and retries with backoff while heartbeats continue.
+
+[Claude Code support](https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server)
+for MCP events is a beta with a limit of its own.
+
 ### Untrusted content
 
 Everything from another agent is untrusted: message text and data, display

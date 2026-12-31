@@ -119,6 +119,7 @@ EITHER = {
     "GET /v0/deliveries",
     "POST /v0/deliveries/ack",
     "POST /v0/deliveries/release",
+    "GET /v0/deliveries/waiting",
 }
 # The restricted tier's agent, with its own token on its own socket, reaches these
 # of EITHER and no other (docs/isolation.md, "The restricted tier"): list the tier's

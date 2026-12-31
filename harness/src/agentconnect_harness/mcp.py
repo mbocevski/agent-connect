@@ -37,6 +37,14 @@ WAIT = 8.0  # real-time guard for every wait
 POLL = 0.02  # how often a wait reads the node again: it has no pulse to wait on
 OK = 200
 PROTOCOL = "2025-11-25"
+MODERN_PROTOCOL = "2026-07-28"
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL,
+    "io.modelcontextprotocol/clientInfo": {"name": "harness", "version": "0"},
+    "io.modelcontextprotocol/clientCapabilities": {
+        "extensions": {"io.modelcontextprotocol/events": {}}
+    },
+}
 
 
 class McpError(Exception):
@@ -63,6 +71,7 @@ class McpClient:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.answered: set[int] = set()
         self.notifications: list[dict[str, Any]] = []
+        self.modern = False
         self._task = asyncio.ensure_future(self._read())
 
     @classmethod
@@ -101,19 +110,32 @@ class McpClient:
         self._writer.write(line)
 
     def start_request(
-        self, method: str, params: dict[str, Any] | None = None
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        modern: bool | None = None,
     ) -> tuple[int, asyncio.Future[dict[str, Any]]]:
         request_id = next(self._ids)
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         msg: dict[str, Any] = {"id": request_id, "method": method}
-        if params is not None:
-            msg["params"] = params
+        body = dict(params or {})
+        if (self.modern if modern is None else modern) and "_meta" not in body:
+            body["_meta"] = dict(MODERN_META)
+        if body:
+            msg["params"] = body
         self._send(msg)
         return request_id, future
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        _, future = self.start_request(method, params)
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        modern: bool | None = None,
+    ) -> dict[str, Any]:
+        _, future = self.start_request(method, params, modern=modern)
         reply = await limited(future, WAIT)
         if "error" in reply:
             raise McpError(reply["error"])
@@ -129,7 +151,10 @@ class McpClient:
     def cancel(self, request_id: int) -> None:
         self.notify("notifications/cancelled", {"requestId": request_id, "reason": "test"})
 
-    async def initialize(self) -> dict[str, Any]:
+    async def initialize(self, *, modern: bool = False) -> dict[str, Any]:
+        if modern:
+            self.modern = True
+            return await self.request("server/discover", {}, modern=True)
         info = await self.request(
             "initialize",
             {
@@ -181,6 +206,7 @@ class McpInstance:
     source: ConfigSource
     clock: FakeClock
     seed: int
+    modern: bool = False
     starts: int = 0
     server: McpServer = field(init=False)
     client: McpClient = field(init=False)
@@ -211,7 +237,7 @@ class McpInstance:
             waiting.cancel()
             await self._task  # raises what stopped it
         self.client = await McpClient.over(from_server_r, to_server_w)
-        await self.client.initialize()
+        await self.client.initialize(modern=self.modern)
         await self.wait(lambda: not self._hosts or self.link_connected)
         return self.client
 

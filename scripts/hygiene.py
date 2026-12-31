@@ -27,6 +27,9 @@ ALLOWED_PHRASES: tuple[str, ...] = (
     "Claude Agent SDK",
     "Claude Code Channels",
     "Claude Code support",
+    # The guide's link for MCP Events support, which the tool-URL pattern
+    # would otherwise read as an attribution.
+    "https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server",
     # An agent tool as an MCP client of `agentconnect mcp` (docs/adapters/mcp.md):
     # its command, its section and the list of clients. Narrow on purpose, so
     # an attribution line naming the tool is still rejected.
