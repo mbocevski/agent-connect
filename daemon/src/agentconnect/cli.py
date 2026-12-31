@@ -42,7 +42,7 @@ import agentconnect_core
 from agentconnect import __version__, cli_support, coredump, entry, log, provision, rule_kinds
 from agentconnect import daemon as daemon_host
 from agentconnect.apiclient import ApiClient, ApiClientError
-from agentconnect.base64url import unb64
+from agentconnect.base64url import b64, unb64
 from agentconnect.cli_support import (
     COMPARE_REMINDER,
     EXIT_CODES_HELP,
@@ -623,7 +623,7 @@ def _freshness(value: str, api: ApiClient | None = None) -> dict[str, Any] | Non
         return None
     if value.startswith("@"):
         ref, _, n = value[1:].partition(":")
-        if not ref or (n and not n.isdigit()):
+        if not ref.strip() or (n and not n.isdigit()):
             raise CliError("bad_args", FRESHNESS_USAGE, EXIT_USAGE)
         anchor = ref if api is None else resolve_group(api, ref)
         return {"anchor": anchor, "identities": int(n) if n else 2}
@@ -1891,7 +1891,11 @@ InstanceOpt = Annotated[
 _HEX_CHARS = frozenset("0123456789abcdef")
 _SHORT_HEX_LEN = 16
 _FP_HEX_LEN = 32
-_ID_B64_LEN = 43
+_GROUP_ID_BYTES = 16
+_ID_KEY_BYTES = 32
+_GROUP_ID_B64_LEN = len(b64(bytes(_GROUP_ID_BYTES)))
+_ID_B64_LEN = len(b64(bytes(_ID_KEY_BYTES)))
+_MIN_REVOKE_PREFIX_LEN = 8
 
 
 def _is_hex(text: str, length: int) -> bool:
@@ -1945,12 +1949,16 @@ def _quote_name(raw: Any) -> str:
     return f'"{text}"'
 
 
+def _peer_name(member: Mapping[str, Any]) -> str:
+    if member.get("display_name") and clean(member["display_name"]):
+        return _quote_name(member["display_name"])
+    return clean(member["identity"])
+
+
 def _member_label(member: Mapping[str, Any]) -> str:
     short = _short_id(member)
-    if member.get("display_name"):
-        text = clean(member["display_name"]).replace('"', "'")
-        if text:
-            return f'"{text}" [{short}]'
+    if member.get("display_name") and clean(member["display_name"]):
+        return f"{_quote_name(member['display_name'])} [{short}]"
     return f"[{short}]"
 
 
@@ -2015,6 +2023,8 @@ def _pick_member(
         listed = ", ".join(_member_label(m) for m in members)
         msg = f"name the member to compare codes with, one at a time: {listed}"
         raise CliError("needs_member", msg, EXIT_USAGE)
+    if not ref.strip():
+        raise CliError("bad_args", "member cannot be empty", EXIT_USAGE)
     if looks_like_id(ref):
         found = _match_ids(members, ref)
     elif names:
@@ -2042,6 +2052,8 @@ def _resolve_member(  # noqa: PLR0913
     allow_gone_identity: bool = False,
     names: bool = False,
 ) -> str:
+    if not ref.strip():
+        raise CliError("bad_args", "member cannot be empty", EXIT_USAGE)
     if allow_gone_identity and ref.strip().startswith("ac:v0:"):
         return ref.strip()
     members = api.request("GET", f"/v0/groups/{gid}")["members"]
@@ -2114,7 +2126,10 @@ def _aborted(
         _say(f"WARNING: {clean(view['warning_text'])}", as_json=as_json)
         if view.get("committer"):
             names = {m["identity"]: m["display_name"] for m in info["members"]}
-            who = clean(names.get(view["committer"]) or view["committer"])
+            raw_name = names.get(view["committer"])
+            who = (
+                _quote_name(raw_name) if raw_name and clean(raw_name) else clean(view["committer"])
+            )
             _say(f"The commit that ended it came from {who}.", as_json=as_json)
     if view["stopped"]:
         _say(clean(view["stop_text"]), as_json=as_json)
@@ -2156,7 +2171,7 @@ def verify(
         if not others:
             raise CliError("no_members", "no other members yet; nothing to verify", EXIT_FAILED)
         peer = _pick_member(others, member, other_only=True, names=True)
-        name = clean(peer["display_name"] or peer["identity"])
+        name = _peer_name(peer)
         run = _start_run(api, gid, peer, instance, as_json)
         _say(
             f"Comparing short codes with {_member_label(peer)} in {clean(info['name'])}.",
@@ -2268,7 +2283,7 @@ def _other_devices(  # noqa: PLR0913, PLR0917
     """After "same code" (SPEC 11.5): this side's own devices, for the other
     human to be told which are real, and then a question for each other device
     of theirs. The ids confirmed."""
-    name = clean(peer["display_name"] or peer["identity"])
+    name = _peer_name(peer)
     own = next((m for m in info["members"] if m["self"]), None)
     if own is not None and len(own["instances"]) > 1:
         mine = _devices_shown(api, gid, own["identity"], "Your", as_json)
@@ -2660,7 +2675,12 @@ def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bo
                 "Tell the other members over a trusted channel, and don't rejoin by the same link."
             )
         elif transfer["confirmed"]:
-            owner = clean(transfer["new_owner_name"] or transfer["new_owner"])
+            raw_owner = transfer.get("new_owner_name")
+            owner = (
+                _quote_name(raw_owner)
+                if raw_owner and clean(raw_owner)
+                else clean(transfer["new_owner"])
+            )
             typer.echo(f"You were the owner: ownership was handed to {owner}.")
         else:
             typer.echo("You were the owner and the ownership hand-over was NOT confirmed.")
@@ -3980,10 +4000,42 @@ def trust_claim_domain(
             typer.echo(f"Knocks claim {clean(out['owner_domain'])}.")
 
 
+def _looks_like_group_id(ref: str) -> bool:
+    return len(ref) == _GROUP_ID_B64_LEN and all(_is_b64url_char(c) for c in ref)
+
+
+def _identity_fp(identity: str) -> str:
+    if identity.startswith("ac:v0:"):
+        with contextlib.suppress(ValueError, agentconnect_core.AgentConnectError):
+            return str(agentconnect_core.fingerprint(unb64(identity.removeprefix("ac:v0:"))))
+    return ""
+
+
+def _connection_entry(
+    conn: Mapping[str, Any], members_by_id: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    identity = str(conn["identity"])
+    member = members_by_id.get(identity)
+    fp = (
+        _identity_fp(identity)
+        or (str(member["fingerprint"]) if member is not None and _fingerprint_hex(member) else "")
+        or str(conn.get("fingerprint") or "")
+    )
+    entry: dict[str, Any] = {"identity": identity, "fingerprint": fp}
+    if member is not None and member.get("display_name"):
+        entry["display_name"] = member["display_name"]
+    return entry
+
+
 def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:
-    """Resolve `ref` by exact group id or id prefix (never a group's name),
-    or keep a 43-character id that is no longer listed."""
-    groups = api.request("GET", "/v0/groups")["groups"]
+    """Resolve `ref` by exact group id or id prefix (at least 8 characters, never
+    a group's name), or keep a 22-character group id that is no longer listed."""
+    try:
+        groups = api.request("GET", "/v0/groups")["groups"]
+    except ApiClientError:
+        if _looks_like_group_id(ref):
+            return ref, clean(ref), False
+        raise
     for g in groups:
         if g["group_id"] == ref:
             gid = str(g["group_id"])
@@ -3998,7 +4050,7 @@ def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:
     if len(found) > 1:
         msg = f"{ref!r} matches {len(found)} group ids; use more characters"
         raise CliError("ambiguous", msg, EXIT_USAGE)
-    if len(ref) == _ID_B64_LEN and all(_is_b64url_char(c) for c in ref):
+    if _looks_like_group_id(ref):
         return ref, clean(ref), False
     named = [str(g["group_id"]) for g in groups if g.get("name") == ref]
     if named:
@@ -4010,33 +4062,64 @@ def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:
     raise CliError("not_found", f"no group id matches {ref!r}", EXIT_FAILED)
 
 
+def _read_other_members(api: ApiClient, gid: str) -> list[dict[str, Any]]:
+    info = api.request("GET", f"/v0/groups/{gid}")
+    return [dict(m) for m in info["members"] if not m["self"]]
+
+
+def _group_connections(api: ApiClient, gid: str) -> list[dict[str, Any]]:
+    rows = api.request("GET", "/v0/trust/connections")["connections"]
+    return [dict(c) for c in rows if c.get("group_id") == gid and c.get("state") != "ended"]
+
+
+def _revoke_sole_connection(
+    api: ApiClient, gid: str, *, listed_group: bool
+) -> tuple[str | None, str | None]:
+    try:
+        live = _group_connections(api, gid)
+    except ApiClientError:
+        return None, None
+    if not live:
+        return None, None
+    members_by_id: dict[str, Mapping[str, Any]] = {}
+    if listed_group:
+        with contextlib.suppress(ApiClientError):
+            members_by_id = {str(m["identity"]): m for m in _read_other_members(api, gid)}
+    entries = [_connection_entry(c, members_by_id) for c in live]
+    if len(entries) == 1:
+        return str(entries[0]["identity"]), _member_label(entries[0])
+    listed = ", ".join(_member_label(e) for e in entries)
+    msg = f"more than one connection in this group ({listed}); name the member"
+    raise CliError("needs_member", msg, EXIT_USAGE)
+
+
 def _resolve_revoke_member(
     api: ApiClient, gid: str, member: str | None, *, listed_group: bool
 ) -> tuple[str | None, str | None]:
-    others: list[dict[str, Any]] | None = None
-    if listed_group or (member is not None and not member.strip().startswith("ac:v0:")):
-        try:
-            info = api.request("GET", f"/v0/groups/{gid}")
-            others = [dict(m) for m in info["members"] if not m["self"]]
-        except ApiClientError as e:
-            if e.code != "not_found" or (
-                member is not None and not member.strip().startswith("ac:v0:")
-            ):
-                raise
     if member is None:
-        who = _member_label(others[0]) if others is not None and len(others) == 1 else None
-        return None, who
-    if others is None:
-        stripped = member.strip()
-        return stripped, clean(stripped)
-    try:
-        chosen = _pick_member(others, member, other_only=True)
-        return str(chosen["identity"]), _member_label(chosen)
-    except CliError as e:
-        if e.code != "not_found" or not member.strip().startswith("ac:v0:"):
-            raise
-        stripped = member.strip()
-        return stripped, clean(stripped)
+        return _revoke_sole_connection(api, gid, listed_group=listed_group)
+    if member.startswith("ac:v0:"):
+        if listed_group:
+            with contextlib.suppress(ApiClientError):
+                for m in _read_other_members(api, gid):
+                    if m["identity"] == member:
+                        return member, _member_label(m)
+        return member, clean(member)
+    if not looks_like_id(member):
+        others: list[dict[str, Any]] = []
+        if listed_group:
+            with contextlib.suppress(ApiClientError):
+                others = _read_other_members(api, gid)
+        raise _refuse_name(member, others)
+    others = _read_other_members(api, gid)
+    by_id: dict[str, dict[str, Any]] = {str(m["identity"]): m for m in others}
+    with contextlib.suppress(ApiClientError):
+        for c in _group_connections(api, gid):
+            cid = str(c["identity"])
+            if cid not in by_id:
+                by_id[cid] = _connection_entry(c, by_id)
+    chosen = _pick_member(list(by_id.values()), member, other_only=True)
+    return str(chosen["identity"]), _member_label(chosen)
 
 
 @trust_app.command(
@@ -4051,7 +4134,8 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
     group: Annotated[
         str | None,
         typer.Argument(
-            help="The group id or its prefix (not a group name; not with --introduced-by)."
+            help="The group id or its prefix (at least 8 characters; not a group name, not with "
+            "--introduced-by)."
         ),
     ] = None,
     member: Annotated[
@@ -4096,13 +4180,25 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
                 raise CliError("bad_args", msg, EXIT_USAGE)
             _revoke_introduced(config, introduced_by, yes=yes, as_json=as_json)
             return
-        if group is None:
+        if group is None or not group.strip():
             raise CliError("bad_args", "name the group, or use --introduced-by", EXIT_USAGE)
+        group_ref = group.strip()
+        if len(group_ref) < _MIN_REVOKE_PREFIX_LEN:
+            msg = (
+                f"{group!r} is too short; pass at least {_MIN_REVOKE_PREFIX_LEN} characters of "
+                "the group id"
+            )
+            raise CliError("bad_args", msg, EXIT_USAGE)
+        member_ref: str | None = None
+        if member is not None:
+            member_ref = member.strip()
+            if not member_ref:
+                raise CliError("bad_args", "member cannot be empty", EXIT_USAGE)
         if abandon and all_instances:
             raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
         api = connect(config, human=True)
-        gid, group_label, listed_group = _resolve_revoke_group(api, group)
-        identity, who = _resolve_revoke_member(api, gid, member, listed_group=listed_group)
+        gid, group_label, listed_group = _resolve_revoke_group(api, group_ref)
+        identity, who = _resolve_revoke_member(api, gid, member_ref, listed_group=listed_group)
         body: dict[str, Any] = {"group_id": gid}
         if identity is not None:
             body["identity"] = identity

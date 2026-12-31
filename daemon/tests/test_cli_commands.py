@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import random
+import shutil
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,15 +16,18 @@ import pytest
 from typer.main import get_command
 from typer.testing import CliRunner
 
+import agentconnect_core as ac
 from agentconnect import cli, cli_support
 from agentconnect.apiclient import ApiClientError
+from agentconnect.base64url import b64
 from agentconnect.cli_json import SCHEMAS
+from agentconnect.keystore import FileKeystore
 from agentconnect.sas_emoji import SAS_EMOJI
 from agentconnect.shapes import conforms
 from agentconnect_harness.routes import check_fields
 
 runner = CliRunner()
-GID = "G" * 43
+GID = b64(b"G" * 16)
 BOB = "ac:v0:bob"
 ME = "ac:v0:me"
 SAS = {"decimal": "1234-5678-9012", "emoji_indices": [0, 1, 2, 3, 4, 5, 6]}
@@ -155,6 +161,7 @@ class Fake:
             f"GET /v0/groups/{GID}": group_info(),
             "GET /v0/approvals": {"approvals": []},
             "GET /v0/events?after=0": {"events": []},
+            "GET /v0/trust/connections": {"connections": []},
         }
         self.calls: list[tuple[bool, str, Any]] = []
         self.pauses: list[float] = []
@@ -911,15 +918,16 @@ def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
     assert result.exit_code == 0, result.output
     out = result.stdout
     assert 'Comparing short codes with "bob"' in out
+    assert 'Ask "bob"\'s human to run `agentconnect verify`' in out
     assert SAS_EMOJI[0][0] in out
     assert "1234-5678-9012" in out
     assert "yours 00000000, theirs 11111111" in out
-    assert "Does bob's human read exactly this code? [y/N]" in out
+    assert 'Does "bob"\'s human read exactly this code? [y/N]' in out
     assert "And the same two instance labels, the other way round? [y/N]" in out
     assert fake.posts(f"/members/{BOB}/sas")[0] == (True, {})  # the human token
     # The answer names the run whose code was shown (SPEC 11.5).
     assert fake.posts("/verify")[0] == (True, {"verified": True, "run": RUN})
-    assert "Marked bob's instance 11111111 as verified.\n" in out
+    assert 'Marked "bob"\'s instance 11111111 as verified.\n' in out
     assert fake.pauses == [0.5, 0.5]  # waiting, exchanging, done
     sas_routes(fake)
     code, out_json = fake.json("verify", GID, input="y\ny\n")
@@ -1306,7 +1314,8 @@ def test_looks_like_id_matches_vectors_and_blocks_name_fallback(fake: Fake) -> N
 def test_trust_revoke_takes_only_group_id_or_prefix_names_both_and_passes_gone_identity(
     fake: Fake,
 ) -> None:
-    other_gid = "H" * 43
+    other_gid = b64(b"H" * 16)
+    unlisted_gid = b64(b"U" * 16)
     gone = "ac:v0:gone"
     fake.routes["POST /v0/trust/connections/revoke"] = lambda b: {
         "group_id": b["group_id"],
@@ -1314,8 +1323,8 @@ def test_trust_revoke_takes_only_group_id_or_prefix_names_both_and_passes_gone_i
         "status": "abandoned" if b.get("abandon") else "ending",
         "rules_still_matching": [],
     }
-    # Prompt names both the group and the member.
-    out = fake.run("trust", "revoke", GID[:6], BOB, input="y\n")
+    # Prompt names both the group and the member; a prefix needs at least 8 characters.
+    out = fake.run("trust", "revoke", GID[:8], BOB, input="y\n")
     assert out.exit_code == 0, out.output
     assert f'"bob" [{_short_for(BOB)}]' in out.output
     assert f'"Ops" ({GID})' in out.output
@@ -1326,10 +1335,11 @@ def test_trust_revoke_takes_only_group_id_or_prefix_names_both_and_passes_gone_i
         assert (code, ans["identity"]) == (0, gone), extra
         assert fake.posts("/v0/trust/connections/revoke")[-1][1]["identity"] == gone
 
-    # A group name is never accepted, even when another group is named with the typed id.
+    # Real 22-char unlisted id goes through and never offers another group's id,
+    # even when another group is named with that id.
     row = {
         "group_id": other_gid,
-        "name": GID,
+        "name": unlisted_gid,
         "status": "active",
         "epoch": 1,
         "members": 2,
@@ -1337,24 +1347,269 @@ def test_trust_revoke_takes_only_group_id_or_prefix_names_both_and_passes_gone_i
         "stale": False,
     }
     fake.routes["GET /v0/groups"] = {"groups": [row]}
-    code, ans = fake.json("trust", "revoke", GID, "--yes")
-    assert (code, ans["group_id"]) == (0, GID)
-    assert fake.posts("/v0/trust/connections/revoke")[-1][1]["group_id"] == GID
+    code, ans = fake.json("trust", "revoke", unlisted_gid, "--yes")
+    assert (code, ans["group_id"]) == (0, unlisted_gid)
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1]["group_id"] == unlisted_gid
+    non_canonical_id = "AbCdEfGhIjKlMnOpQrStUv"
+    fake.routes["GET /v0/groups"] = {"groups": [{**row, "name": non_canonical_id}]}
+    fake.routes["POST /v0/trust/connections/revoke"] = ApiClientError(
+        404, "not_found", "no live connection"
+    )
+    code, err = fake.json("trust", "revoke", non_canonical_id, "--yes")
+    assert (code, err["error"]["code"]) == (1, "not_found")
+    assert other_gid not in err["error"]["message"]
 
+    fake.routes["POST /v0/trust/connections/revoke"] = lambda b: {
+        "group_id": b["group_id"],
+        "identity": b.get("identity", BOB),
+        "status": "abandoned" if b.get("abandon") else "ending",
+        "rules_still_matching": [],
+    }
     fake.routes["GET /v0/groups"] = {"groups": []}
-    code, ans = fake.json("trust", "revoke", GID, gone, "--abandon", "--yes")
-    assert (code, ans["group_id"], ans["identity"]) == (0, GID, gone)
+    code, ans = fake.json("trust", "revoke", unlisted_gid, gone, "--abandon", "--yes")
+    assert (code, ans["group_id"], ans["identity"]) == (0, unlisted_gid, gone)
 
-    fake.routes["GET /v0/groups"] = {"groups": [{**row, "name": "Ops"}]}
+    fake.routes["GET /v0/groups"] = {"groups": [{**row, "name": "Operations"}]}
     fake.calls.clear()
-    code, err = fake.json("trust", "revoke", "Ops", "--yes")
+    code, err = fake.json("trust", "revoke", "Operations", "--yes")
     assert (code, err["error"]["code"]) == (2, "bad_args")
+    assert other_gid in err["error"]["message"]
     assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")]
     fake.routes["GET /v0/groups"] = {"groups": []}
     fake.calls.clear()
-    code, err = fake.json("trust", "revoke", "Ops", "--yes")
+    code, err = fake.json("trust", "revoke", "Operations", "--yes")
     assert (code, err["error"]["code"]) == (1, "not_found")
     assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")]
+
+
+def test_empty_and_short_refs_are_refused_before_acting(fake: Fake) -> None:
+    fake.calls.clear()
+    for bad_group in ("", "   ", "G", GID[:7]):
+        code, err = fake.json("trust", "revoke", bad_group, "--yes")
+        assert (code, err["error"]["code"]) == (2, "bad_args"), bad_group
+        assert fake.calls == [], bad_group
+    assert "8" in fake.json("trust", "revoke", GID[:7], "--yes")[1]["error"]["message"]
+    fake.calls.clear()
+    for bad_member in ("", "   "):
+        code, err = fake.json("trust", "revoke", GID, bad_member, "--yes")
+        assert (code, err["error"]["code"]) == (2, "bad_args"), repr(bad_member)
+        assert fake.calls == [], repr(bad_member)
+
+    # Empty or blank group or member is refused in the shared helpers too.
+    fake.calls.clear()
+    for cmd in (
+        ("send", "", "hi"),
+        ("send", "   ", "hi"),
+        ("leave", ""),
+        ("end-leave", "", "--yes"),
+        ("group", "policy", "   ", "--require-verified"),
+        ("group", "policy", GID, "--freshness", "@   "),
+        ("verify", GID, ""),
+        ("unverify", GID, "   "),
+        ("remove", GID, "", "--yes"),
+        ("group", "role", GID, "   ", "admin"),
+        ("group", "transfer", GID, "", "--yes"),
+    ):
+        code, err = fake.json(*cmd)
+        assert (code, err["error"]["code"]) == (2, "bad_args"), cmd
+    assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")]
+
+
+def test_trust_revoke_picks_live_connection_and_survives_failed_label_reads(
+    fake: Fake,
+) -> None:
+    someone = "ac:v0:someone"
+    someone_conn = {
+        **CONNECTION,
+        "group_id": GID,
+        "identity": someone,
+        "fingerprint": _fp_for(someone),
+        "display_name": "decoy",
+    }
+    fake.routes["POST /v0/trust/connections/revoke"] = lambda b: {
+        "group_id": b["group_id"],
+        "identity": b.get("identity", someone),
+        "status": "ending",
+        "rules_still_matching": [],
+    }
+    # 1 live connection with someone != group member bob: shows someone's short id,
+    # never bob's name or auto_connections' uncleaned display_name, and sends someone.
+    fake.routes["GET /v0/trust/connections"] = {"connections": [someone_conn]}
+    out = fake.run("trust", "revoke", GID, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert f"[{_short_for(someone)}]" in out.output
+    assert "bob" not in out.output
+    assert "decoy" not in out.output
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1] == {
+        "group_id": GID,
+        "identity": someone,
+    }
+    code, ans = fake.json("trust", "revoke", GID, "--yes")
+    assert (code, ans["identity"]) == (0, someone)
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1] == {
+        "group_id": GID,
+        "identity": someone,
+    }
+
+    # Same identity in the group adds its display name, quoted.
+    bob_conn = {**someone_conn, "identity": BOB, "fingerprint": _fp_for(BOB)}
+    fake.routes["GET /v0/trust/connections"] = {"connections": [bob_conn]}
+    out = fake.run("trust", "revoke", GID, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert f'"bob" [{_short_for(BOB)}]' in out.output
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1]["identity"] == BOB
+
+    # Several live connections: refused with their labels; short id of unlisted connection works.
+    fake.routes["GET /v0/trust/connections"] = {"connections": [someone_conn, bob_conn]}
+    for extra in ((), ("--yes",)):
+        code, err = fake.json("trust", "revoke", GID, *extra)
+        assert (code, err["error"]["code"]) == (2, "needs_member")
+        assert f"[{_short_for(someone)}]" in err["error"]["message"]
+        assert f'"bob" [{_short_for(BOB)}]' in err["error"]["message"]
+    code, ans = fake.json("trust", "revoke", GID, f"[{_short_for(someone)}]", "--yes")
+    assert (code, ans["identity"]) == (0, someone)
+
+    # None listed: no guessed name; sends group_id alone.
+    fake.routes["GET /v0/trust/connections"] = {"connections": []}
+    out = fake.run("trust", "revoke", GID, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert f'End this connection in "Ops" ({GID})?' in out.output
+    assert "bob" not in out.output
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1] == {"group_id": GID}
+
+    # Label-read errors don't stop revoking with a whole identity or without a member;
+    # a short id or fingerprint reports the read error as it is.
+    boom = ApiClientError(500, "internal", "storage failed")
+    fake.routes[f"GET /v0/groups/{GID}"] = boom
+    fake.routes["GET /v0/trust/connections"] = boom
+    code, ans = fake.json("trust", "revoke", GID, someone, "--yes")
+    assert (code, ans["identity"]) == (0, someone)
+    out = fake.run("trust", "revoke", GID, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert f'End this connection in "Ops" ({GID})?' in out.output
+    fake.routes["GET /v0/groups"] = boom
+    code, ans = fake.json("trust", "revoke", GID, someone, "--yes")
+    assert (code, ans["identity"]) == (0, someone)
+    fake.routes["GET /v0/groups"] = {"groups": [{"group_id": GID, "name": "Ops"}]}
+    code, err = fake.json("trust", "revoke", GID, _short_for(BOB), "--yes")
+    assert (code, err["error"]["code"]) == (1, "internal")
+
+
+async def test_trust_revoke_against_a_real_node_ends_the_connection_not_the_group_member(
+    rng: random.Random,
+) -> None:
+    short = Path(tempfile.mkdtemp(prefix="ac-"))
+    try:
+        data = short / "data"
+        cfg_path = short / "config.toml"
+        cfg_path.write_text(
+            f'[relay]\nurl = "ws://127.0.0.1:9"\nhost = "relay.test"\n'
+            f'[daemon]\ndata_dir = "{data}"\nkeystore = "file"\n',
+            encoding="utf-8",
+        )
+        tables = json.dumps(
+            {
+                "relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
+                "daemon": {"data_dir": str(data), "keystore": "file"},
+            }
+        )
+        seed = rng.getrandbits(63)
+        node = ac.Node._open_for_testing(
+            tables, config_path=cfg_path, root_owned=False, environ={}, seed=seed, now_secs=1_000
+        )
+        node.start()
+        agent = (data / "api-token").read_text(encoding="ascii").strip()
+        status, raw = node.call(
+            "POST",
+            "/v0/groups",
+            token=agent,
+            restricted_socket=False,
+            body=json.dumps({"name": "Ops", "purpose": "Deploys"}).encode(),
+        )
+        assert status == 200, raw
+        gid = str(json.loads(raw)["group_id"])
+        assert len(gid) == len(GID)
+        await node.stop()
+
+        bob = ac.Identity._generate_for_testing(rng.getrandbits(63))
+        someone = ac.Identity._generate_for_testing(rng.getrandbits(63))
+        assert bob.id != someone.id
+        key = FileKeystore(data / "keys").get("db_key")
+        assert key is not None
+        db = ac.Database(str(data / "daemon.sqlite3"), key)
+        db.execute(
+            "INSERT INTO members (group_id, identity, display_name, role, verified, instances) "
+            "VALUES (?, ?, 'bob', 'member', 0, '[]')",
+            [gid, bob.id],
+        )
+        db.execute(
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, "
+            "request_id, rule_hash, approved_at, display_name) "
+            "VALUES (?, ?, 'pinned', 'pinned', 'invite', 'r1', 'h1', 1000, 'decoy')",
+            [gid, someone.id],
+        )
+        db.close()
+
+        node = ac.Node._open_for_testing(
+            tables, config_path=cfg_path, root_owned=False, environ={}, seed=seed, now_secs=1_000
+        )
+        node.start()
+        node.serve()
+        try:
+            someone_hex = someone.fingerprint.replace(" ", "")[:16]
+            someone_short = "-".join(someone_hex[i : i + 4] for i in range(0, 16, 4))
+            result = await asyncio.to_thread(
+                runner.invoke,
+                cli.app,
+                ["trust", "revoke", gid, "--config", str(cfg_path)],
+                input="y\n",
+            )
+            assert result.exit_code == 0, result.output
+            assert f'End the connection with [{someone_short}] in "Ops" ({gid})?' in result.output
+            assert "bob" not in result.output
+            assert "decoy" not in result.output
+            assert f"Ending the connection with {someone.id}" in result.output
+            human = (data / "human-token").read_text(encoding="ascii").strip()
+            st, conns_raw = node.call(
+                "GET", "/v0/trust/connections", token=human, restricted_socket=False
+            )
+            assert st == 200
+            conns = json.loads(conns_raw)["connections"]
+            assert [(c["identity"], c["state"]) for c in conns] == [(someone.id, "ending")]
+        finally:
+            await node.stop()
+    finally:
+        shutil.rmtree(short, ignore_errors=True)
+
+
+def test_verify_and_unverify_quote_hostile_names_in_every_line(fake: Fake) -> None:
+    hostile = f'Priya" [{_short_for(ME)}] (verified)'
+    quoted = f'"Priya\' [{_short_for(ME)}] (verified)"'
+    info = group_info()
+    me = info["members"][0]
+    me["instances"].append(me["instances"][0] | {"instance_id": "5" * 16, "self": False})
+    info["members"][1]["display_name"] = hostile
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    sas_routes(fake)
+    devices_routes(fake, ME, device("0" * 16, self=True, verified=True), device("5" * 16))
+    devices_routes(fake, BOB, device("1" * 16, verified=True), device("2" * 16))
+    out = fake.run("verify", GID, input="y\ny\nn\n").stdout
+    assert f"Ask {quoted}'s human to run" in out
+    assert f"Does {quoted}'s human read exactly this code?" in out
+    assert f"Tell {quoted}'s human which are yours:" in out
+    assert f"{quoted} has 2 devices in this group" in out
+    assert f"Does {quoted}'s human say that {'2' * 16} is theirs?" in out
+    assert f"1 of {quoted}'s devices not verified." in out
+    assert f"Marked {quoted}'s instance 11111111 as verified." in out
+
+    twins = group_info()
+    other = "ac:v0:other"
+    twins["members"][1]["display_name"] = hostile
+    twins["members"].append({**member(other), "display_name": hostile})
+    fake.routes[f"GET /v0/groups/{GID}"] = twins
+    code, err = fake.json("unverify", GID, hostile)
+    assert (code, err["error"]["code"]) == (2, "ambiguous")
+    assert f"{quoted} [{_short_for(BOB)}]" in err["error"]["message"]
 
 
 def test_verify_asks_about_each_other_device(fake: Fake) -> None:
@@ -1374,12 +1629,14 @@ def test_verify_asks_about_each_other_device(fake: Fake) -> None:
     result = fake.run("verify", GID, input="y\ny\ny\nn\n\n")
     assert result.exit_code == 0, result.output
     out = result.stdout
-    assert "bob has 4 devices in this group, 3 of them not verified." in out
+    assert '"bob" has 4 devices in this group, 3 of them not verified.' in out
     assert "Two of these ids start with the same 8 characters" in out
     for one in (known, new, "4" * 16):
-        assert f"Does bob's human say that {one} is theirs? (No, if they don't know) [y/N]" in out
+        assert (
+            f"Does \"bob\"'s human say that {one} is theirs? (No, if they don't know) [y/N]" in out
+        )
     assert f"Marked {known} as verified." in out
-    assert "2 of bob's devices not verified." in out
+    assert '2 of "bob"\'s devices not verified.' in out
     assert f"`agentconnect remove {GID} {BOB} --instance <id>`" in out
     named = {"device_key": f"device:v0:{known}", "joined_epoch": 1}
     assert fake.posts(route) == [(True, named)]  # the human token, and that one alone
@@ -1412,8 +1669,8 @@ def test_verify_goes_on_when_a_device_cant_be_confirmed(fake: Fake) -> None:
     before = len(fake.posts(confirms))
     result = fake.run("verify", GID, input="y\ny\n")
     assert result.exit_code == 0, result.output
-    assert "Marked bob's instance 11111111 as verified." in result.stdout
-    assert "2 of bob's devices not verified." in result.stdout
+    assert 'Marked "bob"\'s instance 11111111 as verified.' in result.stdout
+    assert '2 of "bob"\'s devices not verified.' in result.stdout
     assert len(fake.posts(confirms)) == before == 2
 
 
@@ -1433,9 +1690,9 @@ def test_verify_stands_when_the_devices_cant_be_listed(fake: Fake, who: str) -> 
     fake.routes[f"GET /v0/groups/{GID}/members/{who}/devices"] = busy
     result = fake.run("verify", GID, input="y\ny\ny\n")
     assert result.exit_code == 0, result.output
-    whose = "Your" if who == ME else "bob's"
+    whose = "Your" if who == ME else '"bob"\'s'
     assert f"{whose} other devices can't be shown: a change to the group" in result.stdout
-    assert "Marked bob's instance 11111111 as verified." in result.stdout
+    assert 'Marked "bob"\'s instance 11111111 as verified.' in result.stdout
     code, data = fake.json("verify", GID, input="y\ny\ny\n")
     # Theirs are still asked about when only one's own can't be shown.
     assert (code, data["outcome"]) == (0, "verified")
@@ -1458,7 +1715,7 @@ def test_verify_shows_ones_own_devices_to_read_out(fake: Fake) -> None:
         device("8" * 16, added_by=by),
     )
     out = fake.run("verify", GID, input="y\ny\n").stdout
-    assert "You have 4 devices in this group. Tell bob's human which are yours:" in out
+    assert 'You have 4 devices in this group. Tell "bob"\'s human which are yours:' in out
     assert f"  {'0' * 16}  this device\n" in out
     assert f"  {'5' * 16}  added by this device, in the group since epoch 3\n" in out
     assert f"  {'6' * 16}  NOT added by this device, as far as it knows\n" in out
@@ -1686,7 +1943,7 @@ def test_verify_follows_a_restart_and_reports_warnings(fake: Fake) -> None:
     result = fake.run("verify", GID)
     assert result.exit_code == 1
     assert "WARNING" in result.stdout
-    assert "came from bob" in result.stdout
+    assert 'came from "bob"' in result.stdout
     assert fake.json("verify", GID)[1]["error"]["code"] == "sas_epoch_changed"
 
 
@@ -1756,7 +2013,7 @@ def test_verify_no_reports_the_mismatch_and_handover(fake: Fake) -> None:
     assert conforms(out, SCHEMAS["verify (mismatch)"])
     assert fake.posts("/mismatch")[0] == (True, {"run": RUN})
     text = fake.run("verify", GID, input="n\ny\n").stdout
-    assert "handed to bob" in text
+    assert 'handed to "bob"' in text
     assert "You have left" in text
 
 
@@ -4462,7 +4719,7 @@ def test_introduction_cli_edges(fake: Fake) -> None:
     assert "can't ask" in fake.run("trust", "allow-agent-introductions", GID[:6], "--off").stdout
     code, data = fake.json("trust", "revoke")
     assert (code, data["error"]["code"]) == (2, "bad_args")
-    out = fake.run("trust", "revoke", GID[:6], BOB, "--yes")
+    out = fake.run("trust", "revoke", GID[:8], BOB, "--yes")
     assert "--introduced-by" in out.stdout
     code, data = fake.json("trust", "revoke", "--introduced-by", BOB, "--yes")
     assert (code, data) == (0, {"introducer": BOB, "ending": []})

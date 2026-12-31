@@ -13,13 +13,14 @@ from typer.testing import CliRunner
 
 from agentconnect import cli, cli_support
 from agentconnect.apiclient import ApiClientError
+from agentconnect.base64url import b64
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.shapes import conforms
 
 runner = CliRunner()
 BIDI = chr(0x202E)
 REF = "directory.example.org/a/release-planner"
-GID = "G" * 43
+GID = b64(b"G" * 16)
 SAS = {"decimal": "1234-5678-9012", "emoji_indices": [0, 1, 2, 3, 4, 5, 6]}
 
 

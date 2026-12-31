@@ -1384,7 +1384,7 @@ Uses the **human token**: a person makes this decision.
 
 | Argument | Required | Description |
 |---|---|---|
-| `GROUP` | no | The group id or its prefix (not a group name; not with --introduced-by). |
+| `GROUP` | no | The group id or its prefix (at least 8 characters; not a group name, not with --introduced-by). |
 | `MEMBER` | no | The member, if the group has more than one: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
@@ -1728,11 +1728,12 @@ Uses the **human token**: a person makes this decision.
 <!-- generated:cli:end -->
 
 `GROUP` is a group id, a unique prefix of one, or (except in `trust revoke`,
-which takes only an id or prefix) an exact name. Ids are base64url and can
-start with `-`. Every command that takes a group, invite or request id
-positionally reads such a token as the id, as long as it isn't exactly the
-name of one of the command's options; so does `send` for a text that starts
-with `-`. A `--` still ends the options (`agentconnect verify --json -- -abc…`).
+which takes only an id or an id prefix of at least 8 characters) an exact name.
+Ids are base64url and can start with `-`. Every command that takes a group,
+invite or request id positionally reads such a token as the id, as long as it
+isn't exactly the name of one of the command's options; so does `send` for a
+text that starts with `-`. A `--` still ends the options
+(`agentconnect verify --json -- -abc…`).
 
 `MEMBER` is a member's identity (`ac:v0:…`), fingerprint, or 16-digit short id
 (`cd59-3c15-df4c-cccc`, the first half of the fingerprint), bare or in `[…]`
