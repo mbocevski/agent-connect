@@ -2044,17 +2044,32 @@ class EventsClient:
                 os.close(fd)
 
 
+def _has_key(node: Any, key: str) -> bool:
+    if isinstance(node, dict):
+        return key in node or any(_has_key(v, key) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_key(item, key) for item in node)
+    return False
+
+
 async def test_events_list_schema_and_legacy_protocol(owned: Path) -> None:
     client = EventsClient(owned)
     legacy = EventsClient(owned)
     try:
         result = (await client.response(client.request("events/list")))["result"]
         assert "nextCursor" not in result
+        assert not _has_key(result, "pattern")
         (event,) = result["events"]
         assert event["name"] == EVENT
         assert event["description"] == events_module.EVENT_DESCRIPTION
         assert event["delivery"] == ["push"]
         assert event["inputSchema"]["additionalProperties"] is False
+        assert event["inputSchema"]["properties"]["group"] == {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": tools_module._GROUP["description"],
+        }
         assert event["inputSchema"]["properties"]["addressed_only"]["default"] is True
         assert event["payloadSchema"] == {
             "type": "object",
@@ -2066,6 +2081,9 @@ async def test_events_list_schema_and_legacy_protocol(owned: Path) -> None:
             "additionalProperties": False,
         }
         assert events_module.check_args(event["inputSchema"], {}) == {"addressed_only": True}
+        listed_tools = (await client.response(client.request("tools/list")))["result"]["tools"]
+        wait_tool = next(t for t in listed_tools if t["name"] == "agentconnect_wait")
+        assert wait_tool["inputSchema"]["properties"]["group"]["pattern"] == tools_module.ID_PATTERN
         disc = (await client.response(client.request("server/discover")))["result"]
         assert disc["capabilities"]["extensions"] == {"io.modelcontextprotocol/events": {}}
 
@@ -2107,7 +2125,11 @@ async def test_events_stream_refuses_bad_input_and_names(owned: Path) -> None:
             ("events/stream", {"name": EVENT, "maxAgeMs": -1}),
             ("events/stream", {"name": EVENT, "maxAgeMs": True}),
             ("events/stream", {"name": EVENT, "arguments": {"kind": "x"}}),
+            ("events/stream", {"name": EVENT, "arguments": {"group": ""}}),
+            ("events/stream", {"name": EVENT, "arguments": {"group": "---"}}),
             ("events/stream", {"name": EVENT, "arguments": {"group": "a/b"}}),
+            ("events/stream", {"name": EVENT, "arguments": {"group": "g?x=1"}}),
+            ("events/stream", {"name": EVENT, "arguments": {"group": "g\n"}}),
             ("events/stream", {"name": EVENT, "arguments": {"addressed_only": 1}}),
             ("events/list", {"cursor": 5}),
         ]
