@@ -46,14 +46,23 @@ MODERN = "2026-07-28"
 NOT_FOUND = 404
 NO_DELIVERIES = 409
 
+_ADDRESS_FILTER: dict[str, Any] = {
+    "type": "boolean",
+    "default": True,
+    "description": "Only messages addressed to this agent (default true).",
+}
+# Clients whose JSON Schema compiler rejects `pattern` skip the event type if
+# `events/list` carries one; `events/stream` still checks `_GROUP` in full.
 INPUT_SCHEMA = _object(
     {
+        "group": {k: v for k, v in _GROUP.items() if k != "pattern"},
+        "addressed_only": _ADDRESS_FILTER,
+    }
+)
+STRICT_INPUT_SCHEMA = _object(
+    {
         "group": _GROUP,
-        "addressed_only": {
-            "type": "boolean",
-            "default": True,
-            "description": "Only messages addressed to this agent (default true).",
-        },
+        "addressed_only": _ADDRESS_FILTER,
     }
 )
 PAYLOAD_SCHEMA = _object(
@@ -309,7 +318,7 @@ class Events:
         if params.name != EVENT_NAME:
             raise MCPError(-32023, "NotFound", {"kind": "event"})
         try:
-            args = check_args(INPUT_SCHEMA, params.arguments or {})
+            args = check_args(STRICT_INPUT_SCHEMA, params.arguments or {})
         except ToolError as e:
             raise _invalid(str(e)) from None
         if self._open >= MAX_STREAMS:
