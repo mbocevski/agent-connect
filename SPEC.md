@@ -3432,10 +3432,12 @@ and no more: its name, description and skills are untrusted content
   card's signed bytes: control, format and separator characters become ASCII
   spaces, runs of spaces collapse and trim, the text is normalized to NFC and
   truncated to 80 scalar values, and the result is kept only if it passes the
-  one-line text rule (§13.1.2), contains no `ac:v0:`, and does not consist of
-  16 or 32 hex digits once spaces, hyphens and square brackets are ignored;
-  otherwise the member has no display name. A stored Agent Card is deleted
-  when the member leaves the group.
+  one-line text rule (§13.1.2) and does not look like an identity, fingerprint
+  or short id (after NFKC and lower-casing, containing `ac:v0:`, starting with
+  `acv0` or leaving 16 or 32 hex digits once non-alphanumerics are dropped, or
+  43 base64url characters without the prefix); otherwise the member has no
+  display name. A stored Agent Card is kept only while the member is in the
+  group and deleted when the member leaves.
 
 A listing (§13.1) is self-certifying. Its JWS is checked against the key its
 `kid` names, which proves only authorship. This is not a key a peer

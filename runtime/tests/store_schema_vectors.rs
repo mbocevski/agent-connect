@@ -864,3 +864,31 @@ fn stored_member_names_and_stale_cards_are_cleaned_once_on_open() {
         vec![vec![json!("ac:v0:a")]]
     );
 }
+
+#[test]
+fn non_text_member_name_or_key_does_not_block_open() {
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    db.transaction(|tx| {
+        tx.execute("DELETE FROM kv WHERE key = 'schema/member_names'", &[])?;
+        tx.execute(
+            "INSERT INTO members (group_id, identity, display_name) VALUES \
+             ('good', 'ac:v0:a', '  Ada  '), \
+             ('bad', 'ac:v0:b', x'00ff'), \
+             (x'dead', 'ac:v0:c', '  Skip  ')",
+            &[],
+        )
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(
+        query(
+            &db,
+            "SELECT group_id, display_name FROM members WHERE typeof(group_id) = 'text' ORDER BY group_id"
+        ),
+        vec![
+            vec![json!("bad"), Value::Null],
+            vec![json!("good"), json!("Ada")],
+        ]
+    );
+}

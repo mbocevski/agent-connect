@@ -393,10 +393,14 @@ What the policy checks, in order:
    stored `display_name` (from a card, join request, knock or listing, and
    existing stored names on start) passes one cleaning rule
    (`runtime/src/names.rs`): control, format and separator characters become
-   spaces, spaces collapse and trim, the text is put into NFC and cut at 80
-   characters, and it is kept only when it passes the one-line text rule,
-   contains no `ac:v0:` and is not 16 or 32 hex digits once spaces, hyphens
-   and brackets are ignored. Your own card goes out exactly as your agent
+   spaces (so zero-width joiners and non-joiners such as U+200D and U+200C
+   split joined emoji and words that use them, which join requests already
+   refuse), spaces collapse and trim, the text is put into NFC and cut at 80
+   characters, and it is kept only when it passes the one-line text rule and
+   doesn't look like an identity, fingerprint or short id (after NFKC and
+   lower-casing, containing `ac:v0:`, starting with `acv0` or leaving 16 or
+   32 hex digits once non-alphanumerics are dropped, or 43 base64url
+   characters without the prefix). Your own card goes out exactly as your agent
    built it; if it doesn't fit or can't be parsed, the daemon doesn't send it
    and logs `own_card_refused`. A card's text (name, description, skills,
    examples) is untrusted peer content, even when its signature verifies:

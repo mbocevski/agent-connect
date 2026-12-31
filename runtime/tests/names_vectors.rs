@@ -5,7 +5,8 @@
 mod replay;
 
 use agentconnect_runtime::names::{
-    FINGERPRINT_HEX_DIGITS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean,
+    FINGERPRINT_HEX_DIGITS, IDENTITY_BODY_CHARS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean,
+    looks_like_id,
 };
 use serde_json::json;
 
@@ -16,8 +17,9 @@ fn names_are_cleaned_as_recorded() {
     assert_eq!(MAX_NAME_CHARS, 80);
     assert_eq!(SHORT_ID_HEX_DIGITS, 16);
     assert_eq!(FINGERPRINT_HEX_DIGITS, 32);
-    replay::check(FILE, &["cleaned"], |case| {
+    assert_eq!(IDENTITY_BODY_CHARS, 43);
+    replay::check(FILE, &["cleaned", "looks_like_id"], |case| {
         let raw = case["raw"].as_str().unwrap();
-        json!({"cleaned": clean(raw)})
+        json!({"cleaned": clean(raw), "looks_like_id": looks_like_id(raw)})
     });
 }

@@ -360,22 +360,24 @@ fn clean_member_names_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
         &[],
     )?;
     for r in rows {
-        let (group_id, identity, raw) = (
-            super::text(&r[0], "members.group_id")?,
-            super::text(&r[1], "members.identity")?,
-            super::text(&r[2], "members.display_name")?,
-        );
-        let cleaned = crate::names::clean(&raw);
-        if cleaned.as_deref() != Some(raw.as_str()) {
-            tx.execute(
-                "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
-                &[
-                    cleaned.map_or(SqlValue::Null, SqlValue::Text),
-                    SqlValue::Text(group_id),
-                    SqlValue::Text(identity),
-                ],
-            )?;
-        }
+        let (SqlValue::Text(group_id), SqlValue::Text(identity)) = (&r[0], &r[1]) else {
+            continue;
+        };
+        let cleaned = match &r[2] {
+            SqlValue::Text(raw) => match crate::names::clean(raw) {
+                Some(kept) if kept == *raw => continue,
+                other => other,
+            },
+            _ => None,
+        };
+        tx.execute(
+            "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
+            &[
+                cleaned.map_or(SqlValue::Null, SqlValue::Text),
+                SqlValue::Text(group_id.clone()),
+                SqlValue::Text(identity.clone()),
+            ],
+        )?;
     }
     tx.execute(
         "DELETE FROM agent_cards WHERE NOT EXISTS (SELECT 1 FROM members m \

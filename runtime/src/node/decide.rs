@@ -1924,6 +1924,9 @@ mod tests {
             crate::schemas::normalize("a2a.agent_card", card.as_object().unwrap()).unwrap();
         let kept = pyjson::loads(Value::Object(shaped).to_string().as_bytes(), 16).unwrap();
         store(&node, |tx| membership::put_card(tx, &group, PEER, &kept));
+        assert!(changed(&node), "absent member keeps no card");
+        peer_member(&node, &group, false);
+        store(&node, |tx| membership::put_card(tx, &group, PEER, &kept));
         assert!(!changed(&node), "the same card");
         assert!(!decided(&node, &group, |d| d
             .card_changed(PEER, message().as_object().unwrap())));

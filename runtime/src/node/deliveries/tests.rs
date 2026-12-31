@@ -743,6 +743,34 @@ async fn a_member_that_leaves_loses_its_stored_card() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_delivered_after_its_member_left_is_not_stored() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    receive(
+        &node,
+        &group,
+        "m-0",
+        "a2a.agent_card",
+        r#"{"name": "Scout"}"#,
+    );
+    node.tx(|tx| {
+        crate::store::membership::set_members(tx, &group, &[])?;
+        Ok(())
+    })
+    .unwrap();
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT COUNT(*) FROM agent_cards WHERE identity = '{PEER}'"),
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+}
+
 /// A group none of whose listed adapters runs holds its deliveries and
 /// tells the human once (`adapter_unavailable`, flagged in the store);
 /// listing one that runs sends them and tells the human it is available.

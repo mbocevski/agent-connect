@@ -963,7 +963,8 @@ pub fn set_display_name(
     .map(drop)
 }
 
-/// Keep a member's Agent Card, replacing the one before (`put_card`).
+/// Keep a member's Agent Card while the member is in the group, replacing
+/// the one before (`put_card`).
 ///
 /// # Errors
 ///
@@ -975,8 +976,16 @@ pub fn put_card(
     card: &Json,
 ) -> Result<(), StorageError> {
     tx.execute(
-        "INSERT OR REPLACE INTO agent_cards (group_id, identity, card) VALUES (?, ?, ?)",
-        &[t(group_id), t(identity), dumped(card)],
+        "INSERT OR REPLACE INTO agent_cards (group_id, identity, card) \
+         SELECT ?, ?, ? WHERE EXISTS \
+         (SELECT 1 FROM members WHERE group_id = ? AND identity = ?)",
+        &[
+            t(group_id),
+            t(identity),
+            dumped(card),
+            t(group_id),
+            t(identity),
+        ],
     )
     .map(drop)
 }

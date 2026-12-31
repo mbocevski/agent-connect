@@ -13,6 +13,9 @@ pub const SHORT_ID_HEX_DIGITS: usize = 16;
 /// Hex digits in a full fingerprint (SPEC §2).
 pub const FINGERPRINT_HEX_DIGITS: usize = 32;
 
+/// Unpadded base64url length of a 32-byte identity key without `ac:v0:`.
+pub const IDENTITY_BODY_CHARS: usize = 43;
+
 fn becomes_space(c: char) -> bool {
     matches!(
         c.general_category(),
@@ -20,18 +23,43 @@ fn becomes_space(c: char) -> bool {
     ) || c.general_category_group() == GeneralCategoryGroup::Separator
 }
 
-fn looks_like_hex_id(s: &str) -> bool {
-    let mut digits = 0usize;
-    for c in s.chars() {
-        if matches!(c, ' ' | '-' | '[' | ']') {
-            continue;
-        }
-        if !c.is_ascii_hexdigit() {
-            return false;
-        }
-        digits += 1;
+fn is_b64url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// Whether `raw` has the form of an identity, fingerprint or short id:
+/// NFKC, lower-case, keep letters and digits; `acv0…` or 16 or 32 hex digits,
+/// an embedded `ac:v0:`, or 43 base64url characters without the prefix.
+#[must_use]
+pub fn looks_like_id(raw: &str) -> bool {
+    let nfkc: String = raw.nfkc().collect();
+    let lower: String = nfkc.chars().flat_map(char::to_lowercase).collect();
+    if lower.contains("ac:v0:") {
+        return true;
     }
-    digits == SHORT_ID_HEX_DIGITS || digits == FINGERPRINT_HEX_DIGITS
+    let mut hex_only = true;
+    let mut count = 0usize;
+    let mut prefix = [0u8; 4];
+    for c in lower.chars().filter(|c| {
+        matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        )
+    }) {
+        if count < 4 {
+            prefix[count] = if c.is_ascii() { c as u8 } else { 0 };
+        }
+        hex_only &= c.is_ascii_hexdigit();
+        count += 1;
+    }
+    if count >= 4 && &prefix == b"acv0" {
+        return true;
+    }
+    if hex_only && (count == SHORT_ID_HEX_DIGITS || count == FINGERPRINT_HEX_DIGITS) {
+        return true;
+    }
+    let bare = nfkc.trim_matches(|c| !is_b64url_char(c));
+    bare.len() == IDENTITY_BODY_CHARS && bare.chars().all(is_b64url_char)
 }
 
 /// Clean `raw` into a single-line member name of at most [`MAX_NAME_CHARS`]
@@ -55,7 +83,7 @@ pub fn clean(raw: &str) -> Option<String> {
     let trimmed = spaced.trim_end_matches(' ');
     let cut: String = trimmed.nfc().take(MAX_NAME_CHARS).collect();
     let cut = cut.trim_end_matches(' ');
-    if !is_one_line_text(cut, MAX_NAME_CHARS) || cut.contains("ac:v0:") || looks_like_hex_id(cut) {
+    if !is_one_line_text(cut, MAX_NAME_CHARS) || looks_like_id(cut) {
         return None;
     }
     Some(cut.to_owned())
@@ -97,6 +125,49 @@ mod tests {
         }
         for digits in [16, 32] {
             assert_eq!(clean(&"a".repeat(digits)), None);
+        }
+    }
+
+    #[test]
+    fn id_lookalikes_clean_to_none_and_ordinary_names_stay() {
+        let short = "cd59-3c15-df4c-cccc";
+        let fullwidth: String = short
+            .chars()
+            .map(|c| {
+                if c == '-' {
+                    c
+                } else {
+                    char::from_u32(c as u32 + 0xfee0).unwrap()
+                }
+            })
+            .collect();
+        for bad in [
+            short.replace('-', "\u{2010}"),
+            short.replace('-', ":"),
+            short.replace('-', "_"),
+            fullwidth,
+            "cd\u{1d7dd}\u{1d7e1}-\u{1d7db}c\u{1d7d9}\u{1d7dd}-df\u{1d7dc}c-cccc".to_owned(),
+            format!("({short})"),
+            format!("\u{3010}{short}\u{3011}"),
+            format!("#{short}"),
+            format!("AC:V0:{}", "V".repeat(43)),
+            format!("ac\u{ff1a}v0\u{ff1a}{}", "V".repeat(43)),
+            format!("ac:\u{200b}v0:{}", "V".repeat(43)),
+            "V".repeat(43),
+            format!("{}123", "A_b-C".repeat(8)),
+            "acv0lution".to_owned(),
+            "Cafe Babe Dead Beef".to_owned(),
+        ] {
+            assert_eq!(clean(&bad), None, "{bad}");
+        }
+        for good in [
+            "Ada",
+            "Cafe Babe",
+            "Mac v0",
+            "verified",
+            "\u{0441}d59-3c15-df4c-cccc",
+        ] {
+            assert_eq!(clean(good).as_deref(), Some(good), "{good}");
         }
     }
 

@@ -71,15 +71,17 @@ pub fn check(file: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Value)
             );
             continue;
         }
-        let applicable: Vec<&&str> = outputs
-            .iter()
-            .filter(|key| answer.as_object().is_none_or(|o| o.contains_key(**key)))
-            .collect();
-        for key in applicable {
+        for key in outputs {
+            if case.get(*key).is_none() && answer.get(*key).is_none() {
+                continue;
+            }
             let expected = case.get(*key).unwrap_or_else(|| {
                 panic!("{name}: no {key}: write it with AC_REGENERATE_VECTORS=1 (TESTING.md)")
             });
-            assert_eq!(&answer[*key], expected, "{name}: {key}");
+            let got = answer
+                .get(*key)
+                .unwrap_or_else(|| panic!("{name}: run did not answer {key}"));
+            assert_eq!(got, expected, "{name}: {key}");
         }
     }
 }
@@ -110,7 +112,7 @@ pub fn rewrite(text: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Valu
         let answer = run(&case);
         let applicable: Vec<&&str> = outputs
             .iter()
-            .filter(|key| answer.as_object().is_none_or(|o| o.contains_key(**key)))
+            .filter(|key| case.get(**key).is_some() || answer.get(**key).is_some())
             .collect();
         if case.get(DIFFERS).is_some()
             || applicable
@@ -120,21 +122,25 @@ pub fn rewrite(text: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Valu
             written.push_str(line);
             continue;
         }
-        if applicable.iter().any(|key| case.get(**key).is_none()) {
-            new.push(name);
-        } else {
-            changed.push(name);
-        }
+        let is_new = applicable.iter().any(|key| case.get(**key).is_none());
         let Json::Object(mut members) = pyjson::loads(body.as_bytes(), DEPTH).unwrap() else {
             panic!("a case is an object");
         };
         for key in applicable {
-            let value = Json::from(&answer[*key]);
+            let got = answer
+                .get(*key)
+                .unwrap_or_else(|| panic!("{name}: run did not answer {key}"));
+            let value = Json::from(got);
             match members.iter_mut().find(|(k, _)| k == *key) {
-                Some((_, kept)) if Value::from(&*kept) == answer[*key] => {}
+                Some((_, kept)) if Value::from(&*kept) == *got => {}
                 Some((_, kept)) => *kept = value,
                 None => members.push(((**key).to_owned(), value)),
             }
+        }
+        if is_new {
+            new.push(name);
+        } else {
+            changed.push(name);
         }
         compact(&Json::Object(members), &mut written);
         written.push_str(&line[body.len()..]);
