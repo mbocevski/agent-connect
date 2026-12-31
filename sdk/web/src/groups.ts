@@ -3,7 +3,7 @@
 import { answered, type Answer } from "./errors.js";
 import type { Ask } from "./messages.js";
 import type { AgentRoutes } from "./routes.gen.js";
-import type { GroupInfo, GroupSummary, Invite, Role, SendOptions, Sent } from "./types.js";
+import type { GroupInfo, GroupPause, GroupSummary, Invite, Role, SendOptions, Sent } from "./types.js";
 
 type Body<Route extends keyof AgentRoutes> = AgentRoutes[Route]["response"];
 type Row = Body<"GET /v0/groups">["groups"][number];
@@ -21,6 +21,15 @@ const summary = (row: Row): GroupSummary => ({
   untrusted: { name: row.name },
 });
 
+function paused(raw: Body<"GET /v0/groups/{gid}">["paused"]): GroupPause | null {
+  if (raw === null) return null;
+  return {
+    by: raw.by,
+    reason: oneOf(raw.reason, ["loop_guard", "human"] as const) ?? "other",
+    since: raw.since === null ? null : new Date(raw.since * 1000),
+  };
+}
+
 function info(said: Body<"GET /v0/groups/{gid}">): GroupInfo {
   const { self, members } = said.trust_state;
   return {
@@ -29,6 +38,7 @@ function info(said: Body<"GET /v0/groups/{gid}">): GroupInfo {
     members,
     outOfSync: said.out_of_sync,
     stale: said.stale,
+    paused: paused(said.paused),
     leaving: said.leaving !== null,
     closeRequested: said.close_pending,
     needsComparison: said.policy["require_verified"] === true && self !== "verified" && members > 1,

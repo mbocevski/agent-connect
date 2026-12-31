@@ -134,6 +134,10 @@ class NodeStore(Protocol):
         self, group_id: str, identity: str, msg_id: str
     ) -> Literal["member", "gone", "returned"]: ...
 
+    def facade_pause(self, group_id: str) -> str | None: ...
+
+    def pause_details(self, group_id: str, reason: str) -> tuple[str, list[str]]: ...
+
 
 class NodeContext:
     """In the Rust node's store."""

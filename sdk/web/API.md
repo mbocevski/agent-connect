@@ -53,13 +53,14 @@ Whatever somebody else wrote is under `untrusted`. Show it as text, never as HTM
 | `id`, `members` | Its id, and how many members it has |
 | `status` | `active`, `left`, `removed` or `other` |
 | `outOfSync`, `stale` | It missed changes; what is sent waits until it has caught up |
+| `paused` | `null`, or `{ by, reason, since }` (`by` is `self` or an identity; `reason` is `loop_guard`, `human` or `other`) |
 | `leaving` | This member is on its way out |
 | `closeRequested` | Everyone was asked to leave, and the person hasn't answered |
 | `needsComparison` | Messages are held back until codes were compared with every device |
 | `people` | Each one's `identity`, `fingerprint`, `role`, `self`, `verified` and name |
 | `untrusted` | `name` and `purpose` |
 
-`groups()` leaves out `leaving`, `closeRequested`, `needsComparison`, `people` and
+`groups()` leaves out `paused`, `leaving`, `closeRequested`, `needsComparison`, `people` and
 the purpose.
 
 ### An invite

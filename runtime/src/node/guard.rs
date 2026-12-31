@@ -30,6 +30,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     ///
     /// The store's, the event's, or the send path's failure (a refusal
     /// isn't one).
+    #[cfg(test)]
     pub(super) fn trip_loop_guard(
         &self,
         group_id: &str,
@@ -38,9 +39,27 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         hop: u64,
         max_turns: u64,
     ) -> Result<(), Failure> {
+        self.trip_loop_guard_with_refs(group_id, msg_id, sender, hop, max_turns, &[])
+    }
+
+    pub(super) fn trip_loop_guard_with_refs(
+        &self,
+        group_id: &str,
+        msg_id: &str,
+        sender: &str,
+        hop: u64,
+        max_turns: u64,
+        refs: &[String],
+    ) -> Result<(), Failure> {
         let hop = i64::try_from(hop).unwrap_or(i64::MAX);
-        let Some(data) =
-            self.stored(|tx| groups::loop_guard(tx, group_id, msg_id, sender, hop, max_turns))?
+        let now = self.now_secs();
+        let Some(data) = self.stored(|tx| {
+            let tripped = groups::loop_guard(tx, group_id, msg_id, sender, hop, max_turns)?;
+            if tripped.is_some() {
+                groups::pause_group(tx, group_id, "self", "loop_guard", now, refs)?;
+            }
+            Ok(tripped)
+        })?
         else {
             return Ok(());
         };

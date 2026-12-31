@@ -22,7 +22,7 @@
 //! hold (the holds), and the services the groups' follow-up reaches that
 //! other ports own ([`super::groups`] names each).
 
-use std::cell::{Cell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -151,6 +151,8 @@ pub(super) struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     msg_id: &'a str,
     /// The loop guard's limit the decision read.
     max_turns: Cell<u64>,
+    /// The message's `reply_to` ids, for the loop guard's record.
+    reply_to: RefCell<Vec<String>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T, M> {
@@ -253,6 +255,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// The delivery and its decision, over the message's transaction
     /// ([`super::decide`]).
     fn make_delivery(&self, event: &Value, replayed: bool) -> Result<Made, Failure> {
+        let refs = serde_json::from_slice::<Value>(&super::event::plaintext(event))
+            .ok()
+            .and_then(|v| {
+                v.get("reply_to")?.as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        *self.reply_to.borrow_mut() = refs;
         let (made, turns) = super::decide::decide(
             self.t,
             self.group_id,
@@ -299,10 +312,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// the node's send path queues in the message's transaction
     /// ([`super::guard`]).
     fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(
-            self.t
-                .trip_loop_guard(self.group_id, self.msg_id, identity, hop, self.max_turns()),
-        )
+        let refs = self.reply_to.borrow().clone();
+        ready(self.t.trip_loop_guard_with_refs(
+            self.group_id,
+            self.msg_id,
+            identity,
+            hop,
+            self.max_turns(),
+            &refs,
+        ))
     }
 
     /// A beacon goes to freshness (`freshness.on_beacon`), over the
@@ -783,6 +801,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 sender,
                 msg_id,
                 max_turns: Cell::new(0),
+                reply_to: RefCell::default(),
             };
             let done = body(&applying).unwrap_or_else(|| {
                 tracing::error!(path, "transaction_body_suspended");
@@ -867,6 +886,7 @@ mod tests {
                     sender: "ac:v0:peer",
                     msg_id: "m1",
                     max_turns: Cell::new(0),
+                    reply_to: RefCell::default(),
                 };
                 applying.daemon_inner(b"{not json")
             })

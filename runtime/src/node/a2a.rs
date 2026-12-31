@@ -211,6 +211,61 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// Whether a new facade call in `group_id` must be refused before
+    /// sending (this node's own guard tripped, or its hop would exceed
+    /// `max_agent_turns`), with the runtime's pause message.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn a2a_facade_pause(
+        self: &Arc<Self>,
+        group_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.host_tx(DELIVERABLE_WAIT, |tx| {
+            let Some(group) = crate::store::groups::get(&*tx, group_id)? else {
+                return Ok(None);
+            };
+            if group.status != "active" {
+                return Ok(None);
+            }
+            let max_turns = super::decide::max_turns(&*tx, &group);
+            let tripped = crate::store::kv::get(&*tx, &format!("loop_paused/{group_id}"))?
+                .as_deref()
+                == Some("1");
+            let (hop, _) = super::send::reply_hop(&*tx, group_id, &[])
+                .map_err(|s| StorageError::Backend(format!("{s:?}")))?;
+            if tripped || u64::try_from(hop).unwrap_or(u64::MAX) > max_turns {
+                return Ok(Some(crate::groups::pause_message(
+                    "loop_guard",
+                    Some(max_turns),
+                    &group.group_id,
+                )));
+            }
+            Ok(None)
+        })
+    }
+
+    /// Format a `control.pause` message for `group_id` with the group's
+    /// stored `max_agent_turns`, and return any `reply_to` ids that tripped
+    /// this node's own guard.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn a2a_pause_details(
+        self: &Arc<Self>,
+        group_id: &str,
+        reason: &str,
+    ) -> Result<(String, Vec<String>), StorageError> {
+        self.host_tx(DELIVERABLE_WAIT, |tx| {
+            let turns = crate::store::groups::get(&*tx, group_id)?
+                .map(|g| super::decide::max_turns(&*tx, &g));
+            let refs = crate::groups::paused_refs(&*tx, group_id)?;
+            Ok((crate::groups::pause_message(reason, turns, group_id), refs))
+        })
+    }
+
     /// Forget every group's context, as a restart forgets the Python
     /// adapter's: at the node's start, before anything is delivered.
     pub(super) fn clear_a2a_context(&self) -> Result<(), StorageError> {

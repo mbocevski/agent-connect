@@ -516,7 +516,16 @@ pub(super) fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
             Ok((hop, super::decide::max_turns(tx, group)))
         })?;
         if hop > max_turns {
-            t.trip_loop_guard(&group.group_id, msg_id, identity, hop, max_turns)?;
+            let refs: Vec<String> =
+                inner
+                    .get("reply_to")
+                    .and_then(Value::as_array)
+                    .map_or_else(Vec::new, |a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    });
+            t.trip_loop_guard_with_refs(&group.group_id, msg_id, identity, hop, max_turns, &refs)?;
         }
         Ok(())
     });

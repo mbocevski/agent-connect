@@ -183,6 +183,25 @@ impl A2AStore {
         })
     }
 
+    /// If a new facade call in `group_id` must be refused before sending,
+    /// the runtime's pause message.
+    fn facade_pause(&self, py: Python<'_>, group_id: &str) -> PyResult<Option<String>> {
+        on_node(py, &self.node, |node| node.a2a_facade_pause(group_id))
+    }
+
+    /// The formatted pause message for `reason` in `group_id` and any
+    /// `reply_to` ids that tripped this node's own guard.
+    fn pause_details(
+        &self,
+        py: Python<'_>,
+        group_id: &str,
+        reason: &str,
+    ) -> PyResult<(String, Vec<String>)> {
+        on_node(py, &self.node, |node| {
+            node.a2a_pause_details(group_id, reason)
+        })
+    }
+
     fn __repr__(&self) -> &'static str {
         "A2AStore"
     }

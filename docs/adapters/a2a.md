@@ -426,6 +426,13 @@ and rate limits apply to them.
   goes away) while it waits, the held message is withdrawn: the hold ends,
   audited as `cancelled`, the send fails with code `cancelled`, and a late
   approval can't send it.
+- When this node's loop guard has tripped or the call's hop would exceed
+  `max_agent_turns` (so no receiver can trigger, SPEC §10.3), the facade
+  refuses a new call before sending in `rejected` state, naming
+  `agentconnect group resume <group>`. A waiting call, streaming or not, ends
+  at once the same way when this node's own guard trips on that exchange or
+  when `control.pause` arrives from the member and instance the call waits
+  for; a pause from another member leaves it alone.
 
 ## Delivery guarantees
 

@@ -153,6 +153,7 @@ def test_real_cli_reference_lists_every_command() -> None:
         "group role",
         "group transfer",
         "group adapters",
+        "group resume",
         "group succession status",
         "group succession vote",
         "group succession withdraw",

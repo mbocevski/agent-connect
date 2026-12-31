@@ -32,6 +32,7 @@ GROUP_VIEW: dict[str, Any] = {
     },
     "verified_summary": "str",
     "close_pending": "bool",
+    "paused": Opt({"by": "str", "reason": "str", "since": Opt("int")}),
     "leaving": Opt({"since": "int", "blocked": "bool", "seconds_left": Opt("int")}),
     "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "own_key": Opt(
@@ -311,6 +312,7 @@ SCHEMAS: dict[str, Any] = {
     "group succession present": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "group floor": {"group_id": "str", "holder": Opt("str"), "status": "str", "msg_id": "str"},
     "group adapters": {"group_id": "str", "adapters": Opt(["str"]), "delivers_to": ["str"]},
+    "group resume": {"group_id": "str", "msg_id": "str", "was_paused": "bool"},
     "invite create": {
         "url": "str",
         "invite_id": "str",

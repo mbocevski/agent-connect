@@ -191,7 +191,8 @@ async def test_task_events_and_a_closing_message(setup: Any) -> None:
             ),
             n=4,
         ),
-        reply("sent-1", "control.pause", {"reason": "human"}, n=5),
+        reply("sent-1", "control.capabilities", {"adapters": [], "accepts": ["text"]}, n=5),
+        reply("sent-1", "control.pause", {"reason": "human"}, sender="ac:v0:other", n=5),
         reply("sent-1", "a2a.message", convert.to_json(convert.agent_text("done", GID)), n=6),
     )
     events = await asyncio.wait_for(running, 5)

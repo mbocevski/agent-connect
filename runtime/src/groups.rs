@@ -1369,8 +1369,190 @@ pub fn loop_guard(
     ])))
 }
 
+/// A group's current pause (`group_paused/<gid>`, or an older database's
+/// `loop_paused/<gid>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPause {
+    /// Who reported the pause: `"self"` for this node's own guard or person,
+    /// or the peer's MLS-authenticated identity (`ac:v0:…`).
+    pub by: String,
+    /// Normalized reason (`loop_guard`, `human` or `other`; never peer text).
+    pub reason: String,
+    /// When the pause took effect (Unix seconds), or `None` for an older
+    /// `loop_paused` entry recorded without a timestamp.
+    pub since: Option<i64>,
+}
+
+/// Fixed pause reason words: any unknown peer control word becomes `"other"`
+/// so peer-chosen text never reaches views or status messages.
+#[must_use]
+pub fn normalize_pause_reason(reason: &str) -> &'static str {
+    match reason {
+        "loop_guard" => "loop_guard",
+        "human" => "human",
+        _ => "other",
+    }
+}
+
+/// What the runtime tells a facade caller whose request cannot be answered
+/// because the group is paused.
+#[must_use]
+pub fn pause_message(reason: &str, max_agent_turns: Option<u64>, group_id: &str) -> String {
+    let resume = format!("`agentconnect group resume {group_id}`");
+    match (normalize_pause_reason(reason), max_agent_turns) {
+        ("loop_guard", Some(turns)) => {
+            let s = if turns == 1 { "" } else { "s" };
+            format!(
+                "the group is paused after {turns} agent turn{s}; \
+                 a person lifts it with {resume}"
+            )
+        }
+        ("loop_guard", None) => {
+            format!("the group is paused by the loop guard; a person lifts it with {resume}")
+        }
+        ("human", _) => {
+            format!("the group was paused by a person; a person lifts it with {resume}")
+        }
+        _ => format!("the group is paused; a person lifts it with {resume}"),
+    }
+}
+
+/// Record that `group_id` is paused (`by` is `"self"` or a peer identity).
+/// A peer's claim never replaces `"self"`, and among peers the first is kept
+/// until a human's `control.resume`.
+///
+/// # Errors
+///
+/// The store's.
+pub fn pause_group(
+    tx: &mut dyn crate::platform::Tx,
+    group_id: &str,
+    by: &str,
+    reason: &str,
+    now: i64,
+    refs: &[String],
+) -> Result<(), crate::platform::StorageError> {
+    let existing = paused(&*tx, group_id)?;
+    if let Some(cur) = &existing
+        && cur.by == "self"
+    {
+        if by == "self" && !refs.is_empty() && paused_refs(&*tx, group_id)?.is_empty() {
+            return write_pause(tx, group_id, "self", &cur.reason, cur.since, refs);
+        }
+        return Ok(());
+    }
+    if existing.is_some() && by != "self" {
+        return Ok(());
+    }
+    write_pause(
+        tx,
+        group_id,
+        by,
+        normalize_pause_reason(reason),
+        Some(now),
+        refs,
+    )
+}
+
+fn write_pause(
+    tx: &mut dyn crate::platform::Tx,
+    group_id: &str,
+    by: &str,
+    reason: &str,
+    since: Option<i64>,
+    refs: &[String],
+) -> Result<(), crate::platform::StorageError> {
+    let mut fields = vec![
+        ("by", Json::String(by.to_owned())),
+        ("reason", Json::String(reason.to_owned())),
+        (
+            "since",
+            since.map_or(Json::Null, |s| Json::Number(s.into())),
+        ),
+    ];
+    if !refs.is_empty() {
+        fields.push((
+            "refs",
+            Json::Array(refs.iter().cloned().map(Json::String).collect()),
+        ));
+    }
+    let value = crate::pyjson::dumps(&object(fields));
+    crate::store::kv::set(tx, &format!("group_paused/{group_id}"), &value)
+}
+
+/// The `reply_to` ids of the message that tripped this node's own guard in
+/// `group_id`, if any.
+///
+/// # Errors
+///
+/// The store's.
+pub fn paused_refs(
+    tx: &dyn crate::platform::Tx,
+    group_id: &str,
+) -> Result<Vec<String>, crate::platform::StorageError> {
+    let Some(raw) = crate::store::kv::get(tx, &format!("group_paused/{group_id}"))? else {
+        return Ok(Vec::new());
+    };
+    let Ok(parsed) = crate::pyjson::loads(raw.as_bytes(), crate::limits::MAX_DEPTH) else {
+        return Ok(Vec::new());
+    };
+    if parsed.get("by") != Some(&Json::String("self".into())) {
+        return Ok(Vec::new());
+    }
+    let Some(Json::Array(items)) = parsed.get("refs") else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|v| match v {
+            Json::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether `group_id` is paused, who reported it, why, and since when.
+///
+/// # Errors
+///
+/// The store's, also for a corrupt stored `group_paused` entry.
+pub fn paused(
+    tx: &dyn crate::platform::Tx,
+    group_id: &str,
+) -> Result<Option<GroupPause>, crate::platform::StorageError> {
+    let corrupt = || crate::platform::StorageError::Corrupt("kv.group_paused".into());
+    if let Some(raw) = crate::store::kv::get(tx, &format!("group_paused/{group_id}"))? {
+        let parsed = crate::pyjson::loads(raw.as_bytes(), crate::limits::MAX_DEPTH)
+            .map_err(|_| corrupt())?;
+        let Some(Json::String(by)) = parsed.get("by") else {
+            return Err(corrupt());
+        };
+        let Some(Json::String(reason)) = parsed.get("reason") else {
+            return Err(corrupt());
+        };
+        let since = match parsed.get("since") {
+            None | Some(Json::Null) => None,
+            Some(Json::Number(n)) => Some(n.as_i64().ok_or_else(corrupt)?),
+            Some(_) => return Err(corrupt()),
+        };
+        return Ok(Some(GroupPause {
+            by: by.clone(),
+            reason: normalize_pause_reason(reason).to_owned(),
+            since,
+        }));
+    }
+    if crate::store::kv::get(tx, &format!("loop_paused/{group_id}"))?.as_deref() == Some("1") {
+        return Ok(Some(GroupPause {
+            by: "self".into(),
+            reason: "loop_guard".into(),
+            since: None,
+        }));
+    }
+    Ok(None)
+}
+
 /// A human `control.resume`, sent or received, starts the loop guard again
-/// (`_reset_loop_guard`, SPEC 10.3): all three keys or none.
+/// (`_reset_loop_guard`, SPEC 10.3): all pause and trigger keys or none.
 ///
 /// # Errors
 ///
@@ -1382,6 +1564,7 @@ pub fn reset_loop_guard(
     crate::store::savepoint(tx, |tx| {
         crate::store::kv::set(tx, &format!("trigger_hop/{group_id}"), "0")?;
         crate::store::kv::set(tx, &format!("trigger_msg/{group_id}"), "")?;
+        crate::store::kv::delete(tx, &format!("group_paused/{group_id}"))?;
         crate::store::kv::set(tx, &format!("loop_paused/{group_id}"), "0")
     })
 }

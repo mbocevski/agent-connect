@@ -715,6 +715,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             .stored(|tx| crate::groups::reset_loop_guard(tx, self.group_id_()))
     }
 
+    fn pause_group(&self, by: &str, reason: &str) -> Result<(), Failure> {
+        let now = self.t.now_secs();
+        self.t
+            .stored(|tx| crate::groups::pause_group(tx, self.group_id_(), by, reason, now, &[]))
+    }
+
     /// [`triggered`] in the group decided on.
     fn triggered(&self, hop: u64, msg_id: &str, identity: &str) -> Result<(), Failure> {
         triggered(self.t, self.group_id_(), hop, msg_id, identity)
