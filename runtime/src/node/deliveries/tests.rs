@@ -675,6 +675,102 @@ async fn an_agent_card_is_kept_with_its_name() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn an_agent_card_keeps_its_bytes_and_cleans_the_members_name() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    let raw = r#"{"name": "\u202e  Scout\u001b[2J\u2028bot  "}"#;
+    receive(&node, &group, "m-0", "a2a.agent_card", raw);
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        ),
+        [[text("Scout [2J bot")]]
+    );
+    let card = query(
+        &node,
+        &format!("SELECT json_extract(card, '$.name') FROM agent_cards WHERE identity = '{PEER}'"),
+    );
+    assert_eq!(card, [[text("\u{202e}  Scout\x1b[2J\u{2028}bot  ")]]);
+
+    receive(
+        &node,
+        &group,
+        "m-1",
+        "a2a.agent_card",
+        r#"{"name": "ac:v0:other"}"#,
+    );
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        ),
+        [[SqlValue::Null]]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_member_that_leaves_loses_its_stored_card() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    receive(
+        &node,
+        &group,
+        "m-0",
+        "a2a.agent_card",
+        r#"{"name": "Scout"}"#,
+    );
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    node.tx(|tx| {
+        crate::store::membership::set_members(tx, &group, &[])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT COUNT(*) FROM agent_cards WHERE identity = '{PEER}'"),
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_delivered_after_its_member_left_is_not_stored() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    receive(
+        &node,
+        &group,
+        "m-0",
+        "a2a.agent_card",
+        r#"{"name": "Scout"}"#,
+    );
+    node.tx(|tx| {
+        crate::store::membership::set_members(tx, &group, &[])?;
+        Ok(())
+    })
+    .unwrap();
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT COUNT(*) FROM agent_cards WHERE identity = '{PEER}'"),
+        ),
+        [[SqlValue::Integer(0)]]
+    );
+}
+
 /// A group none of whose listed adapters runs holds its deliveries and
 /// tells the human once (`adapter_unavailable`, flagged in the store);
 /// listing one that runs sends them and tells the human it is available.

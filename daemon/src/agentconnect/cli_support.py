@@ -420,6 +420,8 @@ def parse_ttl(text: str) -> int:
 
 def resolve_group(api: ApiClient, ref: str) -> str:
     """A group id from a full id, a unique id prefix, or an exact name."""
+    if not ref.strip():
+        raise CliError("bad_args", "group cannot be empty", EXIT_USAGE)
     groups = api.request("GET", "/v0/groups")["groups"]
     for g in groups:
         if g["group_id"] == ref:
@@ -437,6 +439,8 @@ def resolve_group(api: ApiClient, ref: str) -> str:
 def exact_group(api: ApiClient, ref: str) -> dict[str, Any]:
     """The group with exactly this id, or the only one with exactly this name:
     for what can't be undone."""
+    if not ref.strip():
+        raise CliError("bad_args", "group cannot be empty", EXIT_USAGE)
     groups = api.request("GET", "/v0/groups")["groups"]
     found = [g for g in groups if g["group_id"] == ref] or [g for g in groups if g["name"] == ref]
     if len(found) == 1:

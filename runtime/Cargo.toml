@@ -36,6 +36,7 @@ tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"], optional = true }
 tower = { workspace = true, optional = true }
+unicode-normalization.workspace = true
 unicode-properties.workspace = true
 x509-parser = { workspace = true, optional = true }
 zeroize.workspace = true
