@@ -356,26 +356,31 @@ fn clean_member_names_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
         return Ok(());
     }
     let rows = tx.query(
-        "SELECT group_id, identity, display_name FROM members WHERE display_name IS NOT NULL",
+        "SELECT rowid, typeof(display_name), CAST(display_name AS BLOB) \
+         FROM members WHERE display_name IS NOT NULL",
         &[],
     )?;
     for r in rows {
-        let (SqlValue::Text(group_id), SqlValue::Text(identity)) = (&r[0], &r[1]) else {
+        let Ok([SqlValue::Integer(rowid), kind, raw]): Result<[SqlValue; 3], _> = r.try_into()
+        else {
             continue;
         };
-        let cleaned = match &r[2] {
-            SqlValue::Text(raw) => match crate::names::clean(raw) {
-                Some(kept) if kept == *raw => continue,
-                other => other,
+        let is_text = matches!(&kind, SqlValue::Text(t) if t == "text");
+        let cleaned = match raw {
+            SqlValue::Blob(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => match crate::names::clean(&s) {
+                    Some(kept) if is_text && kept == s => continue,
+                    other => other,
+                },
+                Err(_) => None,
             },
             _ => None,
         };
         tx.execute(
-            "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
+            "UPDATE members SET display_name = ? WHERE rowid = ?",
             &[
                 cleaned.map_or(SqlValue::Null, SqlValue::Text),
-                SqlValue::Text(group_id.clone()),
-                SqlValue::Text(identity.clone()),
+                SqlValue::Integer(rowid),
             ],
         )?;
     }

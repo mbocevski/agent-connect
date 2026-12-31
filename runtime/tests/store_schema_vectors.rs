@@ -867,28 +867,74 @@ fn stored_member_names_and_stale_cards_are_cleaned_once_on_open() {
 
 #[test]
 fn non_text_member_name_or_key_does_not_block_open() {
-    let db = MemoryStorage::new();
-    schema::prepare(&db).unwrap();
-    db.transaction(|tx| {
-        tx.execute("DELETE FROM kv WHERE key = 'schema/member_names'", &[])?;
-        tx.execute(
-            "INSERT INTO members (group_id, identity, display_name) VALUES \
-             ('good', 'ac:v0:a', '  Ada  '), \
-             ('bad', 'ac:v0:b', x'00ff'), \
-             (x'dead', 'ac:v0:c', '  Skip  ')",
-            &[],
-        )
-    })
-    .unwrap();
-    schema::prepare(&db).unwrap();
-    assert_eq!(
-        query(
-            &db,
-            "SELECT group_id, display_name FROM members WHERE typeof(group_id) = 'text' ORDER BY group_id"
-        ),
-        vec![
-            vec![json!("bad"), Value::Null],
-            vec![json!("good"), json!("Ada")],
-        ]
-    );
+    fn check<S: Storage>(db: &S) {
+        schema::prepare(db).unwrap();
+        db.transaction(|tx| {
+            tx.execute("DELETE FROM kv WHERE key = 'schema/member_names'", &[])?;
+            tx.execute(
+                "INSERT INTO members (group_id, identity, display_name) VALUES \
+                 ('good', 'ac:v0:a', '  Ada  '), \
+                 ('blob-bad', 'ac:v0:b', x'00ff'), \
+                 ('blob-utf8', 'ac:v0:c', x'20204164612020'), \
+                 ('blob-clean', 'ac:v0:c2', x'416461'), \
+                 ('utf8-name', 'ac:v0:d', CAST(x'41ff42' AS TEXT)), \
+                 ('utf8-id', CAST(x'69ff64' AS TEXT), '  Bob  '), \
+                 (CAST(x'67ff31' AS TEXT), 'ac:v0:e', '  Cal  '), \
+                 (CAST(x'67ff32' AS TEXT), CAST(x'69ff65' AS TEXT), CAST(x'41ff43' AS TEXT)), \
+                 (x'dead', x'beef', '  Skip  ')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_cards (group_id, identity, card) VALUES \
+                 ('good', 'ac:v0:a', '{}'), \
+                 ('good', 'ac:v0:gone', '{}'), \
+                 ('utf8-id', CAST(x'69ff64' AS TEXT), '{}'), \
+                 (CAST(x'67ff99' AS TEXT), 'ac:v0:x', '{}'), \
+                 ('good', CAST(x'69ff99' AS TEXT), CAST(x'7bff7d' AS TEXT)), \
+                 (x'cafe', x'babe', x'00ff')",
+                &[],
+            )
+        })
+        .unwrap();
+        schema::prepare(db).unwrap();
+        assert_eq!(
+            query(
+                db,
+                "SELECT typeof(display_name), display_name FROM members ORDER BY rowid"
+            ),
+            vec![
+                vec![json!("text"), json!("Ada")],
+                vec![json!("null"), Value::Null],
+                vec![json!("text"), json!("Ada")],
+                vec![json!("text"), json!("Ada")],
+                vec![json!("null"), Value::Null],
+                vec![json!("text"), json!("Bob")],
+                vec![json!("text"), json!("Cal")],
+                vec![json!("null"), Value::Null],
+                vec![json!("text"), json!("Skip")],
+            ]
+        );
+        assert_eq!(
+            query(
+                db,
+                "SELECT CAST(group_id AS BLOB), CAST(identity AS BLOB) \
+                 FROM agent_cards ORDER BY rowid"
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            query(
+                db,
+                "SELECT identity FROM agent_cards WHERE group_id = 'good'"
+            ),
+            vec![vec![json!("ac:v0:a")]]
+        );
+    }
+
+    check(&MemoryStorage::new());
+    let dir = tempfile::tempdir().unwrap();
+    let key = DbKey::from_bytes(&Sha256::digest(b"agentconnect/test/member-names-utf8")).unwrap();
+    let encrypted = SqlCipherStorage::create(&dir.path().join("daemon.sqlite3"), &key).unwrap();
+    check(&encrypted);
 }
