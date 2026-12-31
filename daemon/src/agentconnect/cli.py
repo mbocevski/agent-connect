@@ -30,6 +30,7 @@ import math
 import re
 import secrets
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -1890,10 +1891,37 @@ InstanceOpt = Annotated[
 _HEX_CHARS = frozenset("0123456789abcdef")
 _SHORT_HEX_LEN = 16
 _FP_HEX_LEN = 32
+_ID_B64_LEN = 43
 
 
 def _is_hex(text: str, length: int) -> bool:
     return len(text) == length and all(c in _HEX_CHARS for c in text)
+
+
+def _is_b64url_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "-_")
+
+
+def looks_like_id(raw: str) -> bool:
+    """Whether `raw` has the form of an identity, fingerprint or short id:
+    NFKC, lower-case, keep letters and digits; `acv0…` or 16 or 32 hex digits,
+    an embedded `ac:v0:`, or 43 base64url characters without the prefix."""
+    nfkc = unicodedata.normalize("NFKC", raw)
+    lower = nfkc.lower()
+    if "ac:v0:" in lower:
+        return True
+    alnum = "".join(c for c in lower if c.isalnum())
+    if alnum.startswith("acv0"):
+        return True
+    if len(alnum) in (_SHORT_HEX_LEN, _FP_HEX_LEN) and all(c in _HEX_CHARS for c in alnum):
+        return True
+    start, end = 0, len(nfkc)
+    while start < end and not _is_b64url_char(nfkc[start]):
+        start += 1
+    while end > start and not _is_b64url_char(nfkc[end - 1]):
+        end -= 1
+    bare = nfkc[start:end]
+    return len(bare) == _ID_B64_LEN and all(_is_b64url_char(c) for c in bare)
 
 
 def _fingerprint_hex(member: Mapping[str, Any]) -> str:
@@ -1912,10 +1940,17 @@ def _short_id(member: Mapping[str, Any]) -> str:
     return clean(member.get("fingerprint") or member.get("identity") or "?")
 
 
+def _quote_name(raw: Any) -> str:
+    text = clean(raw).replace('"', "'")
+    return f'"{text}"'
+
+
 def _member_label(member: Mapping[str, Any]) -> str:
     short = _short_id(member)
     if member.get("display_name"):
-        return f"{clean(member['display_name'])} [{short}]"
+        text = clean(member["display_name"]).replace('"', "'")
+        if text:
+            return f'"{text}" [{short}]'
     return f"[{short}]"
 
 
@@ -1933,16 +1968,6 @@ def _id_hex(ref: str) -> str | None:
         stripped = stripped[1:-1].strip()
     flat = re.sub(r"[\s\-]", "", stripped).lower()
     return flat if _is_hex(flat, _SHORT_HEX_LEN) or _is_hex(flat, _FP_HEX_LEN) else None
-
-
-def _has_id_form(ref: str) -> bool:
-    stripped = ref.strip()
-    unbracketed = re.sub(r"[\s\-\[\]]", "", stripped).lower()
-    return (
-        "ac:v0:" in stripped
-        or _is_hex(unbracketed, _SHORT_HEX_LEN)
-        or _is_hex(unbracketed, _FP_HEX_LEN)
-    )
 
 
 def _match_ids(members: Sequence[Mapping[str, Any]], ref: str) -> list[dict[str, Any]]:
@@ -1990,7 +2015,7 @@ def _pick_member(
         listed = ", ".join(_member_label(m) for m in members)
         msg = f"name the member to compare codes with, one at a time: {listed}"
         raise CliError("needs_member", msg, EXIT_USAGE)
-    if _has_id_form(ref):
+    if looks_like_id(ref):
         found = _match_ids(members, ref)
     elif names:
         found = _named_members(members, ref)
@@ -3955,6 +3980,65 @@ def trust_claim_domain(
             typer.echo(f"Knocks claim {clean(out['owner_domain'])}.")
 
 
+def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:
+    """Resolve `ref` by exact group id or id prefix (never a group's name),
+    or keep a 43-character id that is no longer listed."""
+    groups = api.request("GET", "/v0/groups")["groups"]
+    for g in groups:
+        if g["group_id"] == ref:
+            gid = str(g["group_id"])
+            label = f"{_quote_name(g['name'])} ({gid})" if g.get("name") else gid
+            return gid, label, True
+    found = [g for g in groups if g["group_id"].startswith(ref)]
+    if len(found) == 1:
+        g = found[0]
+        gid = str(g["group_id"])
+        label = f"{_quote_name(g['name'])} ({gid})" if g.get("name") else gid
+        return gid, label, True
+    if len(found) > 1:
+        msg = f"{ref!r} matches {len(found)} group ids; use more characters"
+        raise CliError("ambiguous", msg, EXIT_USAGE)
+    if len(ref) == _ID_B64_LEN and all(_is_b64url_char(c) for c in ref):
+        return ref, clean(ref), False
+    named = [str(g["group_id"]) for g in groups if g.get("name") == ref]
+    if named:
+        msg = (
+            f"{ref!r} is a group name, not a group id; "
+            f"pass the group id or its prefix ({', '.join(named)})"
+        )
+        raise CliError("bad_args", msg, EXIT_USAGE)
+    raise CliError("not_found", f"no group id matches {ref!r}", EXIT_FAILED)
+
+
+def _resolve_revoke_member(
+    api: ApiClient, gid: str, member: str | None, *, listed_group: bool
+) -> tuple[str | None, str | None]:
+    others: list[dict[str, Any]] | None = None
+    if listed_group or (member is not None and not member.strip().startswith("ac:v0:")):
+        try:
+            info = api.request("GET", f"/v0/groups/{gid}")
+            others = [dict(m) for m in info["members"] if not m["self"]]
+        except ApiClientError as e:
+            if e.code != "not_found" or (
+                member is not None and not member.strip().startswith("ac:v0:")
+            ):
+                raise
+    if member is None:
+        who = _member_label(others[0]) if others is not None and len(others) == 1 else None
+        return None, who
+    if others is None:
+        stripped = member.strip()
+        return stripped, clean(stripped)
+    try:
+        chosen = _pick_member(others, member, other_only=True)
+        return str(chosen["identity"]), _member_label(chosen)
+    except CliError as e:
+        if e.code != "not_found" or not member.strip().startswith("ac:v0:"):
+            raise
+        stripped = member.strip()
+        return stripped, clean(stripped)
+
+
 @trust_app.command(
     "revoke",
     cls=IdArgsCommand,
@@ -3965,7 +4049,10 @@ def trust_claim_domain(
 )
 def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
     group: Annotated[
-        str | None, typer.Argument(help="The group (not with --introduced-by).")
+        str | None,
+        typer.Argument(
+            help="The group id or its prefix (not a group name; not with --introduced-by)."
+        ),
     ] = None,
     member: Annotated[
         str | None,
@@ -4014,15 +4101,19 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
         if abandon and all_instances:
             raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
         api = connect(config, human=True)
-        gid = resolve_group(api, group)
+        gid, group_label, listed_group = _resolve_revoke_group(api, group)
+        identity, who = _resolve_revoke_member(api, gid, member, listed_group=listed_group)
         body: dict[str, Any] = {"group_id": gid}
-        if member is not None:
-            body["identity"] = _resolve_member(
-                api, gid, member, other_only=True, allow_gone_identity=not abandon
-            )
+        if identity is not None:
+            body["identity"] = identity
         _require_yes(as_json, yes, "revoke a connection")
         _warn_revoke(all_instances=all_instances, abandon=abandon, as_json=as_json)
-        if not _confirm("End this connection?", yes=yes, as_json=as_json):
+        question = (
+            f"End the connection with {who} in {group_label}?"
+            if who is not None
+            else f"End this connection in {group_label}?"
+        )
+        if not _confirm(question, yes=yes, as_json=as_json):
             raise CliError("declined", "nothing changed", EXIT_REFUSED)
         if all_instances:
             body["all_instances"] = True

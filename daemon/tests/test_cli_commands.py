@@ -910,7 +910,7 @@ def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
     result = fake.run("verify", GID, input="y\ny\n")
     assert result.exit_code == 0, result.output
     out = result.stdout
-    assert "Comparing short codes with bob" in out
+    assert 'Comparing short codes with "bob"' in out
     assert SAS_EMOJI[0][0] in out
     assert "1234-5678-9012" in out
     assert "yours 00000000, theirs 11111111" in out
@@ -1036,20 +1036,20 @@ def test_verify_remove_and_transfer_show_the_short_id(fake: Fake) -> None:
     bob_short = _short_for(BOB)
     sas_routes(fake)
     out = fake.run("verify", GID, input="y\ny\n").stdout
-    assert f"Comparing short codes with bob [{bob_short}] in Ops." in out
+    assert f'Comparing short codes with "bob" [{bob_short}] in Ops.' in out
 
     fake.routes[f"POST /v0/groups/{GID}/members/{BOB}/remove"] = {
         "status": "removing",
         "let_in": [],
     }
     out = fake.run("remove", GID, _short_for(BOB), input="y\n").stdout
-    assert f"Remove bob [{bob_short}]" in out
+    assert f'Remove "bob" [{bob_short}]' in out
     out = fake.run("remove", GID, f"[{bob_short}]", "--instance", "1" * 16, input="y\n").stdout
-    assert f"Remove instance(s) {'1' * 16} of bob [{bob_short}]" in out
+    assert f'Remove instance(s) {"1" * 16} of "bob" [{bob_short}]' in out
 
     fake.routes[f"POST /v0/groups/{GID}/owner"] = {"status": "committing"}
     out = fake.run("group", "transfer", GID, _short_for(BOB), input="y\n").stdout
-    assert f"Hand Ops over to bob [{bob_short}]?" in out
+    assert f'Hand Ops over to "bob" [{bob_short}]?' in out
 
     unnamed = group_info()
     unnamed["members"][1]["display_name"] = ""
@@ -1057,6 +1057,23 @@ def test_verify_remove_and_transfer_show_the_short_id(fake: Fake) -> None:
     sas_routes(fake)
     out = fake.run("verify", GID, input="y\ny\n").stdout
     assert f"Comparing short codes with [{bob_short}] in Ops." in out
+
+    # A hostile name with quotes and a victim's short id stays inside quotes.
+    other = "ac:v0:other"
+    other_short = _short_for(other)
+    forged = group_info()
+    forged["members"][1]["display_name"] = "Priya"
+    forged["members"].append({**member(other), "display_name": f'Priya" [{bob_short}] (verified)'})
+    fake.routes[f"GET /v0/groups/{GID}"] = forged
+    code, msg = fake.json("verify", GID)
+    assert (code, msg["error"]["code"]) == (2, "needs_member")
+    assert f'"Priya\' [{bob_short}] (verified)" [{other_short}]' in msg["error"]["message"]
+    fake.routes[f"POST /v0/groups/{GID}/members/{other}/remove"] = {
+        "status": "removing",
+        "let_in": [],
+    }
+    prompt = fake.run("remove", GID, other, input="n\n").stdout
+    assert f'Remove "Priya\' [{bob_short}] (verified)" [{other_short}]' in prompt
 
 
 def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
@@ -1139,11 +1156,11 @@ def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
     ):
         code, out = fake.json(*args)
         assert (code, out["error"]["code"]) == (2, "bad_args"), args
-        assert "Helper [" in out["error"]["message"], args
+        assert '"Helper" [' in out["error"]["message"], args
     twins["members"][0]["display_name"] = "me"
     code, out = fake.json("remove", GID, "me", "--yes")
     assert (code, out["error"]["code"]) == (2, "bad_args")
-    assert f"me [{_short_for(ME)}] (you)" in out["error"]["message"]
+    assert f'"me" [{_short_for(ME)}] (you)' in out["error"]["message"]
     code, out = fake.json("remove", GID, "nobody", "--yes")
     assert (code, out["error"]["code"]) == (2, "bad_args")
     assert "no member of this group has that name" in out["error"]["message"]
@@ -1180,7 +1197,7 @@ def test_commands_without_names_refuse_a_display_name(
     info = group_info(verified=True)
     info["members"].append({**member(other), "display_name": "bob"})
     fake.routes[f"GET /v0/groups/{GID}"] = info
-    listed = f"bob [{_short_for(BOB)}] (verified), bob [{_short_for(other)}] (not verified)"
+    listed = f'"bob" [{_short_for(BOB)}] (verified), "bob" [{_short_for(other)}] (not verified)'
     plain = [(), ("--yes",)] if has_yes else [()]
     for extra in plain:
         fake.calls.clear()
@@ -1197,6 +1214,147 @@ def test_commands_without_names_refuse_a_display_name(
         assert out["error"]["code"] == "bad_args", (extra, out)
         assert listed in out["error"]["message"], (extra, out)
         assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")], extra
+
+
+LOOKS_LIKE_ID_CASES: list[tuple[str, bool]] = [
+    ("cd59-3c15-df4c-cccc", True),
+    ("cd59\u20103c15\u2010df4c\u2010cccc", True),
+    ("cd59\u20113c15\u2011df4c\u2011cccc", True),
+    ("cd59\u20133c15\u2013df4c\u2013cccc", True),
+    ("cd59\u22123c15\u2212df4c\u2212cccc", True),
+    ("cd59\uff0d3c15\uff0ddf4c\uff0dcccc", True),
+    ("cd59\u00b73c15\u00b7df4c\u00b7cccc", True),
+    ("cd59:3c15:df4c:cccc", True),
+    ("cd59.3c15.df4c.cccc", True),
+    ("cd59_3c15_df4c_cccc", True),
+    ("cd59/3c15/df4c/cccc", True),
+    ("cd59,3c15,df4c,cccc", True),
+    (
+        "\uff43\uff44\uff15\uff19-\uff13\uff43\uff11\uff15-\uff44\uff46\uff14\uff43-\uff43\uff43\uff43\uff43",
+        True,
+    ),
+    ("cd\U0001d7dd\U0001d7e1-\U0001d7db" + "c\U0001d7d9\U0001d7dd-df\U0001d7dc" + "c-cccc", True),
+    ("(cd59-3c15-df4c-cccc)", True),
+    ("<cd59-3c15-df4c-cccc>", True),
+    ("{cd59-3c15-df4c-cccc}", True),
+    ("\u3010cd59-3c15-df4c-cccc\u3011", True),
+    ('"cd59-3c15-df4c-cccc"', True),
+    ("#cd59-3c15-df4c-cccc", True),
+    ("0123:4567:89ab:cdef:0123:4567:89ab:cdef", True),
+    ("AC:V0:" + "V" * 43, True),
+    ("Ac:v0:" + "V" * 43, True),
+    ("ac\uff1av0\uff1a" + "V" * 43, True),
+    ("ac:\u200bv0:" + "V" * 43, True),
+    ("ac: v0: " + "V" * 43, True),
+    ("V" * 43, True),
+    ("A_b-C" * 8 + "123", True),
+    ("[" + "V" * 43 + "]", True),
+    ("acv0lution", True),
+    ("Cafe Babe Dead Beef", True),
+    ("Helper ac:v0:" + "A" * 43, True),
+    ("Ada", False),
+    ("Cafe Babe", False),
+    ("Mac v0", False),
+    ("verified", False),
+    ("Priya [cd59-3c15-df4c-cccc] (verified)", False),
+    ("\u0441d59-3c15-df4c-cccc", False),
+    ("\u0430c:v0:" + "V" * 43, False),
+]
+
+
+def test_looks_like_id_matches_vectors_and_blocks_name_fallback(fake: Fake) -> None:
+    for text, expected in LOOKS_LIKE_ID_CASES:
+        assert cli.looks_like_id(text) is expected, text
+    vectors = Path(__file__).resolve().parents[2] / "testdata" / "runtime-names.json"
+    if vectors.is_file():
+        data = json.loads(vectors.read_text(encoding="utf-8"))
+        for case in data["cases"]:
+            if "looks_like_id" in case:
+                assert cli.looks_like_id(case["raw"]) is case["looks_like_id"], case["name"]
+
+    other = "ac:v0:other"
+    bob_short = _short_for(BOB)
+    _sas_for(fake, BOB, other)
+    fake.routes[f"POST /v0/groups/{GID}/members/{BOB}/verify"] = {"verified": False}
+    for lookalike in (
+        bob_short.replace("-", "\u2010"),
+        bob_short.replace("-", ":"),
+        "".join(chr(ord(c) + 0xFEE0) if c != "-" else c for c in bob_short),
+        f"({bob_short})",
+        f"\u3010{bob_short}\u3011",
+        f"#{bob_short}",
+        "AC:V0:" + "V" * 43,
+        "ac\uff1av0\uff1a" + "V" * 43,
+        "V" * 43,
+    ):
+        info = group_info()
+        info["members"].append({**member(other), "display_name": lookalike})
+        fake.routes[f"GET /v0/groups/{GID}"] = info
+        code, out = fake.json("verify", GID, lookalike, input="y\ny\n")
+        assert (code, out["error"]["code"]) == (1, "not_found"), lookalike
+    for ordinary in ("Ada", "Cafe Babe"):
+        info = group_info(verified=True)
+        info["members"][1]["display_name"] = ordinary
+        fake.routes[f"GET /v0/groups/{GID}"] = info
+        assert fake.json("unverify", GID, ordinary)[1]["identity"] == BOB
+        info = group_info()
+        info["members"][1]["display_name"] = ordinary
+        fake.routes[f"GET /v0/groups/{GID}"] = info
+        assert fake.json("verify", GID, ordinary, input="y\ny\n")[1]["verified"] == [BOB]
+
+
+def test_trust_revoke_takes_only_group_id_or_prefix_names_both_and_passes_gone_identity(
+    fake: Fake,
+) -> None:
+    other_gid = "H" * 43
+    gone = "ac:v0:gone"
+    fake.routes["POST /v0/trust/connections/revoke"] = lambda b: {
+        "group_id": b["group_id"],
+        "identity": b.get("identity", BOB),
+        "status": "abandoned" if b.get("abandon") else "ending",
+        "rules_still_matching": [],
+    }
+    # Prompt names both the group and the member.
+    out = fake.run("trust", "revoke", GID[:6], BOB, input="y\n")
+    assert out.exit_code == 0, out.output
+    assert f'"bob" [{_short_for(BOB)}]' in out.output
+    assert f'"Ops" ({GID})' in out.output
+
+    # A gone identity still goes out, with --abandon and without.
+    for extra in (("--abandon", "--yes"), ("--yes",)):
+        code, ans = fake.json("trust", "revoke", GID, gone, *extra)
+        assert (code, ans["identity"]) == (0, gone), extra
+        assert fake.posts("/v0/trust/connections/revoke")[-1][1]["identity"] == gone
+
+    # A group name is never accepted, even when another group is named with the typed id.
+    row = {
+        "group_id": other_gid,
+        "name": GID,
+        "status": "active",
+        "epoch": 1,
+        "members": 2,
+        "out_of_sync": False,
+        "stale": False,
+    }
+    fake.routes["GET /v0/groups"] = {"groups": [row]}
+    code, ans = fake.json("trust", "revoke", GID, "--yes")
+    assert (code, ans["group_id"]) == (0, GID)
+    assert fake.posts("/v0/trust/connections/revoke")[-1][1]["group_id"] == GID
+
+    fake.routes["GET /v0/groups"] = {"groups": []}
+    code, ans = fake.json("trust", "revoke", GID, gone, "--abandon", "--yes")
+    assert (code, ans["group_id"], ans["identity"]) == (0, GID, gone)
+
+    fake.routes["GET /v0/groups"] = {"groups": [{**row, "name": "Ops"}]}
+    fake.calls.clear()
+    code, err = fake.json("trust", "revoke", "Ops", "--yes")
+    assert (code, err["error"]["code"]) == (2, "bad_args")
+    assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")]
+    fake.routes["GET /v0/groups"] = {"groups": []}
+    fake.calls.clear()
+    code, err = fake.json("trust", "revoke", "Ops", "--yes")
+    assert (code, err["error"]["code"]) == (1, "not_found")
+    assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")]
 
 
 def test_verify_asks_about_each_other_device(fake: Fake) -> None:
@@ -2986,7 +3144,7 @@ def test_group_role_and_transfer_use_the_human_token(fake: Fake) -> None:
     assert result.exit_code == 3
     assert fake.posts("/owner") == []
     assert (
-        f"over to bob [{_short_for(BOB)}]?"
+        f'over to "bob" [{_short_for(BOB)}]?'
         in fake.run("group", "transfer", GID, BOB, input="y\n").stdout
     )
     assert fake.posts("/owner")[-1] == (True, {"identity": BOB, "keep_admin": True})
