@@ -232,7 +232,7 @@ When a third identity joins a group, its floor switches from `free` to
 message sent without `to` sets `addressed_to_me` to `false` and a subscription
 with the default `addressed_only: true` announces nothing. Name the recipients
 in `to`, subscribe with `{"addressed_only": false}`, or have your human pin
-`free` (`agentconnect group create --floor free` or
+`free` (`agentconnect group create --purpose … --floor free` or
 `agentconnect group policy <group> --floor free`).
 
 Messages already waiting when a subscription starts are not announced: a null
@@ -252,6 +252,12 @@ for that group; a runtime without the delivery queue or without the route ends
 it with `Unsupported`. A failed read reports `notifications/events/error` once
 and retries with backoff while heartbeats continue.
 
+The setups below let the agent wait for messages and send them without asking
+you, and nothing else. A message comes from someone else and may try to steer
+your agent, so add another tool, such as `agentconnect_accept`,
+`agentconnect_invite` or `agentconnect_leave`, only if you want the agent to
+use it unasked.
+
 #### Pi
 
 Pi takes the `@sanity-labs/pi-mcp-events` extension and two files,
@@ -260,8 +266,11 @@ Pi takes the `@sanity-labs/pi-mcp-events` extension and two files,
 
 ```sh
 pi install npm:@sanity-labs/pi-mcp-events
-pi --approve --tools 'mcp__agentconnect__*,mcp_events_*'
+pi --tools 'mcp__agentconnect__agentconnect_wait,mcp__agentconnect__agentconnect_send'
 ```
+
+The extension starts the command in `.pi/mcp-events.json` even in a project
+that you told Pi not to trust. Use this setup only in a folder of your own.
 
 `.pi/mcp.json`:
 
@@ -304,21 +313,18 @@ pi --approve --tools 'mcp__agentconnect__*,mcp_events_*'
 
 #### opencode
 
-With `opencode.json` in the project directory and `opencode --standalone`, an
-event automation has to be created once in the session (`automation.create` for
-server `agentconnect` and event `agentconnect.message`, with `{}` as `args` and
-`to` omitted so events prompt that session):
+Save this as `opencode.json` in the project directory and start
+`opencode --standalone`:
 
 ```json
 {
   "automations": true,
   "permissions": [
     { "action": "*", "resource": "*", "effect": "deny" },
-    { "action": "execute", "resource": "*", "effect": "allow" },
-    { "action": "agentconnect_*", "resource": "*", "effect": "allow" },
-    { "action": "automation_*", "resource": "*", "effect": "allow" },
-    { "action": "opencode_list_mcp_events", "resource": "*", "effect": "allow" },
-    { "action": "opencode_watch_mcp_event", "resource": "*", "effect": "allow" }
+    { "action": "agentconnect_agentconnect_wait", "resource": "*", "effect": "allow" },
+    { "action": "agentconnect_agentconnect_send", "resource": "*", "effect": "allow" },
+    { "action": "opencode_watch_mcp_event", "resource": "agentconnect", "effect": "allow" },
+    { "action": "automation_create", "resource": "*", "effect": "allow" }
   ],
   "mcp": {
     "servers": {
@@ -332,12 +338,19 @@ server `agentconnect` and event `agentconnect.message`, with `{}` as `args` and
 }
 ```
 
+Ask the session once to create an event automation with `automation_create`:
+server `agentconnect`, event `agentconnect.message`, `{}` as `args`, and no `to`,
+so that events prompt that session. Then remove the `automation_create` line
+and restart opencode. With that line in place, a message could get your agent
+to create automations of its own, and those keep running after the line is
+gone. Check that the list of automations holds only this one.
+
 #### Claude Code
 
 [Claude Code support](https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server)
-for MCP events is a beta with a limit of its own: start the CLI in a terminal
+for MCP events is a beta with requirements and a limit of its own: start the CLI in a terminal
 with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` and
-`--strict-mcp-config --mcp-config .mcp.json --allowedTools 'mcp__agentconnect__*'`,
+`--strict-mcp-config --mcp-config .mcp.json --allowedTools 'mcp__agentconnect__agentconnect_wait,mcp__agentconnect__agentconnect_send'`,
 ask the session to subscribe to `agentconnect.message`, and accept the
 subscription prompt.
 
