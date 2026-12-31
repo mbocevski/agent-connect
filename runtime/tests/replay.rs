@@ -66,3 +66,28 @@ fn only_the_new_and_changed_cases_are_written_and_named() {
 fn a_file_laid_out_another_way_is_refused() {
     rewrite("{\"cases\": [{\"name\":\"one\",\"n\":1}]}\n", &OUTPUTS, run);
 }
+
+#[test]
+fn check_and_rewrite_refuse_a_missing_answer_and_skip_absent_pairs() {
+    let empty_check = std::panic::catch_unwind(|| {
+        replay::check("runtime-names.json", &["cleaned"], |_| json!({}));
+    });
+    assert!(empty_check.is_err(), "check must reject a vanished output");
+
+    let recorded = file(&[r#"{"name":"one","n":1,"twice":2}"#]);
+    let empty_rewrite = std::panic::catch_unwind(|| {
+        rewrite(&recorded, &["twice", "optional"], |_| json!({}));
+    });
+    assert!(
+        empty_rewrite.is_err(),
+        "rewrite must reject a vanished output"
+    );
+
+    // An output absent from both the case and the answer is skipped.
+    let kept = rewrite(
+        &recorded,
+        &["twice", "optional"],
+        |c| json!({"twice": c["n"].as_i64().unwrap() * 2}),
+    );
+    assert_eq!(kept.text, recorded);
+}

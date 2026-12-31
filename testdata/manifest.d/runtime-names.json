@@ -1,0 +1,5 @@
+{
+  "description": "Cleaning member display names (runtime::names::clean, SPEC 10.5): control, format and separator characters (ESC, U+202E, U+200B, U+2028, NBSP), NFC composition, combining-mark bounds (3, 4, 5), whitespace-only inputs, length bounds (79, 80, 81), identities, fingerprint hex bounds (31, 32, 33), short-id hex bounds (15, 16, 17), 'verified Helper', Cyrillic U+0421, emoji presentation selectors and private-use characters. Replayed and written by runtime/tests/names_vectors.rs (TESTING.md).",
+  "suites": ["rust"],
+  "written_by": "runtime/tests/names_vectors.rs"
+}

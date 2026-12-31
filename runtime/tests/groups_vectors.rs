@@ -5,6 +5,9 @@
 //! `agent_cards`, and what forgetting a group's data deletes and keeps, as
 //! stored (ADR-011: one database for both runtimes).
 
+#[path = "common/replay.rs"]
+mod replay;
+
 use std::path::{Path, PathBuf};
 
 use agentconnect_core::encoding::{b64, b64_decode};
@@ -16,17 +19,20 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::membership::{self, NewGroup};
 use agentconnect_runtime::store::schema::{
-    ADMISSIONS_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER,
+    ADMISSIONS_MARKER, MEMBER_NAMES_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER,
 };
 use agentconnect_runtime::store::{GroupRow, MemberRow, Store, groups, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const FILE: &str = "runtime-groups.json";
+
 /// Written when the recorded file is opened, since the recording.
-const NEW_KEYS: [&str; 4] = [
+const NEW_KEYS: [&str; 5] = [
     OWNER_CHECKS_MARKER.0,
     OWNER_STATES_MARKER.0,
     ADMISSIONS_MARKER.0,
+    MEMBER_NAMES_MARKER.0,
     "schema/admissions_own",
 ];
 
@@ -81,7 +87,7 @@ fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
 }
 
 fn vectors() -> Value {
-    let text = std::fs::read_to_string(testdata("runtime-groups.json")).unwrap();
+    let text = std::fs::read_to_string(testdata(FILE)).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
@@ -337,27 +343,33 @@ fn a_groups_records_are_written_as_the_python_writes_them() {
             Ok(())
         })
         .unwrap();
-    let steps = v["steps"].as_array().unwrap();
-    assert!(steps.len() > 300);
-    for (i, step) in steps.iter().enumerate() {
+    assert!(v["steps"].as_array().unwrap().len() > 300);
+    let mut idx = 0usize;
+    replay::check(FILE, &["result", "tables"], |step| {
+        let i = idx;
+        idx += 1;
         let op = step["op"].as_str().unwrap();
+        let mut out = serde_json::Map::new();
         match store.transaction(|tx| run(tx, op, &step["args"])) {
             Ok(got) => {
                 assert!(
                     step.get("error").is_none(),
                     "step {i}: {step}: answered {got}"
                 );
-                assert_eq!(got, step["result"], "step {i}: {op} {}", step["args"]);
+                out.insert("result".into(), got);
             }
             Err(e) => assert!(step.get("error").is_some(), "step {i}: {step}: {e}"),
         }
         if let Some(want) = step.get("tables").and_then(Value::as_object) {
             let have = store.transaction(|tx| Ok(tables(tx))).unwrap();
-            for (table, rows) in want {
-                assert_eq!(&have[table], rows, "step {i}: {table} after {op}");
+            let mut subset = serde_json::Map::new();
+            for table in want.keys() {
+                subset.insert(table.clone(), have[table].clone());
             }
+            out.insert("tables".into(), Value::Object(subset));
         }
-    }
+        Value::Object(out)
+    });
 }
 
 #[test]
