@@ -1,0 +1,1 @@
+- Commands that take a group or a member refuse an empty value.
