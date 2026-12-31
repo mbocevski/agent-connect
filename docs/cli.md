@@ -479,7 +479,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | no | The member: identity, fingerprint or display name. |
+| `MEMBER` | no | The member: identity, fingerprint, short id or display name. |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -520,7 +520,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | yes | The member: identity, fingerprint or display name. |
+| `MEMBER` | yes | The member: identity, fingerprint, short id or display name. |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -591,7 +591,7 @@ Uses the **human token**: a person makes this decision.
 Take back a removal that `agentconnect removals` lists, so that the member stays and may let this device back into the group again.
 
 ```text
-agentconnect withdraw-removal [OPTIONS] GROUP IDENTITY
+agentconnect withdraw-removal [OPTIONS] GROUP MEMBER
 ```
 
 Uses the **human token**: a person makes this decision.
@@ -599,7 +599,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `IDENTITY` | yes |  |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -713,7 +713,7 @@ agentconnect events [OPTIONS]
 Remove a member from a group (owner or admin), or with --instance only some of its instances, such as a dead replica (also of your own identity).
 
 ```text
-agentconnect remove [OPTIONS] GROUP IDENTITY
+agentconnect remove [OPTIONS] GROUP MEMBER
 ```
 
 Uses the **human token**: a person makes this decision.
@@ -721,7 +721,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `IDENTITY` | yes |  |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -985,7 +985,7 @@ Uses the **human token**: a person makes this decision.
 Make a member an admin or a plain member (owner only; a commit). The owner's role changes with `group transfer`.
 
 ```text
-agentconnect group role [OPTIONS] GROUP IDENTITY ROLE
+agentconnect group role [OPTIONS] GROUP MEMBER ROLE
 ```
 
 Uses the **human token**: a person makes this decision.
@@ -993,7 +993,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `IDENTITY` | yes |  |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 | `ROLE` | yes | admin or member. |
 
 | Option | Type | Default | Description |
@@ -1006,7 +1006,7 @@ Uses the **human token**: a person makes this decision.
 Hand ownership of a group over to another member (owner only; a commit). You stay an admin unless --no-keep-admin. The owner's last instance must do this before it can leave.
 
 ```text
-agentconnect group transfer [OPTIONS] GROUP IDENTITY
+agentconnect group transfer [OPTIONS] GROUP MEMBER
 ```
 
 Uses the **human token**: a person makes this decision.
@@ -1014,7 +1014,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `IDENTITY` | yes |  |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -1098,8 +1098,8 @@ Uses the **human token**: a person makes this decision.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--new` | text | required | The admin to make the owner. |
-| `--old` | text | none | The owner to replace (checked, if given). |
+| `--new` | text | required | The admin to make the owner: identity, fingerprint or short id (a display name is refused). |
+| `--old` | text | none | The owner to replace (checked, if given): identity, fingerprint or short id (a display name is refused). |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
@@ -1384,8 +1384,8 @@ Uses the **human token**: a person makes this decision.
 
 | Argument | Required | Description |
 |---|---|---|
-| `GROUP` | no | The group (not with --introduced-by). |
-| `MEMBER` | no | The member, if the group has more than one. |
+| `GROUP` | no | The group id or its prefix (at least 8 characters; not a group name, not with --introduced-by). |
+| `MEMBER` | no | The member, if the group has more than one: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -1727,12 +1727,21 @@ Uses the **human token**: a person makes this decision.
 
 <!-- generated:cli:end -->
 
-`GROUP` is a group id, a unique prefix of one, or an exact name. Ids are
-base64url and can start with `-`. Every command that takes a group, invite
-or request id positionally reads such a token as the id, as long as it isn't
-exactly the name of one of the command's options; so does `send` for a
+`GROUP` is a group id, a unique prefix of one, or (except in `trust revoke`,
+which takes only an id or an id prefix of at least 8 characters) an exact name.
+Ids are base64url and can start with `-`. Every command that takes a group,
+invite or request id positionally reads such a token as the id, as long as it
+isn't exactly the name of one of the command's options; so does `send` for a
 text that starts with `-`. A `--` still ends the options
 (`agentconnect verify --json -- -abc…`).
+
+`MEMBER` is a member's identity (`ac:v0:…`), fingerprint, or 16-digit short id
+(`cd59-3c15-df4c-cccc`, the first half of the fingerprint), bare or in `[…]`
+as the lists print it. `verify` and `unverify` also accept a unique display
+name when the text has none of those forms; the other commands (`remove`,
+`group transfer`, `group role`, `group succession vote`, `trust revoke` and
+`withdraw-removal`) refuse a display name and list any matching members as
+`"Name" [short id]` with their verified state.
 
 A request the daemon answers with `503 busy` is sent again: the daemon
 gives that answer only before it reads or handles a request (its connection
