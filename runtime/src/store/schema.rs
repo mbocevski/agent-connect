@@ -53,6 +53,10 @@ pub const OWNER_STATES_MARKER: (&str, &str) = ("schema/stored_owner_states", "pe
 /// marker.
 pub const ADMISSIONS_MARKER: (&str, &str) = ("schema/admissions", "per_instance");
 
+/// The one-time cleaning of stored member names and removal of orphaned
+/// `agent_cards`: its kv marker.
+pub const MEMBER_NAMES_MARKER: (&str, &str) = ("schema/member_names", "cleaned");
+
 /// The indexes made after the migrations: their columns may have just been
 /// added.
 const INDEXES: [&str; 14] = [
@@ -182,6 +186,7 @@ fn prepare_in(tx: &mut dyn Tx) -> Result<(), StorageError> {
     drop_vouches_once(tx)?;
     mark_owner_states_once(tx)?;
     admit_once(tx)?;
+    clean_member_names_once(tx)?;
     let event_columns = columns(tx, "adapter_events")?;
     if !event_columns.iter().any(|c| c == "group_id") {
         run(tx, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
@@ -344,6 +349,40 @@ fn admit_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
     }
     super::admissions::from_identities(tx)?;
     kv_set(tx, ADMISSIONS_MARKER.0, ADMISSIONS_MARKER.1)
+}
+
+fn clean_member_names_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    if kv_get(tx, MEMBER_NAMES_MARKER.0)?.as_deref() == Some(MEMBER_NAMES_MARKER.1) {
+        return Ok(());
+    }
+    let rows = tx.query(
+        "SELECT group_id, identity, display_name FROM members WHERE display_name IS NOT NULL",
+        &[],
+    )?;
+    for r in rows {
+        let (group_id, identity, raw) = (
+            super::text(&r[0], "members.group_id")?,
+            super::text(&r[1], "members.identity")?,
+            super::text(&r[2], "members.display_name")?,
+        );
+        let cleaned = crate::names::clean(&raw);
+        if cleaned.as_deref() != Some(raw.as_str()) {
+            tx.execute(
+                "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
+                &[
+                    cleaned.map_or(SqlValue::Null, SqlValue::Text),
+                    SqlValue::Text(group_id),
+                    SqlValue::Text(identity),
+                ],
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM agent_cards WHERE NOT EXISTS (SELECT 1 FROM members m \
+         WHERE m.group_id = agent_cards.group_id AND m.identity = agent_cards.identity)",
+        &[],
+    )?;
+    kv_set(tx, MEMBER_NAMES_MARKER.0, MEMBER_NAMES_MARKER.1)
 }
 
 /// SPEC §11.8: reset every verified flag once, in one transaction with its

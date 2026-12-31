@@ -55,21 +55,31 @@ pub fn check(file: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Value)
         );
     }
     let vectors: Value = serde_json::from_str(&text).unwrap();
-    for case in vectors["cases"].as_array().unwrap() {
-        let name = case["name"].as_str().expect("a case has a name");
+    let items = vectors
+        .get("cases")
+        .or_else(|| vectors.get("steps"))
+        .and_then(Value::as_array)
+        .unwrap();
+    for (idx, case) in items.iter().enumerate() {
+        let fallback = format!("{idx}:{}", case["op"].as_str().unwrap_or("?"));
+        let name = case["name"].as_str().unwrap_or(&fallback);
         let answer = run(case);
         if case.get(DIFFERS).is_some() {
             assert!(
-                outputs.iter().any(|key| answer[key] != case[key]),
+                outputs.iter().any(|key| answer.get(*key) != case.get(*key)),
                 "{name}: marked {DIFFERS}, and it doesn't: remove the mark"
             );
             continue;
         }
-        for key in outputs {
-            let expected = case.get(key).unwrap_or_else(|| {
+        let applicable: Vec<&&str> = outputs
+            .iter()
+            .filter(|key| answer.as_object().is_none_or(|o| o.contains_key(**key)))
+            .collect();
+        for key in applicable {
+            let expected = case.get(*key).unwrap_or_else(|| {
                 panic!("{name}: no {key}: write it with AC_REGENERATE_VECTORS=1 (TESTING.md)")
             });
-            assert_eq!(&answer[key], expected, "{name}: {key}");
+            assert_eq!(&answer[*key], expected, "{name}: {key}");
         }
     }
 }
@@ -80,29 +90,37 @@ pub fn check(file: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Value)
 /// case with a known difference ([`DIFFERS`]).
 pub fn rewrite(text: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Value) -> Rewritten {
     let (mut new, mut changed) = (Vec::new(), Vec::new());
-    let (mut written, mut cases) = (String::new(), 0);
+    let (mut written, mut cases) = (String::new(), 0usize);
     let mut inside = false;
     for line in text.split_inclusive('\n') {
         let body = line.trim_end();
         if !inside || body.starts_with(']') {
-            inside = body == "\"cases\": [";
+            inside = matches!(body, "\"cases\": [" | "\"steps\": [");
             written.push_str(line);
             continue;
         }
+        let idx = cases;
         cases += 1;
         let body = body.strip_suffix(',').unwrap_or(body);
         let case: Value = serde_json::from_str(body).expect("a case to a line");
-        let name = case["name"].as_str().expect("a case has a name").to_owned();
+        let name = case["name"].as_str().map_or_else(
+            || format!("{idx}:{}", case["op"].as_str().unwrap_or("?")),
+            str::to_owned,
+        );
         let answer = run(&case);
+        let applicable: Vec<&&str> = outputs
+            .iter()
+            .filter(|key| answer.as_object().is_none_or(|o| o.contains_key(**key)))
+            .collect();
         if case.get(DIFFERS).is_some()
-            || outputs
+            || applicable
                 .iter()
-                .all(|key| case.get(key) == Some(&answer[key]))
+                .all(|key| case.get(**key) == answer.get(**key))
         {
             written.push_str(line);
             continue;
         }
-        if outputs.iter().any(|key| case.get(key).is_none()) {
+        if applicable.iter().any(|key| case.get(**key).is_none()) {
             new.push(name);
         } else {
             changed.push(name);
@@ -110,23 +128,25 @@ pub fn rewrite(text: &str, outputs: &[&str], mut run: impl FnMut(&Value) -> Valu
         let Json::Object(mut members) = pyjson::loads(body.as_bytes(), DEPTH).unwrap() else {
             panic!("a case is an object");
         };
-        for key in outputs {
-            let value = Json::from(&answer[key]);
-            match members.iter_mut().find(|(k, _)| k == key) {
-                Some((_, kept)) if Value::from(&*kept) == answer[key] => {}
+        for key in applicable {
+            let value = Json::from(&answer[*key]);
+            match members.iter_mut().find(|(k, _)| k == *key) {
+                Some((_, kept)) if Value::from(&*kept) == answer[*key] => {}
                 Some((_, kept)) => *kept = value,
-                None => members.push(((*key).to_owned(), value)),
+                None => members.push(((**key).to_owned(), value)),
             }
         }
         compact(&Json::Object(members), &mut written);
         written.push_str(&line[body.len()..]);
     }
     let all: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(
-        cases,
-        all["cases"].as_array().unwrap().len(),
-        "a case to a line"
-    );
+    let total = all
+        .get("cases")
+        .or_else(|| all.get("steps"))
+        .and_then(Value::as_array)
+        .unwrap()
+        .len();
+    assert_eq!(cases, total, "a case to a line");
     Rewritten {
         text: written,
         new,

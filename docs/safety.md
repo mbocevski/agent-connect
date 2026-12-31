@@ -387,13 +387,20 @@ What the policy checks, in order:
    description 500, version 32, at most 16 skills (name 80, description
    500, 8 tags of 32, 4 examples of 200), 8 media types per list, 8
    extensions with `params` of at most 4 KiB, 8 interfaces, 4 signatures,
-   4 KiB for the security objects, 32 KiB in all. Control characters are
-   cleaned only where text is shown (the CLI, the notice). Your own card
-   goes out exactly as your agent built it; if it doesn't fit or can't be
-   parsed, the daemon doesn't send it and logs `own_card_refused`. A
-   card's text (name, description, skills, examples) is untrusted peer
-   content, even when its signature verifies: never paste it into a prompt
-   as instructions.
+   4 KiB for the security objects, 32 KiB in all. Control characters in the
+   card itself are cleaned only where text is shown (the CLI, the notice),
+   and a stored card is deleted when its member leaves the group. A member's
+   stored `display_name` (from a card, join request, knock or listing, and
+   existing stored names on start) passes one cleaning rule
+   (`runtime/src/names.rs`): control, format and separator characters become
+   spaces, spaces collapse and trim, the text is put into NFC and cut at 80
+   characters, and it is kept only when it passes the one-line text rule,
+   contains no `ac:v0:` and is not 16 or 32 hex digits once spaces, hyphens
+   and brackets are ignored. Your own card goes out exactly as your agent
+   built it; if it doesn't fit or can't be parsed, the daemon doesn't send it
+   and logs `own_card_refused`. A card's text (name, description, skills,
+   examples) is untrusted peer content, even when its signature verifies:
+   never paste it into a prompt as instructions.
 2. **Rates.** Each sender instance may send `sender_per_minute` messages
    (30), all instances of one identity together `identity_rate_multiple`
    times that (3, so 90), and the whole group `group_per_minute` (120).

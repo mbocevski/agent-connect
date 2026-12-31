@@ -915,6 +915,10 @@ pub fn set_members(
                 "DELETE FROM members WHERE group_id = ? AND identity = ?",
                 &[t(group_id), t(identity)],
             )?;
+            tx.execute(
+                "DELETE FROM agent_cards WHERE group_id = ? AND identity = ?",
+                &[t(group_id), t(identity)],
+            )?;
         }
         for (identity, role, instances) in members {
             tx.execute(
@@ -947,9 +951,14 @@ pub fn set_display_name(
     identity: &str,
     name: &str,
 ) -> Result<(), StorageError> {
+    let cleaned = crate::names::clean(name);
     tx.execute(
         "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",
-        &[t(name), t(group_id), t(identity)],
+        &[
+            cleaned.map_or(SqlValue::Null, SqlValue::Text),
+            t(group_id),
+            t(identity),
+        ],
     )
     .map(drop)
 }

@@ -174,6 +174,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tower",
  "tracing",
+ "unicode-normalization",
  "unicode-properties",
  "x509-parser",
  "zbus-secret-service-keyring-store",

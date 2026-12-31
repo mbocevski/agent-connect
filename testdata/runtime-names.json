@@ -1,0 +1,40 @@
+{
+"about": "Cleaning member display names (runtime::names::clean, SPEC 10.5): control, format and separator characters become spaces, collapse, trim, NFC, cut at 80 scalar values, then one-line text; none if empty, containing ac:v0:, or 16 or 32 hex digits once spaces, hyphens and brackets are ignored.",
+"cases": [
+{"name":"plain","raw":"Helper, Priya's reviewer","cleaned":"Helper, Priya's reviewer"},
+{"name":"esc_only","raw":"\u001b","cleaned":null},
+{"name":"esc_inside","raw":"Scout\u001b[2Jbot","cleaned":"Scout [2Jbot"},
+{"name":"bidi_rlo","raw":"‮Helper‬","cleaned":"Helper"},
+{"name":"bidi_between_words","raw":"left‮right","cleaned":"left right"},
+{"name":"zwsp_only","raw":"​","cleaned":null},
+{"name":"zwsp_inside","raw":"Hel​per","cleaned":"Hel per"},
+{"name":"line_separator","raw":"Line 1 Line 2","cleaned":"Line 1 Line 2"},
+{"name":"paragraph_and_nbsp","raw":"  First  \tSecond  ","cleaned":"First Second"},
+{"name":"nfc_composed","raw":"Zoë","cleaned":"Zoë"},
+{"name":"combining_3","raw":"b̀́̂","cleaned":"b̀́̂"},
+{"name":"combining_4","raw":"b̀́̂̃","cleaned":"b̀́̂̃"},
+{"name":"combining_5","raw":"b̀́̂̃̄","cleaned":null},
+{"name":"leading_mark","raw":"́Helper","cleaned":null},
+{"name":"empty","raw":"","cleaned":null},
+{"name":"only_spaces","raw":"   \t\n    ","cleaned":null},
+{"name":"len_79","raw":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cleaned":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+{"name":"len_80","raw":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cleaned":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+{"name":"len_81","raw":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cleaned":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+{"name":"cut_trims_trailing_space","raw":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b","cleaned":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+{"name":"identity","raw":"ac:v0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","cleaned":null},
+{"name":"identity_embedded","raw":"Helper ac:v0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","cleaned":null},
+{"name":"fingerprint_31","raw":"0123 4567 89ab cdef 0123 4567 89ab cde","cleaned":"0123 4567 89ab cdef 0123 4567 89ab cde"},
+{"name":"fingerprint_32","raw":"0123 4567 89ab cdef 0123 4567 89ab cdef","cleaned":null},
+{"name":"fingerprint_32_brackets","raw":"[0123-4567-89AB-CDEF-0123-4567-89AB-CDEF]","cleaned":null},
+{"name":"fingerprint_33","raw":"0123 4567 89ab cdef 0123 4567 89ab cdef0","cleaned":"0123 4567 89ab cdef 0123 4567 89ab cdef0"},
+{"name":"short_id_15","raw":"cd59-3c15-df4c-ccc","cleaned":"cd59-3c15-df4c-ccc"},
+{"name":"short_id_16","raw":"cd59-3c15-df4c-cccc","cleaned":null},
+{"name":"short_id_16_spaces","raw":"cd59 3c15 df4c cccc","cleaned":null},
+{"name":"short_id_16_brackets","raw":"[cd59-3c15-df4c-cccc]","cleaned":null},
+{"name":"short_id_17","raw":"cd59-3c15-df4c-cccc0","cleaned":"cd59-3c15-df4c-cccc0"},
+{"name":"verified_word_kept","raw":"verified Helper","cleaned":"verified Helper"},
+{"name":"cyrillic_es_kept","raw":"Сoder","cleaned":"Сoder"},
+{"name":"emoji_vs16_kept","raw":"Helper ❤️","cleaned":"Helper ❤️"},
+{"name":"private_use_rejected","raw":"Helper ","cleaned":null}
+]
+}

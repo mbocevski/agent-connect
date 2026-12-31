@@ -18,7 +18,8 @@ use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError, Tx,
 };
 use agentconnect_runtime::store::schema::{
-    self, ADMISSIONS_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA, SCHEMA_VERSION,
+    self, ADMISSIONS_MARKER, MEMBER_NAMES_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA,
+    SCHEMA_VERSION,
 };
 use agentconnect_runtime::store::{admissions, kv, members, sas};
 use serde_json::{Value, json};
@@ -34,10 +35,11 @@ const ADDED: [&str; 5] = [
 ];
 
 /// And the `kv` keys they write into every file.
-const NEW_KEYS: [&str; 4] = [
+const NEW_KEYS: [&str; 5] = [
     OWNER_CHECKS_MARKER.0,
     OWNER_STATES_MARKER.0,
     ADMISSIONS_MARKER.0,
+    MEMBER_NAMES_MARKER.0,
     "schema/admissions_own",
 ];
 
@@ -818,4 +820,47 @@ fn a_version_7_file_gains_the_knockers_table_on_open() {
         Vec::<Vec<Value>>::new()
     );
     assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
+fn stored_member_names_and_stale_cards_are_cleaned_once_on_open() {
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    db.transaction(|tx| {
+        tx.execute("DELETE FROM kv WHERE key = 'schema/member_names'", &[])?;
+        for (id, name) in [
+            ("ac:v0:a", "\u{202e}  Helper\x1b  ".to_owned()),
+            ("ac:v0:b", "   ".to_owned()),
+            ("ac:v0:c", "ac:v0:other".to_owned()),
+            ("ac:v0:d", "x".repeat(81)),
+        ] {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, display_name) VALUES ('g', ?, ?)",
+                &[SqlValue::Text(id.into()), SqlValue::Text(name)],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO agent_cards (group_id, identity, card) VALUES \
+             ('g', 'ac:v0:a', '{}'), ('g', 'ac:v0:gone', '{}')",
+            &[],
+        )
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(
+        query(
+            &db,
+            "SELECT identity, display_name FROM members ORDER BY identity"
+        ),
+        vec![
+            vec![json!("ac:v0:a"), json!("Helper")],
+            vec![json!("ac:v0:b"), Value::Null],
+            vec![json!("ac:v0:c"), Value::Null],
+            vec![json!("ac:v0:d"), json!("x".repeat(80))],
+        ]
+    );
+    assert_eq!(
+        query(&db, "SELECT identity FROM agent_cards ORDER BY identity"),
+        vec![vec![json!("ac:v0:a")]]
+    );
 }

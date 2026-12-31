@@ -108,6 +108,7 @@ pub mod limits;
 pub mod listing;
 pub mod log;
 pub mod make;
+pub mod names;
 #[cfg(feature = "sqlite")]
 pub mod node;
 pub mod notify;

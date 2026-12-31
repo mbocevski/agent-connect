@@ -3427,6 +3427,15 @@ and no more: its name, description and skills are untrusted content
 - A card with a signature that fails against a pinned key MUST NOT be used.
 - A signature with no pinned key proves nothing beyond the sender's MLS
   authentication.
+- When an endpoint stores a member's display name (from a JoinRequest, knock,
+  listing or Agent Card), it cleans the name without altering the stored
+  card's signed bytes: control, format and separator characters become ASCII
+  spaces, runs of spaces collapse and trim, the text is normalized to NFC and
+  truncated to 80 scalar values, and the result is kept only if it passes the
+  one-line text rule (§13.1.2), contains no `ac:v0:`, and does not consist of
+  16 or 32 hex digits once spaces, hyphens and square brackets are ignored;
+  otherwise the member has no display name. A stored Agent Card is deleted
+  when the member leaves the group.
 
 A listing (§13.1) is self-certifying. Its JWS is checked against the key its
 `kid` names, which proves only authorship. This is not a key a peer
