@@ -303,7 +303,9 @@ class Session:
         try:
             return await backend.waiting(after, group, addressed_only)
         except OwnerGoneError as e:
-            if not e.sent:  # nothing listens there any more
+            # Nothing listens there any more. A slow connect (a timeout) leaves
+            # the shared client and its calls alone.
+            if not e.sent and isinstance(e.__cause__, httpx.ConnectError):
                 await self._recover(backend)
             raise ToolError("not_running", "the runtime isn't answering", 503) from None
 

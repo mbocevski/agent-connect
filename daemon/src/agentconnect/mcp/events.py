@@ -248,12 +248,19 @@ class Events:
     async def _probe(self) -> None:
         """The first read: unfiltered, without ``after``. Its only job is to
         tell a missing route or queue from an unknown group."""
-        try:
-            await self.session.waiting(None, None, False)
-        except ToolError as e:
-            if e.status == NOT_FOUND or (e.status == NO_DELIVERIES and e.code == "no_deliveries"):
-                raise _unsupported() from None
-            raise _internal() from None
+        for last in (False, False, True):
+            try:
+                await self.session.waiting(None, None, False)
+                return
+            except ToolError as e:
+                if e.status == NOT_FOUND or (
+                    e.status == NO_DELIVERIES and e.code == "no_deliveries"
+                ):
+                    raise _unsupported() from None
+                # The owner may have just changed: a dead connection, then no
+                # listener, then the new owner.
+                if last or e.code != "not_running":
+                    raise _internal() from None
 
     async def _read(
         self,

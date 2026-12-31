@@ -460,6 +460,22 @@ async def test_a_lost_owner_is_reattached_or_reported(owned: Path) -> None:
     await s.close()
 
 
+async def test_a_waiting_read_reconnects_when_nothing_listens(owned: Path) -> None:
+    """An events read keeps a new owner after the old one went away."""
+    owner = Owner()
+    s = session_for(owned, owner)
+    await s.open()
+    backend = s.backend
+    owner.fail = [httpx.ConnectError]
+    with pytest.raises(ToolError) as e:
+        await s.waiting(None, None, False)
+    assert (e.value.code, e.value.status) == ("not_running", 503)
+    assert s.backend is not None
+    assert s.backend is not backend
+    assert (await s.waiting(None, None, False))["from"] == 0
+    await s.close()
+
+
 #: Every call that may change something, with its arguments: none is safe to
 #: repeat once it may have been sent.
 EFFECTS: dict[str, Callable[[Session], Awaitable[Any]]] = {
@@ -2169,6 +2185,30 @@ async def test_events_stream_outage_reports_once_and_recovers(owned: Path) -> No
         await client.close()
 
 
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadError])
+async def test_events_stream_subscribes_when_the_owner_fails_once(
+    owned: Path, failure: type[Exception]
+) -> None:
+    """A dead connection or a dropped read before the first stream: the probe
+    tries again and the subscription starts."""
+    owner = Owner()
+    client = EventsClient(owned, owner)
+    try:
+        owner.fail = [failure]
+        client.stream(identity=1, cursor=None)
+        await client.until(
+            lambda: (
+                bool(client.notes("notifications/events/active", 1))
+                or any(m.get("id") == 1 for m in client.messages)
+            )
+        )
+        active = await client.active(1)
+        assert active["cursor"] == "m0"
+        assert not [m for m in client.messages if m.get("id") == 1]
+    finally:
+        await client.close()
+
+
 async def test_events_stream_terminates_on_revoked_group_and_lost_queue(owned: Path) -> None:
     owner = Owner()
     client = EventsClient(owned, owner)
@@ -2259,11 +2299,16 @@ async def test_events_reads_have_a_timeout_below_the_heartbeat_floor(owned: Path
     assert other_read > 4.0
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ReadError, httpx.ConnectTimeout],
+    ids=["read", "connect-timeout"],
+)
 async def test_an_events_read_that_loses_its_connection_leaves_a_send_alone(
-    owned: Path,
+    owned: Path, failure: type[httpx.TransportError]
 ) -> None:
     """A lost events read says not_running, but doesn't close the shared
-    client an agent call is in flight on."""
+    client an agent call is in flight on (also when a connect timed out)."""
     owner = Owner()
     send_started = asyncio.Event()
     release_send = asyncio.Event()
@@ -2290,7 +2335,7 @@ async def test_an_events_read_that_loses_its_connection_leaves_a_send_alone(
                 )
             if path == "/v0/deliveries/waiting" and drop_waiting[0]:
                 drop_waiting[0] = False
-                raise httpx.ReadError("the read lost its connection", request=request)
+                raise failure("the read lost its connection", request=request)
             answer = owner.handle(request)
             answer.request = request
             return answer
