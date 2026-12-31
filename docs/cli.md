@@ -599,7 +599,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | yes | The member: identity, fingerprint, short id or display name. |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -721,7 +721,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | yes | The member: identity, fingerprint, short id or display name. |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -993,7 +993,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | yes | The member: identity, fingerprint, short id or display name. |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 | `ROLE` | yes | admin or member. |
 
 | Option | Type | Default | Description |
@@ -1014,7 +1014,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | yes |  |
-| `MEMBER` | yes | The member: identity, fingerprint, short id or display name. |
+| `MEMBER` | yes | The member: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -1098,8 +1098,8 @@ Uses the **human token**: a person makes this decision.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--new` | text | required | The admin to make the owner: identity, fingerprint, short id or display name. |
-| `--old` | text | none | The owner to replace (checked, if given): identity, fingerprint, short id or display name. |
+| `--new` | text | required | The admin to make the owner: identity, fingerprint or short id (a display name is refused). |
+| `--old` | text | none | The owner to replace (checked, if given): identity, fingerprint or short id (a display name is refused). |
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
@@ -1385,7 +1385,7 @@ Uses the **human token**: a person makes this decision.
 | Argument | Required | Description |
 |---|---|---|
 | `GROUP` | no | The group (not with --introduced-by). |
-| `MEMBER` | no | The member, if the group has more than one: identity, fingerprint, short id or display name. |
+| `MEMBER` | no | The member, if the group has more than one: identity, fingerprint or short id (a display name is refused). |
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -1734,10 +1734,13 @@ exactly the name of one of the command's options; so does `send` for a
 text that starts with `-`. A `--` still ends the options
 (`agentconnect verify --json -- -abc…`).
 
-`MEMBER` is a member's identity (`ac:v0:…`), fingerprint, 16-digit short id
-(`cd59-3c15-df4c-cccc`, the first half of the fingerprint) or display name:
-identity is matched first, then fingerprint or short id, and a display name
-only when the text has neither form and one member has that name.
+`MEMBER` is a member's identity (`ac:v0:…`), fingerprint, or 16-digit short id
+(`cd59-3c15-df4c-cccc`, the first half of the fingerprint), bare or in `[…]`
+as the lists print it. `verify` and `unverify` also accept a unique display
+name when the text has none of those forms; the other commands (`remove`,
+`group transfer`, `group role`, `group succession vote`, `trust revoke` and
+`withdraw-removal`) refuse a display name and list any matching members as
+`Name [short id]` with their verified state.
 
 A request the daemon answers with `503 busy` is sent again: the daemon
 gives that answer only before it reads or handles a request (its connection

@@ -175,8 +175,10 @@ ConfigOpt = Annotated[
 ]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Machine-readable output.")]
 YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Don't ask for confirmation.")]
-MEMBER_HELP = "The member: identity, fingerprint, short id or display name."
-MemberArg = Annotated[str, typer.Argument(help=MEMBER_HELP)]
+MEMBER_NAME_HELP = "The member: identity, fingerprint, short id or display name."
+MEMBER_ID_HELP = "The member: identity, fingerprint or short id (a display name is refused)."
+NameMemberArg = Annotated[str, typer.Argument(help=MEMBER_NAME_HELP)]
+MemberArg = Annotated[str, typer.Argument(help=MEMBER_ID_HELP)]
 
 WAIT_POLL_SECS = 1.0
 FOLLOW_POLL_SECS = 1.0
@@ -823,15 +825,16 @@ def group_succession_vote(  # noqa: PLR0913, PLR0917
         str,
         typer.Option(
             "--new",
-            help="The admin to make the owner: identity, fingerprint, short id or display name.",
+            help="The admin to make the owner: identity, fingerprint or short id (a display "
+            "name is refused).",
         ),
     ],
     old: Annotated[
         str | None,
         typer.Option(
             "--old",
-            help="The owner to replace (checked, if given): identity, fingerprint, short id or "
-            "display name.",
+            help="The owner to replace (checked, if given): identity, fingerprint or short id "
+            "(a display name is refused).",
         ),
     ] = None,
     yes: YesOpt = False,
@@ -839,7 +842,6 @@ def group_succession_vote(  # noqa: PLR0913, PLR0917
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
-        _require_yes(as_json, yes, "cast a succession vote")
         api = connect(config, human=True)
         gid, path = _succession_path(api, group)
         members = api.request("GET", f"/v0/groups/{gid}")["members"]
@@ -854,6 +856,7 @@ def group_succession_vote(  # noqa: PLR0913, PLR0917
                 else str(_pick_member(members, old)["identity"])
             )
         )
+        _require_yes(as_json, yes, "cast a succession vote")
         _say(f"Vote to make {_member_label(chosen)} the owner? {VOTE_NOTICE}", as_json=as_json)
         if not _confirm("Cast the vote?", yes=yes, as_json=as_json):
             raise CliError("declined", "no vote cast", EXIT_REFUSED)
@@ -952,12 +955,12 @@ def group_transfer(  # noqa: PLR0913, PLR0917
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
-        _require_yes(as_json, yes, "transfer ownership")
         api = connect(config, human=True)
         gid = resolve_group(api, group)
         info = api.request("GET", f"/v0/groups/{gid}")
         chosen = _pick_member(info["members"], member)
         identity = str(chosen["identity"])
+        _require_yes(as_json, yes, "transfer ownership")
         _say(f"Hand {clean(info['name'])} over to {_member_label(chosen)}?", as_json=as_json)
         _say(
             "The new owner decides roles and the policy from then on; only it can hand the "
@@ -1885,6 +1888,8 @@ InstanceOpt = Annotated[
 
 
 _HEX_CHARS = frozenset("0123456789abcdef")
+_SHORT_HEX_LEN = 16
+_FP_HEX_LEN = 32
 
 
 def _is_hex(text: str, length: int) -> bool:
@@ -1896,7 +1901,7 @@ def _fingerprint_hex(member: Mapping[str, Any]) -> str:
     if not isinstance(raw, str):
         return ""
     flat = re.sub(r"[\s\-]", "", raw).lower()
-    return flat if _is_hex(flat, 32) else ""
+    return flat if _is_hex(flat, _FP_HEX_LEN) else ""
 
 
 def _short_id(member: Mapping[str, Any]) -> str:
@@ -1914,32 +1919,85 @@ def _member_label(member: Mapping[str, Any]) -> str:
     return f"[{short}]"
 
 
+def _member_state(member: Mapping[str, Any]) -> str:
+    if member.get("self"):
+        return "you"
+    return "verified" if member.get("verified") else "not verified"
+
+
+def _id_hex(ref: str) -> str | None:
+    """The hex digits of `ref` as a bare or bracketed fingerprint or short id,
+    or `None` when it has no such form."""
+    stripped = ref.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1].strip()
+    flat = re.sub(r"[\s\-]", "", stripped).lower()
+    return flat if _is_hex(flat, _SHORT_HEX_LEN) or _is_hex(flat, _FP_HEX_LEN) else None
+
+
+def _has_id_form(ref: str) -> bool:
+    stripped = ref.strip()
+    unbracketed = re.sub(r"[\s\-\[\]]", "", stripped).lower()
+    return (
+        "ac:v0:" in stripped
+        or _is_hex(unbracketed, _SHORT_HEX_LEN)
+        or _is_hex(unbracketed, _FP_HEX_LEN)
+    )
+
+
+def _match_ids(members: Sequence[Mapping[str, Any]], ref: str) -> list[dict[str, Any]]:
+    stripped = ref.strip()
+    if "ac:v0:" in stripped:
+        return [dict(m) for m in members if m["identity"] == stripped]
+    flat = _id_hex(ref)
+    if flat is None:
+        return []
+    if len(flat) == _FP_HEX_LEN:
+        return [dict(m) for m in members if _fingerprint_hex(m) == flat]
+    return [dict(m) for m in members if (fp := _fingerprint_hex(m)) and fp[:_SHORT_HEX_LEN] == flat]
+
+
+def _named_members(members: Sequence[Mapping[str, Any]], ref: str) -> list[dict[str, Any]]:
+    return [dict(m) for m in members if m.get("display_name") and ref == m["display_name"]]
+
+
+def _refuse_name(ref: str, members: Sequence[Mapping[str, Any]]) -> CliError:
+    found = _named_members(members, ref)
+    if found:
+        listed = ", ".join(f"{_member_label(m)} ({_member_state(m)})" for m in found)
+        detail = f"members with that name: {listed}"
+    else:
+        detail = "no member of this group has that name"
+    msg = (
+        f"{ref!r} is a display name, not an identity, fingerprint or short id; "
+        f"pass an identity, fingerprint or short id ({detail})"
+    )
+    return CliError("bad_args", msg, EXIT_USAGE)
+
+
 def _pick_member(
-    members: Sequence[Mapping[str, Any]], ref: str | None, *, other_only: bool = False
+    members: Sequence[Mapping[str, Any]],
+    ref: str | None,
+    *,
+    other_only: bool = False,
+    names: bool = False,
 ) -> dict[str, Any]:
-    """A member by identity, then fingerprint or short id, or by a unique
-    display name when ``ref`` has neither form."""
+    """A member by identity, fingerprint or short id, and, only when `names`
+    is set, by a unique display name too."""
     if ref is None:
         if len(members) == 1:
             return dict(members[0])
-        names = ", ".join(_member_label(m) for m in members)
-        msg = f"name the member to compare codes with, one at a time: {names}"
+        listed = ", ".join(_member_label(m) for m in members)
+        msg = f"name the member to compare codes with, one at a time: {listed}"
         raise CliError("needs_member", msg, EXIT_USAGE)
-    stripped = ref.strip()
-    squeezed = re.sub(r"[\s\-]", "", stripped).lower()
-    unbracketed = re.sub(r"[\s\-\[\]]", "", stripped).lower()
-    if "ac:v0:" in stripped:
-        found = [m for m in members if m["identity"] == stripped]
-    elif _is_hex(squeezed, 32):
-        found = [m for m in members if _fingerprint_hex(m) == squeezed]
-    elif _is_hex(squeezed, 16):
-        found = [m for m in members if (fp := _fingerprint_hex(m)) and fp[:16] == squeezed]
-    elif _is_hex(unbracketed, 16) or _is_hex(unbracketed, 32):
-        found = []
+    if _has_id_form(ref):
+        found = _match_ids(members, ref)
+    elif names:
+        found = _named_members(members, ref)
     else:
-        found = [m for m in members if m.get("display_name") and ref == m["display_name"]]
+        raise _refuse_name(ref, members)
     if len(found) == 1:
-        return dict(found[0])
+        return found[0]
     if not found:
         what = "another member of this group" if other_only else "a member of this group"
         raise CliError("not_found", f"{ref!r} is not {what}", EXIT_FAILED)
@@ -1950,20 +2008,21 @@ def _pick_member(
     raise CliError("ambiguous", msg, EXIT_USAGE)
 
 
-def _resolve_member(
+def _resolve_member(  # noqa: PLR0913
     api: ApiClient,
     gid: str,
     ref: str,
     *,
     other_only: bool = False,
     allow_gone_identity: bool = False,
+    names: bool = False,
 ) -> str:
     if allow_gone_identity and ref.strip().startswith("ac:v0:"):
         return ref.strip()
     members = api.request("GET", f"/v0/groups/{gid}")["members"]
     if other_only:
         members = [m for m in members if not m["self"]]
-    return str(_pick_member(members, ref, other_only=other_only)["identity"])
+    return str(_pick_member(members, ref, other_only=other_only, names=names)["identity"])
 
 
 def _start_run(
@@ -2056,7 +2115,7 @@ def _aborted(
 )
 def verify(
     group: str,
-    member: Annotated[str | None, typer.Argument(help=MEMBER_HELP)] = None,
+    member: Annotated[str | None, typer.Argument(help=MEMBER_NAME_HELP)] = None,
     instance: InstanceOpt = None,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
@@ -2071,7 +2130,7 @@ def verify(
             raise CliError("not_active", "this group is no longer active", EXIT_FAILED)
         if not others:
             raise CliError("no_members", "no other members yet; nothing to verify", EXIT_FAILED)
-        peer = _pick_member(others, member, other_only=True)
+        peer = _pick_member(others, member, other_only=True, names=True)
         name = clean(peer["display_name"] or peer["identity"])
         run = _start_run(api, gid, peer, instance, as_json)
         _say(
@@ -2302,7 +2361,7 @@ def _ask_own(info: dict[str, Any], device: dict[str, Any], as_json: bool) -> Non
 )
 def unverify(
     group: str,
-    member: MemberArg,
+    member: NameMemberArg,
     instance: Annotated[
         str | None,
         typer.Option(
@@ -2322,6 +2381,7 @@ def unverify(
             member,
             other_only=instance is None,
             allow_gone_identity=instance is not None,
+            names=True,
         )
         body: dict[str, Any] = {"verified": False}
         if instance is not None:
@@ -2768,7 +2828,6 @@ def withdraw_removal(  # noqa: PLR0913, PLR0917
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
-        _require_yes(as_json, yes, "take the removal back")
         api = connect(config, human=True)
         gid = resolve_group(api, group)
         members = api.request("GET", f"/v0/groups/{gid}")["members"]
@@ -2780,6 +2839,7 @@ def withdraw_removal(  # noqa: PLR0913, PLR0917
                 raise
             identity = member.strip()
             who = clean(identity)
+        _require_yes(as_json, yes, "take the removal back")
         if not _confirm(f"Keep {who} in the group?", yes=yes, as_json=as_json):
             raise CliError("declined", "the removal goes on", EXIT_REFUSED)
         body = {"identity": identity} | ({} if mailbox is None else {"mailbox_id": mailbox})
@@ -3128,12 +3188,12 @@ def remove(  # noqa: PLR0913, PLR0917
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
-        _require_yes(as_json, yes, "remove")
         api = connect(config, human=True)
         gid = resolve_group(api, group)
         info = api.request("GET", f"/v0/groups/{gid}")
         chosen = _pick_member(info["members"], member)
         identity = str(chosen["identity"])
+        _require_yes(as_json, yes, "remove")
         if instance is None and chosen["self"]:
             msg = "that is your own identity: name its other instances with --instance, or leave"
             raise CliError("bad_request", msg, EXIT_USAGE)
@@ -3910,8 +3970,8 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
     member: Annotated[
         str | None,
         typer.Argument(
-            help="The member, if the group has more than one: identity, fingerprint, short id "
-            "or display name."
+            help="The member, if the group has more than one: identity, fingerprint or short "
+            "id (a display name is refused)."
         ),
     ] = None,
     all_instances: Annotated[
@@ -3951,8 +4011,8 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             return
         if group is None:
             raise CliError("bad_args", "name the group, or use --introduced-by", EXIT_USAGE)
-        _require_yes(as_json, yes, "revoke a connection")
-        _warn_revoke(all_instances=all_instances, abandon=abandon, as_json=as_json)
+        if abandon and all_instances:
+            raise CliError("bad_request", "--abandon or --all-instances, not both", EXIT_USAGE)
         api = connect(config, human=True)
         gid = resolve_group(api, group)
         body: dict[str, Any] = {"group_id": gid}
@@ -3960,6 +4020,8 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             body["identity"] = _resolve_member(
                 api, gid, member, other_only=True, allow_gone_identity=not abandon
             )
+        _require_yes(as_json, yes, "revoke a connection")
+        _warn_revoke(all_instances=all_instances, abandon=abandon, as_json=as_json)
         if not _confirm("End this connection?", yes=yes, as_json=as_json):
             raise CliError("declined", "nothing changed", EXIT_REFUSED)
         if all_instances:

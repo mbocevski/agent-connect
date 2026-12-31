@@ -995,6 +995,7 @@ def test_verify_picks_by_identity_fingerprint_and_short_id_before_names(fake: Fa
         (bob_fp, bob_fp),
         (bob_short, bob_short),
         (f"[{bob_short}]", f"[{bob_short}]"),
+        (f"[[{bob_short}]]", f"[[{bob_short}]]"),
     ):
         # Absent target: a name with that form never matches.
         absent = group_info(members=1)
@@ -1007,6 +1008,12 @@ def test_verify_picks_by_identity_fingerprint_and_short_id_before_names(fake: Fa
         # Present target: identity, fingerprint and short id win over names.
         present = group_info()
         present["members"].append({**member(other), "display_name": claimed})
+        fake.routes[f"GET /v0/groups/{GID}"] = present
+        code, out = fake.json("verify", GID, ref, input="y\ny\n")
+        assert (code, out.get("verified")) == (0, [BOB]), ref
+    # Bracketed ids, as the lists print them, work like bare ones.
+    for ref in (f"[{bob_short}]", f"[{bob_fp}]"):
+        present = group_info()
         fake.routes[f"GET /v0/groups/{GID}"] = present
         code, out = fake.json("verify", GID, ref, input="y\ny\n")
         assert (code, out.get("verified")) == (0, [BOB]), ref
@@ -1037,7 +1044,7 @@ def test_verify_remove_and_transfer_show_the_short_id(fake: Fake) -> None:
     }
     out = fake.run("remove", GID, _short_for(BOB), input="y\n").stdout
     assert f"Remove bob [{bob_short}]" in out
-    out = fake.run("remove", GID, "bob", "--instance", "1" * 16, input="y\n").stdout
+    out = fake.run("remove", GID, f"[{bob_short}]", "--instance", "1" * 16, input="y\n").stdout
     assert f"Remove instance(s) {'1' * 16} of bob [{bob_short}]" in out
 
     fake.routes[f"POST /v0/groups/{GID}/owner"] = {"status": "committing"}
@@ -1084,7 +1091,7 @@ def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
     present = group_info(verified=True)
     present["members"].append({**member(other, verified=True), "display_name": BOB})
     fake.routes[f"GET /v0/groups/{GID}"] = present
-    for ref in (BOB, bob_fp, bob_short, "bob"):
+    for ref in (BOB, bob_fp, bob_short, f"[{bob_short}]", f"[{bob_fp}]"):
         assert fake.json("unverify", GID, ref)[1]["identity"] == BOB
         assert fake.json("remove", GID, ref, "--yes")[1]["identity"] == BOB
         assert fake.json("group", "transfer", GID, ref, "--yes")[1]["identity"] == BOB
@@ -1093,6 +1100,13 @@ def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
         assert fake.json("withdraw-removal", GID, ref, "--yes")[1]["identity"] == BOB
         assert fake.json("group", "succession", "vote", GID, "--new", ref, "--yes")[0] == 0
         assert fake.posts("/succession/vote")[-1][1]["new_owner"] == BOB
+    code, _ = fake.json(
+        "group", "succession", "vote", GID, "--new", BOB, "--old", f"[{_short_for(ME)}]", "--yes"
+    )
+    assert code == 0
+    assert fake.posts("/succession/vote")[-1][1]["old_owner"] == ME
+    # A display name selects only where it always did: verify and unverify.
+    assert fake.json("unverify", GID, "bob")[1]["identity"] == BOB
 
     absent = group_info(members=1)
     absent["members"].append({**member(other, verified=True), "display_name": bob_short})
@@ -1113,8 +1127,9 @@ def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
     twins["members"][1]["display_name"] = "Helper"
     twins["members"].append({**member(other, verified=True), "display_name": "Helper"})
     fake.routes[f"GET /v0/groups/{GID}"] = twins
+    code, out = fake.json("unverify", GID, "Helper")
+    assert (code, out["error"]["code"]) == (2, "ambiguous")
     for args in (
-        ("unverify", GID, "Helper"),
         ("remove", GID, "Helper", "--yes"),
         ("group", "transfer", GID, "Helper", "--yes"),
         ("group", "role", GID, "Helper", "admin"),
@@ -1123,7 +1138,65 @@ def test_other_member_commands_match_in_the_same_order(fake: Fake) -> None:
         ("group", "succession", "vote", GID, "--new", "Helper", "--yes"),
     ):
         code, out = fake.json(*args)
-        assert (code, out["error"]["code"]) == (2, "ambiguous"), args
+        assert (code, out["error"]["code"]) == (2, "bad_args"), args
+        assert "Helper [" in out["error"]["message"], args
+    twins["members"][0]["display_name"] = "me"
+    code, out = fake.json("remove", GID, "me", "--yes")
+    assert (code, out["error"]["code"]) == (2, "bad_args")
+    assert f"me [{_short_for(ME)}] (you)" in out["error"]["message"]
+    code, out = fake.json("remove", GID, "nobody", "--yes")
+    assert (code, out["error"]["code"]) == (2, "bad_args")
+    assert "no member of this group has that name" in out["error"]["message"]
+
+
+NO_NAME_COMMANDS: list[tuple[str, tuple[str, ...], bool]] = [
+    ("remove", ("remove", GID, "bob"), True),
+    ("group transfer", ("group", "transfer", GID, "bob"), True),
+    ("group role", ("group", "role", GID, "bob", "admin"), False),
+    (
+        "group succession vote --new",
+        ("group", "succession", "vote", GID, "--new", "bob"),
+        True,
+    ),
+    (
+        "group succession vote --old",
+        ("group", "succession", "vote", GID, "--new", BOB, "--old", "bob"),
+        True,
+    ),
+    ("trust revoke", ("trust", "revoke", GID, "bob"), True),
+    ("withdraw-removal", ("withdraw-removal", GID, "bob"), True),
+]
+
+
+@pytest.mark.parametrize(
+    ("args", "has_yes"),
+    [(a, y) for _, a, y in NO_NAME_COMMANDS],
+    ids=[n for n, _, _ in NO_NAME_COMMANDS],
+)
+def test_commands_without_names_refuse_a_display_name(
+    fake: Fake, args: tuple[str, ...], has_yes: bool
+) -> None:
+    other = "ac:v0:other"
+    info = group_info(verified=True)
+    info["members"].append({**member(other), "display_name": "bob"})
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    listed = f"bob [{_short_for(BOB)}] (verified), bob [{_short_for(other)}] (not verified)"
+    plain = [(), ("--yes",)] if has_yes else [()]
+    for extra in plain:
+        fake.calls.clear()
+        result = fake.run(*args, *extra)
+        assert result.exit_code == 2, (extra, result.output)
+        assert result.stdout == "", (extra, result.stdout)
+        assert listed in result.output, (extra, result.output)
+        assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")], extra
+    as_json = [("--json",), ("--json", "--yes")] if has_yes else [("--json",)]
+    for extra in as_json:
+        fake.calls.clear()
+        code, out = fake.json(*args, *extra)
+        assert code == 2, (extra, out)
+        assert out["error"]["code"] == "bad_args", (extra, out)
+        assert listed in out["error"]["message"], (extra, out)
+        assert not [k for _, k, _ in fake.calls if not k.startswith("GET ")], extra
 
 
 def test_verify_asks_about_each_other_device(fake: Fake) -> None:
