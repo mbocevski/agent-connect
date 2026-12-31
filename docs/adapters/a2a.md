@@ -400,8 +400,18 @@ and rate limits apply to them.
   event's `metadata.remote_task_id` reports it.
 - Each event's `metadata` also says who answered: `sender`, `sender_name`,
   `sender_verified`, `scope`, `msg_id` and `untrusted: true`.
-- Tasks are namespaced by group: each group has its own task store, and a
-  `contextId` other than the group id (or empty) is refused.
+- Tasks are namespaced by group: each group has its own task store, shared by
+  its `/g/<group_id>/` and `/g/<group_id>/m/<identity>/` paths. The path
+  decides the group. When the client sends no `contextId`, answers and task
+  events carry the group id. A client-chosen `contextId` (`[A-Za-z0-9._:-]`,
+  1 to 128 characters) is kept locally for that group (up to 256 per group,
+  forgetting the oldest idle one first and keeping any id whose task has not
+  ended; lost on restart, after which an unknown id is new) and returned on
+  the client's answers, events, `GetTask`, `ListTasks` and push
+  notifications, while the group message still carries the group id and the
+  client's id is never logged. An id used with one group, or another group's
+  id, is refused at any other group's path, and a follow-up whose `contextId`
+  differs from its task's is refused.
 - `GetTask`, `CancelTask`, `SubscribeToTask` and the
   push-notification config methods work on the facade's tasks. A push URL
   must be `http` or `https` to a literal loopback address (`127.0.0.0/8` or
@@ -572,6 +582,7 @@ can't see the prefix. Known differences from a plain A2A server:
 - The card is served under each facade path, not at the server root.
 - Only the JSON-RPC binding is served (no HTTP+JSON or gRPC).
 - `GetExtendedAgentCard` isn't supported.
-- A `contextId` other than the group's is refused.
+- A `contextId` used with one group (or another group's id) is refused on
+  another group's path, and the peer's agent sees the group id as `contextId`.
 - The facade's task ids differ from the peer agent's (`remote_task_id`).
 - The `messageId` the peer's agent sees is derived from the sender and the `msg_id` (`ac-...`), not the client's.

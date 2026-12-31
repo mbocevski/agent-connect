@@ -482,6 +482,16 @@ class A2AAdapter:
     def group_info(self, group_id: str) -> GroupView | None:
         return self._groups.get(group_id)
 
+    def has_group(self, group_id: str) -> bool:
+        if group_id in self._groups or group_id in self._peers:
+            return True
+        if self._store is None:
+            return False
+        try:
+            return self._store.has_group(group_id)
+        except RuntimeError:
+            return False
+
     def peers(self, group_id: str) -> set[str]:
         return set(self._peers.get(group_id, set()))
 
@@ -924,6 +934,8 @@ class A2AAdapter:
     def _forget(self, group_id: str, *, left: bool) -> None:
         for table in (self._groups, self._cards, self._peers):
             table.pop(group_id, None)
+        if self.facade is not None:
+            self.facade.forget_group(group_id)
         self._context.forget(group_id)
         self._open.drop(group_id, freed=left)
 

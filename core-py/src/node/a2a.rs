@@ -54,6 +54,20 @@ impl A2AStore {
         on_node(py, &self.node, |node| Ok(node.now_secs()))
     }
 
+    /// Whether `group_id` is one of the agent's groups on this node.
+    fn has_group(&self, py: Python<'_>, group_id: &str) -> PyResult<bool> {
+        let node = self
+            .node
+            .upgrade()
+            .ok_or_else(|| PyRuntimeError::new_err("the node is stopped"))?;
+        let caller = agentconnect_runtime::node::api::Caller::Agent;
+        match py.detach(|| node.stream_group(&caller, group_id)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.status == 404 => Ok(false),
+            Err(e) => Err(PyRuntimeError::new_err(e.message)),
+        }
+    }
+
     /// Keep `entry` (JSON text), made of `sender`'s message `msg_id`, as
     /// `group_id`'s context, which keeps its newest `cap`. `False`, keeping
     /// nothing, once that message may no longer reach the agent.

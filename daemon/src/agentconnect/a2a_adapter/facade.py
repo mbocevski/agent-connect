@@ -16,8 +16,11 @@ instead, a connection is accepted only from an admitted user, checked by
 the kernel's account of its peer before anything is read; the token and
 ``Origin`` rules still apply.
 
-Tasks are namespaced by group: each group has its own task store, and a
-message's ``contextId`` must be the group (or empty). The facade's task ids
+Tasks are namespaced by group: each group has its own task store. An empty
+``contextId`` defaults to the group's id; a client-chosen ``contextId``
+(``[A-Za-z0-9._:-]{1,128}``) is kept locally for that group and refused at
+any other group's path, while the wire message to the group always carries
+the group's id. The facade's task ids
 are its own; the peer's ``taskId`` is kept end to end behind them (follow-ups
 on an ``input-required`` task carry it) and is reported in each event's
 ``metadata.remote_task_id``. ``GetTask``, ``CancelTask``, ``SubscribeToTask``
@@ -33,7 +36,7 @@ import ipaddress
 import logging
 import re
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,6 +85,9 @@ if TYPE_CHECKING:
     from agentconnect.adapter import Delivery
 
 LOG = log.get("a2a.facade")
+CONTEXT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+MAX_CONTEXTS = 256  # client contextIds kept per group; live tasks are never evicted
+MAX_TASK_CONTEXTS = 4096
 CARD_PATH = "/.well-known/agent-card.json"
 MAX_TO = 50
 MAX_GROUPS = 256  # facade apps kept; the oldest is dropped beyond this
@@ -102,11 +108,12 @@ class Bound:
 
 
 class _GroupContext(SimpleRequestContextBuilder):
-    """``contextId`` is the group: an empty one becomes the group, another
-    one is refused (tasks never cross groups)."""
+    """The path decides the group: an empty ``contextId`` becomes the group,
+    and a client-chosen one is kept for this group and refused on any other."""
 
-    def __init__(self, group_id: str) -> None:
+    def __init__(self, facade: Facade, group_id: str) -> None:
         super().__init__()
+        self._facade = facade
         self._group_id = group_id
 
     @override
@@ -118,11 +125,10 @@ class _GroupContext(SimpleRequestContextBuilder):
         context_id: str | None = None,
         task: Task | None = None,
     ) -> RequestContext:
-        if context_id not in (None, "", self._group_id):
-            raise InvalidParamsError(message="contextId must be this group's id")
+        chosen = self._facade.claim_context(self._group_id, context_id)
         if params is not None:
-            params.message.context_id = self._group_id
-        return await super().build(context, params, task_id, self._group_id, task)
+            params.message.context_id = chosen
+        return await super().build(context, params, task_id, chosen, task)
 
 
 def _to_list(raw: Any) -> list[str] | None:
@@ -158,12 +164,32 @@ class BridgeExecutor(AgentExecutor):
             return self._member
         return to[0] if len(to) == 1 and to[0] != "*" else None
 
+    def _ctx(self, context: RequestContext) -> str:
+        return context.context_id or self._facade.task_contexts.get(
+            context.task_id or "", self._group_id
+        )
+
     @override
-    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:  # noqa: PLR0912
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         msg = context.message
         task_id = context.task_id or ""
         if msg is None or not task_id:
             return
+        ctx_id = self._ctx(context)
+        self._facade.begin_turn(self._group_id, task_id, ctx_id)
+        try:
+            await self._execute_turn(context, event_queue, msg, task_id, ctx_id)
+        finally:
+            self._facade.end_turn(self._group_id, ctx_id)
+
+    async def _execute_turn(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+        msg: Message,
+        task_id: str,
+        ctx_id: str,
+    ) -> None:
         bound = self._facade.bound.get(task_id)
         body = convert.to_json(msg)
         body["contextId"] = self._group_id
@@ -207,7 +233,7 @@ class BridgeExecutor(AgentExecutor):
                     if d.kind == "a2a.message" and not task_mode:
                         reply = convert.parse_message(d.body)
                         reply.role = Role.ROLE_AGENT
-                        reply.context_id = self._group_id
+                        reply.context_id = ctx_id
                         reply.ClearField("task_id")
                         self._facade.tag(reply, d, "")
                         await event_queue.enqueue_event(reply)
@@ -266,6 +292,7 @@ class BridgeExecutor(AgentExecutor):
         self, context: RequestContext, queue: EventQueue, d: Delivery, bound: Bound | None
     ) -> tuple[bool, Bound | None]:
         task_id = context.task_id or ""
+        ctx_id = self._ctx(context)
         if d.kind == "a2a.task_status":
             event = convert.parse_status(d.body)
             if event is None:
@@ -274,7 +301,11 @@ class BridgeExecutor(AgentExecutor):
                 bound = Bound(d.sender.identity, event.task_id, d.sender.instance_id)
                 self._facade.bound[task_id] = bound
             remote = event.task_id
-            event.task_id, event.context_id = task_id, self._group_id
+            event.task_id, event.context_id = task_id, ctx_id
+            if event.status.HasField("message"):
+                event.status.message.context_id = ctx_id
+                if event.status.message.task_id:
+                    event.status.message.task_id = task_id
             self._facade.tag(event, d, remote)
             await queue.enqueue_event(event)
             state = event.status.state
@@ -284,7 +315,7 @@ class BridgeExecutor(AgentExecutor):
             if art is None:
                 return False, bound
             remote = art.task_id
-            art.task_id, art.context_id = task_id, self._group_id
+            art.task_id, art.context_id = task_id, ctx_id
             self._facade.tag(art, d, remote)
             await queue.enqueue_event(art)
             return False, bound
@@ -292,11 +323,11 @@ class BridgeExecutor(AgentExecutor):
             # A plain reply inside task mode completes the task with it.
             reply = convert.parse_message(d.body)
             reply.role = Role.ROLE_AGENT
-            reply.context_id = self._group_id
+            reply.context_id = ctx_id
             reply.task_id = task_id
             event = TaskStatusUpdateEvent(
                 task_id=task_id,
-                context_id=self._group_id,
+                context_id=ctx_id,
                 status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=reply),
             )
             self._facade.tag(event, d, "")
@@ -309,7 +340,7 @@ class BridgeExecutor(AgentExecutor):
             return
         task = new_task(
             context.task_id or "",
-            self._group_id,
+            self._ctx(context),
             TaskState.TASK_STATE_SUBMITTED,
             history=[context.message],
         )
@@ -318,10 +349,11 @@ class BridgeExecutor(AgentExecutor):
     async def _status(
         self, queue: EventQueue, context: RequestContext, state: TaskState, text: str
     ) -> None:
+        ctx_id = self._ctx(context)
         event = TaskStatusUpdateEvent(
             task_id=context.task_id or "",
-            context_id=self._group_id,
-            status=TaskStatus(state=state, message=convert.agent_text(text, self._group_id)),
+            context_id=ctx_id,
+            status=TaskStatus(state=state, message=convert.agent_text(text, ctx_id)),
         )
         await queue.enqueue_event(event)
 
@@ -348,10 +380,41 @@ class BridgeExecutor(AgentExecutor):
                 LOG.info("a2a_cancel_not_sent", error=type(e).__name__)
         event = TaskStatusUpdateEvent(
             task_id=task_id,
-            context_id=self._group_id,
+            context_id=self._ctx(context),
             status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
         )
         await event_queue.enqueue_event(event)
+
+
+class _GroupTasks(InMemoryTaskStore):
+    """Task store tracking which client contexts hold a non-terminal task."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open_by_task: dict[str, str] = {}
+        self.open_by_context: dict[str, set[str]] = {}
+
+    def _drop(self, task_id: str) -> None:
+        prev = self.open_by_task.pop(task_id, None)
+        if prev is not None:
+            ids = self.open_by_context.get(prev)
+            if ids is not None:
+                ids.discard(task_id)
+                if not ids:
+                    del self.open_by_context[prev]
+
+    @override
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        await super().save(task, context)
+        self._drop(task.id)
+        if task.status.state not in convert.TERMINAL and task.context_id:
+            self.open_by_task[task.id] = task.context_id
+            self.open_by_context.setdefault(task.context_id, set()).add(task.id)
+
+    @override
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        await super().delete(task_id, context)
+        self._drop(task_id)
 
 
 class _GroupApps:
@@ -359,15 +422,23 @@ class _GroupApps:
     path and its member paths."""
 
     def __init__(self, http: httpx.AsyncClient) -> None:
-        self.tasks = InMemoryTaskStore()
+        self.tasks = _GroupTasks()
         self.push = InMemoryPushNotificationConfigStore()
         self.sender = _PushSender(http, self.push, push_url_validator=loopback_push_url)
         self.apps: dict[str | None, Any] = {}
         self.handlers: list[DefaultRequestHandler] = []
+        self.contexts: OrderedDict[str, None] = OrderedDict()
+        self.running: Counter[str] = Counter()
+
+    def is_live(self, context_id: str) -> bool:
+        return self.running.get(context_id, 0) > 0 or bool(
+            self.tasks.open_by_context.get(context_id)
+        )
 
 
-# a2a-sdk logs a failed push with its URL, query secrets included, and a
-# traceback; the facade logs its own event instead (_PushSender).
+# a2a-sdk logs card contents, request errors (with contextId) and push URLs
+# below ERROR; keep its loggers silent so client contextIds never reach logs.
+logging.getLogger("a2a").setLevel(logging.ERROR)
 logging.getLogger("a2a.server.tasks.base_push_notification_sender").setLevel(logging.CRITICAL)
 
 
@@ -437,6 +508,8 @@ class Facade:
             LoopbackServer(self, port) if path is None else UnixServer(self, path, self._admit, gid)
         )
         self._groups: dict[str, _GroupApps] = {}
+        self.context_groups: dict[str, str] = {}
+        self.task_contexts: OrderedDict[str, str] = OrderedDict()
         # Push notifications go to the push URL itself: never through an
         # environment proxy, never on to where a redirect points (SR-30).
         self._http = httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False)
@@ -587,14 +660,73 @@ class Facade:
         purpose = info.purpose if info is not None else ""
         return cards.facade_card(url, name, purpose, cards.composite_skills(known, names))
 
-    # -- ASGI --------------------------------------------------------------
+    # -- client contexts ---------------------------------------------------
 
-    def _app(self, group_id: str, member: str | None) -> Any:
+    def _group_apps(self, group_id: str) -> _GroupApps:
         group = self._groups.get(group_id)
         if group is None:
             if len(self._groups) >= MAX_GROUPS:
-                self._groups.pop(next(iter(self._groups)))
+                oldest_id = next(iter(self._groups))
+                self.forget_group(oldest_id)
             group = self._groups[group_id] = _GroupApps(self._http)
+        return group
+
+    def forget_group(self, group_id: str) -> None:
+        group = self._groups.pop(group_id, None)
+        if group is None:
+            return
+        for cid in group.contexts:
+            if self.context_groups.get(cid) == group_id:
+                del self.context_groups[cid]
+
+    def claim_context(self, group_id: str, context_id: str | None) -> str:
+        if context_id is None or context_id in ("", group_id):
+            return group_id
+        if not CONTEXT_ID.fullmatch(context_id):
+            raise InvalidParamsError(message="invalid contextId")
+        owner = self.context_groups.get(context_id)
+        if (owner is not None and owner != group_id) or (
+            context_id != group_id
+            and (context_id in self._groups or self.adapter.has_group(context_id))
+        ):
+            raise InvalidParamsError(message="contextId belongs to another group")
+        group = self._group_apps(group_id)
+        if context_id in group.contexts:
+            group.contexts.move_to_end(context_id)
+            return context_id
+        while len(group.contexts) >= MAX_CONTEXTS:
+            idle = next((old for old in group.contexts if not group.is_live(old)), None)
+            if idle is None:
+                raise InvalidParamsError(message="too many active contexts in this group")
+            del group.contexts[idle]
+            if self.context_groups.get(idle) == group_id:
+                del self.context_groups[idle]
+        group.contexts[context_id] = None
+        self.context_groups[context_id] = group_id
+        return context_id
+
+    def begin_turn(self, group_id: str, task_id: str, context_id: str) -> None:
+        group = self._group_apps(group_id)
+        group.running[context_id] += 1
+        self.task_contexts[task_id] = context_id
+        self.task_contexts.move_to_end(task_id)
+        while len(self.task_contexts) > MAX_TASK_CONTEXTS:
+            self.task_contexts.popitem(last=False)
+
+    def end_turn(self, group_id: str, context_id: str) -> None:
+        group = self._groups.get(group_id)
+        if group is None:
+            return
+        left = group.running.get(context_id, 0) - 1
+        if left <= 0:
+            group.running.pop(context_id, None)
+        else:
+            group.running[context_id] = left
+
+    # -- ASGI --------------------------------------------------------------
+
+    def _app(self, group_id: str, member: str | None) -> Any:
+        group = self._group_apps(group_id)
         app = group.apps.get(member)
         if app is not None:
             return app
@@ -605,7 +737,7 @@ class Facade:
             push_config_store=group.push,
             push_sender=group.sender,
             push_url_validator=loopback_push_url,
-            request_context_builder=_GroupContext(group_id),
+            request_context_builder=_GroupContext(self, group_id),
         )
         group.handlers.append(handler)
 
