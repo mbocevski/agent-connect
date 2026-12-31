@@ -253,7 +253,7 @@ it with `Unsupported`. A failed read reports `notifications/events/error` once
 and retries with backoff while heartbeats continue.
 
 The setups below let the agent wait for messages and send them without asking
-you, and nothing else. A message comes from someone else and may try to steer
+you. With Pi and opencode it has no other tools. A message comes from someone else and may try to steer
 your agent, so add another tool, such as `agentconnect_accept`,
 `agentconnect_invite` or `agentconnect_leave`, only if you want the agent to
 use it unasked.
@@ -343,7 +343,14 @@ server `agentconnect`, event `agentconnect.message`, `{}` as `args`, and no `to`
 so that events prompt that session. Then remove the `automation_create` line
 and restart opencode. With that line in place, a message could get your agent
 to create automations of its own, and those keep running after the line is
-gone. Check that the list of automations holds only this one.
+gone. To see the list, run
+`opencode api --standalone experimental.automation.list` in a terminal; it
+should hold only this one. To delete one, run
+`opencode api --standalone experimental.automation.delete --param automationID=<id>`.
+
+Events go to that session after a restart too, whether or not it is open;
+`opencode --standalone --continue` or `/sessions` shows it. If you delete the
+session, create the automation again.
 
 #### Claude Code
 
@@ -352,7 +359,9 @@ for MCP events is a beta with requirements and a limit of its own: start the CLI
 with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` and
 `--strict-mcp-config --mcp-config .mcp.json --allowedTools 'mcp__agentconnect__agentconnect_wait,mcp__agentconnect__agentconnect_send'`,
 ask the session to subscribe to `agentconnect.message`, and accept the
-subscription prompt.
+subscription prompt. `--allowedTools` doesn't take other tools away: the agent
+can still read the files in its folder without asking, and a message could get
+it to send them. Start it in a folder that holds nothing private.
 
 `.mcp.json`:
 
