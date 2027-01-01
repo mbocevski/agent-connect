@@ -133,6 +133,12 @@ pub trait Making {
     ///
     /// The store's failure.
     fn reset_loop_guard(&self) -> Result<(), Failure>;
+    /// A received `control.pause` records the sender's pause claim.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn pause_group(&self, by: &str, reason: &str) -> Result<(), Failure>;
     /// The message triggers this instance's agent.
     ///
     /// # Errors
@@ -329,6 +335,12 @@ pub fn make<M: Making + ?Sized>(
     }
     if HUMAN_ONLY_KINDS.contains(&raw_kind) {
         m.reset_loop_guard()?;
+    }
+    if raw_kind == "control.pause"
+        && let Some(reason) = body.get("reason").and_then(Value::as_str)
+    {
+        let by = if identity == m.me() { "self" } else { identity };
+        m.pause_group(by, reason)?;
     }
     if decision.verdict == Verdict::Deliver {
         m.triggered(hop, msg_id, identity)?;

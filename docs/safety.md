@@ -526,7 +526,8 @@ holder ([groups.md](groups.md#floor-control)), which narrows who can start a
 reply chain, but the loop guard still counts every agent turn. A
 moderator and a holder that answer each other are paused at
 `max_agent_turns` like any two agents, and a grant neither triggers anyone
-nor resets the count: only a human's `control.resume` does.
+nor resets the count: only a person does, with `agentconnect group resume
+<group>`.
 
 What floor control can't do:
 

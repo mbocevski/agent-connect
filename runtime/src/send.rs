@@ -1582,6 +1582,15 @@ pub trait QueueHost {
     /// The store's.
     fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop>;
 
+    /// Record a non-internal `control.pause` queued in `group_id`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn pause_group(&self, _group_id: &str, _reason: &str, _now: i64) -> Result<(), Stop> {
+        Ok(())
+    }
+
     /// Wake the outbox: a row was queued.
     fn wake_outbox(&self);
 }
@@ -1747,6 +1756,12 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     host.wake_outbox();
     if HUMAN_ONLY_KINDS.contains(&m.kind.as_str()) {
         host.reset_loop_guard(&group.group_id)?;
+    }
+    if m.kind == "control.pause"
+        && !m.internal
+        && let Some(Json::String(reason)) = inner.get("body").and_then(|b| b.get("reason"))
+    {
+        host.pause_group(&group.group_id, reason, now)?;
     }
     Ok((msg_id, "queued"))
 }

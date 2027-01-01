@@ -211,6 +211,50 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// Whether a new facade call in `group_id` must be refused before
+    /// sending (its own hop would exceed `max_agent_turns`), with the
+    /// runtime's turn-limit message.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn a2a_facade_pause(
+        self: &Arc<Self>,
+        group_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.host_tx(DELIVERABLE_WAIT, |tx| {
+            let Some(group) = crate::store::groups::get(&*tx, group_id)? else {
+                return Ok(None);
+            };
+            if group.status != "active" {
+                return Ok(None);
+            }
+            let max_turns = super::decide::max_turns(&*tx, &group);
+            let (hop, _) = super::send::reply_hop(&*tx, group_id, &[])
+                .map_err(|s| StorageError::Backend(format!("{s:?}")))?;
+            Ok((u64::try_from(hop).unwrap_or(u64::MAX) > max_turns)
+                .then(|| crate::groups::turn_limit_message(max_turns, &group.group_id)))
+        })
+    }
+
+    /// Format a `control.pause` message for `group_id` with the group's
+    /// stored `max_agent_turns`.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn a2a_pause_text(
+        self: &Arc<Self>,
+        group_id: &str,
+        reason: &str,
+    ) -> Result<String, StorageError> {
+        self.host_tx(DELIVERABLE_WAIT, |tx| {
+            let turns = crate::store::groups::get(&*tx, group_id)?
+                .map(|g| super::decide::max_turns(&*tx, &g));
+            Ok(crate::groups::pause_message(reason, turns, group_id))
+        })
+    }
+
     /// Forget every group's context, as a restart forgets the Python
     /// adapter's: at the node's start, before anything is delivered.
     pub(super) fn clear_a2a_context(&self) -> Result<(), StorageError> {
@@ -502,6 +546,163 @@ mod tests {
                 .is_err()
         );
         assert!(node.a2a_task("t1").is_err());
+        assert!(node.a2a_facade_pause("g").is_err());
+        assert!(node.a2a_pause_text("g", "human").is_err());
         assert!(node.clear_a2a_context().is_err());
+    }
+
+    #[test]
+    fn facade_pause_and_pause_text_follow_hop_limit_and_group_state() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let set_kv = |key: &str, val: &str| {
+            node.host_tx(DELIVERABLE_WAIT, |tx| crate::store::kv::set(tx, key, val))
+                .unwrap();
+        };
+
+        assert_eq!(node.a2a_facade_pause("unknown").unwrap(), None);
+        assert_eq!(
+            node.a2a_pause_text("unknown", "loop_guard").unwrap(),
+            "the group is paused by the loop guard; a person lifts it with \
+             `agentconnect group resume unknown`"
+        );
+        assert_eq!(
+            node.a2a_pause_text(&group, "loop_guard").unwrap(),
+            format!(
+                "the group is paused after 20 agent turns; \
+                 a person lifts it with `agentconnect group resume {group}`"
+            )
+        );
+        assert_eq!(
+            node.a2a_pause_text(&group, "human").unwrap(),
+            format!(
+                "the group was paused by a person; \
+                 a person lifts it with `agentconnect group resume {group}`"
+            )
+        );
+        assert_eq!(
+            node.a2a_pause_text(&group, "peer-word").unwrap(),
+            format!(
+                "the group is paused; \
+                 a person lifts it with `agentconnect group resume {group}`"
+            )
+        );
+
+        assert_eq!(node.a2a_facade_pause(&group).unwrap(), None);
+        set_kv(&format!("trigger_hop/{group}"), "19");
+        assert_eq!(node.a2a_facade_pause(&group).unwrap(), None);
+        set_kv(&format!("trigger_hop/{group}"), "20");
+        assert_eq!(
+            node.a2a_facade_pause(&group).unwrap(),
+            Some(format!(
+                "this conversation reached its limit of 20 agent turns; \
+                 a person lets it go on with `agentconnect group resume {group}`"
+            ))
+        );
+
+        node.host_tx(DELIVERABLE_WAIT, |tx| {
+            tx.execute(
+                "UPDATE groups SET policy = '{\"loop_guard\": {\"max_agent_turns\": 1}}' \
+                 WHERE group_id = ?1",
+                &[crate::platform::SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        set_kv(&format!("trigger_hop/{group}"), "1");
+        assert_eq!(
+            node.a2a_facade_pause(&group).unwrap(),
+            Some(format!(
+                "this conversation reached its limit of 1 agent turn; \
+                 a person lets it go on with `agentconnect group resume {group}`"
+            ))
+        );
+        assert_eq!(
+            node.a2a_pause_text(&group, "loop_guard").unwrap(),
+            format!(
+                "the group is paused after 1 agent turn; \
+                 a person lifts it with `agentconnect group resume {group}`"
+            )
+        );
+
+        set_kv(&format!("trigger_hop/{group}"), "not-an-int");
+        assert!(node.a2a_facade_pause(&group).is_err());
+
+        set_kv(&format!("trigger_hop/{group}"), "20");
+        node.host_tx(DELIVERABLE_WAIT, |tx| {
+            tx.execute(
+                "UPDATE groups SET status = 'left' WHERE group_id = ?1",
+                &[crate::platform::SqlValue::Text(group.clone())],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert_eq!(node.a2a_facade_pause(&group).unwrap(), None);
+    }
+
+    #[test]
+    fn stored_pauses_include_legacy_entries_and_reject_corrupt_ones() {
+        use crate::groups::{GroupPause, paused};
+        use crate::platform::StorageError;
+        use crate::store::kv;
+
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let key = format!("group_paused/{group}");
+        let legacy = format!("loop_paused/{group}");
+        let read = || node.host_tx(DELIVERABLE_WAIT, |tx| paused(&*tx, &group));
+        let put = |k: &str, v: &str| {
+            node.host_tx(DELIVERABLE_WAIT, |tx| kv::set(tx, k, v))
+                .unwrap();
+        };
+
+        assert_eq!(read().unwrap(), None);
+        put(&legacy, "1");
+        assert_eq!(
+            read().unwrap(),
+            Some(GroupPause {
+                by: "self".into(),
+                reason: "loop_guard".into(),
+                since: None,
+            })
+        );
+
+        put(&key, r#"{"by": "self", "reason": "human"}"#);
+        assert_eq!(
+            read().unwrap(),
+            Some(GroupPause {
+                by: "self".into(),
+                reason: "human".into(),
+                since: None,
+            })
+        );
+        put(
+            &key,
+            r#"{"by": "ac:v0:p", "reason": "custom", "since": null}"#,
+        );
+        assert_eq!(
+            read().unwrap(),
+            Some(GroupPause {
+                by: "ac:v0:p".into(),
+                reason: "other".into(),
+                since: None,
+            })
+        );
+
+        for damaged in [
+            "{",
+            "{}",
+            r#"{"by": 1, "reason": "human"}"#,
+            r#"{"by": "self"}"#,
+            r#"{"by": "self", "reason": false}"#,
+            r#"{"by": "self", "reason": "human", "since": 1.5}"#,
+            r#"{"by": "self", "reason": "human", "since": "x"}"#,
+        ] {
+            put(&key, damaged);
+            assert!(
+                matches!(read(), Err(StorageError::Corrupt(ref w)) if w == "kv.group_paused"),
+                "{damaged}"
+            );
+        }
     }
 }

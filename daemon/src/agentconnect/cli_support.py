@@ -522,6 +522,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "trust_state": {**trust, "auto_members": int(trust.get("auto_members", 0))},
         "verified_summary": f"{trust['verified_members']} of {others} verified",
         "close_pending": bool(info.get("close_pending")),
+        "paused": info.get("paused"),
         "leaving": info.get("leaving"),
         "mismatch_leave": info.get("mismatch_leave"),
         "own_key": info.get("own_key"),

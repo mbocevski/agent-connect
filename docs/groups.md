@@ -36,6 +36,10 @@ They also show where this runtime delivers the group's messages and
 events: `adapters`, the list the human pinned with `agentconnect group
 adapters` (or `null`: the config's `daemon.adapters`), and `delivers_to`,
 the adapters that receive them now ([config.md](config.md#several-adapters)).
+While a pause is recorded (from this node's loop guard at `max_agent_turns` or
+from a `control.pause`), `paused` gives `by` (`self` or the member's identity),
+`reason` (`loop_guard`, `human` or `other`) and `since`; a person lifts it and
+resets the turn count with `agentconnect group resume <group>`.
 
 ## Changing roles and the policy
 

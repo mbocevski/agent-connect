@@ -20,7 +20,14 @@ export interface GroupSummary {
   readonly untrusted: { readonly name: string };
 }
 
+export interface GroupPause {
+  readonly by: "self" | string;
+  readonly reason: "loop_guard" | "human" | "other";
+  readonly since: Date | null;
+}
+
 export interface GroupInfo extends GroupSummary {
+  readonly paused: GroupPause | null;
   readonly leaving: boolean;
   /** The owner asked everyone to leave, and the person hasn't answered yet: only
    * they can. */

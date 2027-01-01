@@ -141,6 +141,15 @@ def _to_list(raw: Any) -> list[str] | None:
     return None
 
 
+def _refused_state(state: TaskState | None) -> TaskState:
+    """The state of a request a pause or turn limit ends: ``rejected``, which
+    ends its task, while a task still waiting for input or credentials keeps
+    its state so that the client can go on with it after the resume."""
+    if state is not None and state in convert.INTERRUPTED:
+        return state
+    return TaskState.TASK_STATE_REJECTED
+
+
 class BridgeExecutor(AgentExecutor):
     """Runs one facade request: sends it to the group and turns the peer's
     replies (``reply_to`` naming it) into task events."""
@@ -196,25 +205,14 @@ class BridgeExecutor(AgentExecutor):
         body = convert.to_json(msg)
         body["contextId"] = self._group_id
         body.pop("taskId", None)
-        if bound is not None:
-            body["taskId"] = bound.remote_task_id
-        to = [bound.responder] if bound is not None else self._recipients(msg)
-        # A follow-up goes to the instance running the task (SPEC 9.4).
-        instance = None if bound is None else bound.instance
-        one = self._one(to, bound is not None)
-        addressee = [one] if one is not None and bound is None else None
         replies: asyncio.Queue[Delivery] = asyncio.Queue()
-        try:
-            msg_id = await self._facade.adapter.send_to_group(
-                self._group_id, body, to, instance=instance, addressee=addressee
-            )
-        except Exception as e:
-            code = getattr(e, "code", type(e).__name__)
-            await self._start_task(context, event_queue)
-            await self._status(
-                event_queue, context, TaskState.TASK_STATE_FAILED, f"not sent: {code}"
-            )
+        state = context.current_task.status.state if context.current_task is not None else None
+        sent = await self._facade.send_for_executor(
+            self, context, event_queue, msg, bound, body, state
+        )
+        if sent is None:
             return
+        msg_id, one = sent
         self._facade.wait(msg_id, replies, one)
         task_mode = context.current_task is not None
         try:
@@ -224,14 +222,22 @@ class BridgeExecutor(AgentExecutor):
                 if not await self._wait_for_human(context, event_queue, msg_id):
                     return
                 task_mode = True
+                state = TaskState.TASK_STATE_WORKING
             async with asyncio.timeout(self._facade.adapter.options.reply_timeout):
                 while True:
                     d = await replies.get()
-                    if bound is not None and (
-                        d.sender.identity != bound.responder
-                        or d.sender.instance_id != bound.instance
-                    ):
+                    if self._facade.skip_reply(d, bound):
                         continue  # the task is bound to its first responder
+                    if d.kind == "control.pause":
+                        await self._facade.finish_pause(
+                            self,
+                            context,
+                            event_queue,
+                            d,
+                            _refused_state(state),
+                            task_mode=task_mode,
+                        )
+                        return
                     if d.kind == "a2a.message" and not task_mode:
                         reply = convert.parse_message(d.body)
                         reply.role = Role.ROLE_AGENT
@@ -243,7 +249,7 @@ class BridgeExecutor(AgentExecutor):
                     if not task_mode:
                         await self._start_task(context, event_queue)
                         task_mode = True
-                    done, bound = await self._forward(context, event_queue, d, bound)
+                    done, bound, state = await self._forward(context, event_queue, d, bound, state)
                     if done:
                         return
         except TimeoutError:
@@ -291,14 +297,19 @@ class BridgeExecutor(AgentExecutor):
         return False
 
     async def _forward(
-        self, context: RequestContext, queue: EventQueue, d: Delivery, bound: Bound | None
-    ) -> tuple[bool, Bound | None]:
+        self,
+        context: RequestContext,
+        queue: EventQueue,
+        d: Delivery,
+        bound: Bound | None,
+        state: TaskState | None,
+    ) -> tuple[bool, Bound | None, TaskState | None]:
         task_id = context.task_id or ""
         ctx_id = self._ctx(context)
         if d.kind == "a2a.task_status":
             event = convert.parse_status(d.body)
             if event is None:
-                return False, bound
+                return False, bound, state
             if bound is None and event.task_id:
                 bound = Bound(d.sender.identity, event.task_id, d.sender.instance_id)
                 self._facade.bound[task_id] = bound
@@ -310,17 +321,17 @@ class BridgeExecutor(AgentExecutor):
                     event.status.message.task_id = task_id
             self._facade.tag(event, d, remote)
             await queue.enqueue_event(event)
-            state = event.status.state
-            return state in convert.TERMINAL | convert.INTERRUPTED, bound
+            next_state = event.status.state
+            return next_state in convert.TERMINAL | convert.INTERRUPTED, bound, next_state
         if d.kind == "a2a.task_artifact":
             art = convert.parse_artifact(d.body)
             if art is None:
-                return False, bound
+                return False, bound, state
             remote = art.task_id
             art.task_id, art.context_id = task_id, ctx_id
             self._facade.tag(art, d, remote)
             await queue.enqueue_event(art)
-            return False, bound
+            return False, bound, state
         if d.kind == "a2a.message":
             # A plain reply inside task mode completes the task with it.
             reply = convert.parse_message(d.body)
@@ -334,8 +345,8 @@ class BridgeExecutor(AgentExecutor):
             )
             self._facade.tag(event, d, "")
             await queue.enqueue_event(event)
-            return True, bound
-        return False, bound
+            return True, bound, TaskState.TASK_STATE_COMPLETED
+        return False, bound, state
 
     async def _start_task(self, context: RequestContext, queue: EventQueue) -> None:
         if context.current_task is not None or context.message is None:
@@ -673,6 +684,60 @@ class Facade:
     def unwait(self, msg_id: str) -> None:
         self.waiters.pop(msg_id, None)
         self.members.pop(msg_id, None)
+
+    async def send_for_executor(  # noqa: PLR0913, PLR0917
+        self,
+        executor: BridgeExecutor,
+        context: RequestContext,
+        queue: EventQueue,
+        msg: Message,
+        bound: Bound | None,
+        body: dict[str, Any],
+        state: TaskState | None,
+    ) -> tuple[str, str | None] | None:
+        if bound is not None:
+            body["taskId"] = bound.remote_task_id
+        to = [bound.responder] if bound is not None else executor._recipients(msg)
+        instance = None if bound is None else bound.instance
+        one = executor._one(to, bound is not None)
+        addressee = [one] if one is not None and bound is None else None
+        paused = self.adapter.facade_pause(executor._group_id)
+        if paused is not None:
+            await executor._start_task(context, queue)
+            await executor._status(queue, context, _refused_state(state), paused)
+            return None
+        try:
+            msg_id = await self.adapter.send_to_group(
+                executor._group_id, body, to, instance=instance, addressee=addressee
+            )
+        except Exception as e:
+            code = getattr(e, "code", type(e).__name__)
+            await executor._start_task(context, queue)
+            await executor._status(queue, context, TaskState.TASK_STATE_FAILED, f"not sent: {code}")
+            return None
+        return msg_id, one
+
+    @staticmethod
+    def skip_reply(d: Delivery, bound: Bound | None) -> bool:
+        if bound is None:
+            return False
+        return d.sender.identity != bound.responder or d.sender.instance_id != bound.instance
+
+    async def finish_pause(  # noqa: PLR0913
+        self,
+        executor: BridgeExecutor,
+        context: RequestContext,
+        queue: EventQueue,
+        d: Delivery,
+        state: TaskState,
+        *,
+        task_mode: bool,
+    ) -> None:
+        if not task_mode:
+            await executor._start_task(context, queue)
+        reason = str(d.body.get("reason", "loop_guard"))
+        text = self.adapter.pause_text(executor._group_id, reason)
+        await executor._status(queue, context, state, text)
 
     def route_reply(self, d: Delivery) -> bool:
         """Hand a reply to the facade request it answers; False if none. Only

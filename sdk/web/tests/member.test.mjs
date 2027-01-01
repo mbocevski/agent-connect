@@ -420,6 +420,7 @@ const ROW = { group_id: "g", status: "active", name: "Eve's", members: 2, out_of
 const INFO = {
   ...ROW,
   purpose: "to talk",
+  paused: null,
   leaving: null,
   close_pending: false,
   policy: { require_verified: true },
@@ -444,9 +445,11 @@ test("groups say what others wrote under untrusted only", async () => {
   });
   assert.equal(two.status, "other");
   const info = await member.groupInfo("g");
-  assert.deepEqual([info.members, info.needsComparison, info.leaving, info.closeRequested], [2, true, false, false]);
-  routes.group = ok({ ...INFO, close_pending: true });
-  assert.equal((await member.groupInfo("g")).closeRequested, true);
+  assert.deepEqual([info.members, info.needsComparison, info.paused, info.leaving, info.closeRequested], [2, true, null, false, false]);
+  routes.group = ok({ ...INFO, close_pending: true, paused: { by: "ac:v0:other", reason: "peer-word", since: 1_740_000_000 } });
+  const pausedInfo = await member.groupInfo("g");
+  assert.equal(pausedInfo.closeRequested, true);
+  assert.deepEqual(pausedInfo.paused, { by: "ac:v0:other", reason: "other", since: new Date(1_740_000_000_000) });
   assert.deepEqual(info.untrusted, { name: "Eve's", purpose: "to talk" });
   assert.deepEqual(info.people[1], {
     identity: "ac:v0:other",

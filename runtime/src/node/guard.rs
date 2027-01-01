@@ -39,8 +39,9 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         max_turns: u64,
     ) -> Result<(), Failure> {
         let hop = i64::try_from(hop).unwrap_or(i64::MAX);
-        let Some(data) =
-            self.stored(|tx| groups::loop_guard(tx, group_id, msg_id, sender, hop, max_turns))?
+        let now = self.now_secs();
+        let Some(data) = self
+            .stored(|tx| groups::loop_guard(tx, group_id, msg_id, sender, hop, max_turns, now))?
         else {
             return Ok(());
         };

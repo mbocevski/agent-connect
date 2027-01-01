@@ -474,37 +474,39 @@ impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
     fn stored<R>(&self, f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>) -> Result<R, Stop> {
         self.t.stored(f).map_err(|f| Stop::Error(f.reason))
     }
+}
 
-    /// The SPEC §10.3 hop of an agent message and the ids it replies to
-    /// (`_reply_hop`): one more than the largest of the messages it replies
-    /// to, and of the last that triggered this instance, never past a u32.
-    fn reply_hop(
-        tx: &dyn Tx,
-        group_id: &str,
-        reply_to: &[String],
-    ) -> Result<(i64, Vec<String>), Stop> {
-        let mut refs: Vec<String> = reply_to.iter().take(MAX_REPLY_TO).cloned().collect();
-        let asked: Vec<&str> = refs.iter().map(String::as_str).collect();
-        let hops = inbox::hops(tx, group_id, &asked).map_err(stopped)?;
-        let last = store::kv::get(tx, &format!("trigger_msg/{group_id}"))
-            .map_err(stopped)?
-            .unwrap_or_default();
-        let trigger = store::kv::get(tx, &format!("trigger_hop/{group_id}"))
-            .map_err(stopped)?
-            .unwrap_or_else(|| "0".into());
-        let mut hop = trigger
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| Stop::Error("trigger_hop".into()))?
-            .saturating_add(1);
-        if let Some(max) = hops.into_iter().max() {
-            hop = hop.max(max.saturating_add(1));
-        } else if refs.is_empty() && !last.is_empty() {
-            refs = vec![last];
-        }
-        Ok((hop.min(i64::try_from(U32_MAX).unwrap_or(i64::MAX)), refs))
+/// The SPEC §10.3 hop of an agent message and the ids it replies to
+/// (`_reply_hop`): one more than the largest of the messages it replies
+/// to, and of the last that triggered this instance, never past a u32.
+pub(super) fn reply_hop(
+    tx: &dyn Tx,
+    group_id: &str,
+    reply_to: &[String],
+) -> Result<(i64, Vec<String>), Stop> {
+    let mut refs: Vec<String> = reply_to.iter().take(MAX_REPLY_TO).cloned().collect();
+    let asked: Vec<&str> = refs.iter().map(String::as_str).collect();
+    let hops = inbox::hops(tx, group_id, &asked).map_err(stopped)?;
+    let last = store::kv::get(tx, &format!("trigger_msg/{group_id}"))
+        .map_err(stopped)?
+        .unwrap_or_default();
+    let trigger = store::kv::get(tx, &format!("trigger_hop/{group_id}"))
+        .map_err(stopped)?
+        .unwrap_or_else(|| "0".into());
+    let mut hop = trigger
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| Stop::Error("trigger_hop".into()))?
+        .saturating_add(1);
+    if let Some(max) = hops.into_iter().max() {
+        hop = hop.max(max.saturating_add(1));
+    } else if refs.is_empty() && !last.is_empty() {
+        refs = vec![last];
     }
+    Ok((hop.min(i64::try_from(U32_MAX).unwrap_or(i64::MAX)), refs))
+}
 
+impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
     /// `reply_to` for an agent's task update sent without one
     /// (`_task_request`): the request whose task it is, else the last
     /// message from the addressee that triggered this instance.
@@ -581,8 +583,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
             _ => Self::task_request(&**tx, group_id, kind, &body, addressee)?,
         };
         let named_any = named.as_ref().is_some_and(|n| !n.is_empty());
-        let (hop, mut refs) =
-            Self::reply_hop(&**tx, group_id, named.as_deref().unwrap_or_default())?;
+        let (hop, mut refs) = reply_hop(&**tx, group_id, named.as_deref().unwrap_or_default())?;
         if !named_any && TASK_UPDATE_KINDS.contains(&kind) {
             refs = Vec::new();
         }
@@ -687,6 +688,10 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     /// (`_reset_loop_guard`).
     fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop> {
         self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id))
+    }
+
+    fn pause_group(&self, group_id: &str, reason: &str, now: i64) -> Result<(), Stop> {
+        self.stored(|tx| crate::groups::pause_group(tx, group_id, "self", reason, now))
     }
 
     fn wake_outbox(&self) {

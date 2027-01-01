@@ -508,6 +508,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let leaving = leave_state(&**tx, group_id, timeout)?;
         let mismatch_leave = crate::node::mismatch_leave::view(&**tx, group_id).map_err(stored)?;
         let close_pending = active && close_waits(&**tx, group_id)?;
+        let paused = paused_view(&**tx, group_id)?;
         let summary = policy_summary(&policy);
         let listed = member_views(&**tx, group_id, &me, &self.mailbox())?;
         let cards = membership::cards(&**tx, group_id).map_err(stored)?;
@@ -558,6 +559,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("delivery_held".into(), Json::Bool(held)),
             ("trust_state".into(), trust),
             ("close_pending".into(), Json::Bool(close_pending)),
+            ("paused".into(), paused),
             ("leaving".into(), leaving),
             ("mismatch_leave".into(), mismatch_leave),
             ("own_key".into(), own_key),
@@ -577,6 +579,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         with_origin(&mut info, peer, origin);
         Ok(Some(Json::Object(info)))
     }
+}
+
+fn paused_view(tx: &dyn Tx, group_id: &str) -> Result<Json, Stop> {
+    Ok(crate::groups::paused(tx, group_id)
+        .map_err(stored)?
+        .map_or(Json::Null, |p| {
+            Json::Object(vec![
+                ("by".into(), Json::String(p.by)),
+                ("reason".into(), Json::String(p.reason)),
+                (
+                    "since".into(),
+                    p.since.map_or(Json::Null, |s| Json::Number(s.into())),
+                ),
+            ])
+        }))
 }
 
 #[cfg(test)]

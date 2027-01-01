@@ -2275,6 +2275,14 @@ fn default_group_policy<'py>(py: Python<'py>, owner: &str) -> PyResult<Bound<'py
     Ok(PyBytes::new(py, &policy.to_json().map_err(err)?))
 }
 
+/// The runtime's text for a group paused with `reason` (and optional
+/// `max_agent_turns`), naming `agentconnect group resume <group_id>`.
+#[pyfunction]
+#[pyo3(signature = (reason, max_agent_turns = None, group_id = ""))]
+fn pause_message(reason: &str, max_agent_turns: Option<u64>, group_id: &str) -> String {
+    agentconnect_runtime::groups::pause_message(reason, max_agent_turns, group_id)
+}
+
 /// The identity fingerprint (SPEC §2).
 #[pyfunction]
 fn fingerprint(ik_pub: &[u8]) -> PyResult<String> {
@@ -2716,6 +2724,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(verify_instance_cert, m)?,
         wrap_pyfunction!(identity_id, m)?,
         wrap_pyfunction!(default_group_policy, m)?,
+        wrap_pyfunction!(pause_message, m)?,
         wrap_pyfunction!(fingerprint, m)?,
         wrap_pyfunction!(mailbox_id, m)?,
         wrap_pyfunction!(canonical_relay_host, m)?,

@@ -175,6 +175,9 @@ ConfigOpt = Annotated[
     Path | None, typer.Option("--config", help="Path of config.toml.", callback=absolute_path)
 ]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Machine-readable output.")]
+ResumeGroupArg = Annotated[
+    str, typer.Argument(help="The group: its id, the start of its id, or its name.")
+]
 YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Don't ask for confirmation.")]
 MEMBER_NAME_HELP = "The member: identity, fingerprint, short id or display name."
 MEMBER_ID_HELP = "The member: identity, fingerprint or short id (a display name is refused)."
@@ -1050,6 +1053,35 @@ def group_adapters(
             typer.echo("The group delivers to " + ", ".join(out["delivers_to"]) + ".")
 
 
+@group_app.command(
+    "resume",
+    cls=IdArgsCommand,
+    help="Let the agents in a paused group talk again: lifts the pause and starts the count of "
+    f"agent turns again. {HUMAN_ONLY_HELP}",
+)
+def group_resume(group: ResumeGroupArg, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        info = api.request("GET", f"/v0/groups/{gid}")
+        was_paused = info.get("paused") is not None
+        sent = api.request(
+            "POST", f"/v0/groups/{gid}/messages", {"kind": "control.resume", "body": {}}
+        )
+        if as_json:
+            emit_json({"group_id": gid, "msg_id": sent["msg_id"], "was_paused": was_paused})
+        elif was_paused:
+            typer.echo(
+                f"Resumed {gid} ({sent['msg_id']}): the pause is lifted and the agent turn count "
+                "starts again."
+            )
+        else:
+            typer.echo(
+                f"Resumed {gid} ({sent['msg_id']}): the agent turn count starts again. "
+                "The group wasn't shown as paused."
+            )
+
+
 def _check_invite_flags(  # noqa: PLR0913 - the flags that go together
     group: str | None,
     *,
@@ -1431,6 +1463,7 @@ def groups_show(
                 f"  triggered: the moderator {floor['effective_moderator'] or 'none'} "
                 f"and the holder {floor['holder'] or 'none'}"
             )
+        _echo_paused(view)
         _echo_own_leave(view)
         _echo_own_key(view["own_key"])
         _echo_unseen(view["changes_unseen"], view["group_id"])
@@ -2540,6 +2573,45 @@ def _running(seconds: int) -> str:
         days, rest = divmod(-(-minutes // 60), 24)
         parts = [(days, "day"), (rest, "hour")]
     return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
+
+
+def _pause_reporter(view: dict[str, Any], by: str) -> str:
+    """The member that reported a pause, or its identity if it isn't in the list."""
+    member = next((m for m in view["members"] if m["identity"] == by), None)
+    return clean(by) if member is None else _member_label(member)
+
+
+def _echo_paused(view: dict[str, Any]) -> None:
+    paused = view.get("paused")
+    if paused is None:
+        return
+    by = str(paused["by"])
+    reason = str(paused["reason"])
+    since = paused.get("since")
+    at = "" if since is None else f" since {_when(since)}"
+    turns = view["policy_summary"].get("max_agent_turns")
+    if reason == "loop_guard":
+        if isinstance(turns, int):
+            s = "" if turns == 1 else "s"
+            detail = f"loop guard ({turns} agent turn{s})"
+        else:
+            detail = "loop guard"
+    elif reason == "human":
+        detail = "by a person"
+    else:
+        detail = "other"
+    if by == "self":
+        head = detail
+    else:
+        head = f"reported by {_pause_reporter(view, by)}" + (
+            "" if detail == "other" else f" ({detail})"
+        )
+    typer.echo(f"Paused    {head}{at}")
+    if by == "self":
+        typer.echo("  A new conversation whose turn count is within the limit still works.")
+    elif any(not m["self"] and m["identity"] != by for m in view["members"]):
+        typer.echo("  Your calls to other members still work.")
+    typer.echo(f"  Lift with `agentconnect group resume {view['group_id']}`.")
 
 
 def _echo_own_leave(view: dict[str, Any]) -> None:

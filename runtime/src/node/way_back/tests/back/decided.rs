@@ -538,7 +538,7 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 29] = [
+const KEYS_KEPT: [&str; 30] = [
     // A connection may go on after another return.
     "ended-by-word",
     // Looked at anew once the group is confirmed.
@@ -552,6 +552,7 @@ const KEYS_KEPT: [&str; 29] = [
     "departed_roles",
     "group_creator",
     "group_roster",
+    "group_paused",
     "introductions/agent_sent",
     "last-heard",
     "leave_blocked",

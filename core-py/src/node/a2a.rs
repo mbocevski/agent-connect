@@ -197,6 +197,18 @@ impl A2AStore {
         })
     }
 
+    /// If a new facade call in `group_id` must be refused before sending,
+    /// its own hop being past the limit, what the caller is told.
+    fn facade_pause(&self, py: Python<'_>, group_id: &str) -> PyResult<Option<String>> {
+        on_node(py, &self.node, |node| node.a2a_facade_pause(group_id))
+    }
+
+    /// What a caller is told whose request the asked member answered with a
+    /// `control.pause` for `reason`.
+    fn pause_text(&self, py: Python<'_>, group_id: &str, reason: &str) -> PyResult<String> {
+        on_node(py, &self.node, |node| node.a2a_pause_text(group_id, reason))
+    }
+
     fn __repr__(&self) -> &'static str {
         "A2AStore"
     }

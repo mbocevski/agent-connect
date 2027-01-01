@@ -391,11 +391,8 @@ class A2AAdapter:
                 self._peers.get(gid, set()).discard(identity)
                 self._cards.get(gid, {}).pop(identity, None)
                 self._open.drop(gid, identity, freed=event.type == "member_removed")
-        if self.facade is not None and event.type in ("send_approved", "send_failed"):
-            # A facade send the group held for the human: approved or not.
-            hold_id = event.data.get("hold_id")
-            if isinstance(hold_id, str):
-                self.facade.decided(hold_id, str(event.data.get("code", "approved")))
+        if self.facade is not None:
+            self._facade_event(gid, event)
         if gid is not None and event.type == "joined":
             self._open.back(gid)  # before the card: messages don't wait for it
         if event.type == "joined" and self.options.local_agent_url is not None:
@@ -516,6 +513,35 @@ class A2AAdapter:
         return await self._send(
             group_id, body, to=to, kind=kind, instance=instance, addressee=addressee
         )
+
+    def _facade_event(self, gid: str | None, event: Event) -> None:
+        if self.facade is None:
+            return
+        if event.type in ("send_approved", "send_failed"):
+            hold_id = event.data.get("hold_id")
+            if isinstance(hold_id, str):
+                self.facade.decided(hold_id, str(event.data.get("code", "approved")))
+
+    def facade_pause(self, group_id: str) -> str | None:
+        """If a new facade call in ``group_id`` must be refused before sending
+        (its own hop is past ``max_agent_turns``), the runtime's message."""
+        if self._store is None:
+            return None
+        try:
+            return self._store.facade_pause(group_id)
+        except RuntimeError:
+            return None
+
+    def pause_text(self, group_id: str, reason: str) -> str:
+        """What a facade caller is told when the asked member's pause ends its call."""
+        import agentconnect_core as ac  # noqa: PLC0415
+
+        if self._store is not None:
+            try:
+                return self._store.pause_text(group_id, reason)
+            except RuntimeError:
+                pass
+        return ac.pause_message(reason, None, group_id)
 
     # -- inbound -------------------------------------------------------------
 
