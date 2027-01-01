@@ -130,6 +130,11 @@ impl SealTx for Tx<'_, '_> {
         Ok(true)
     }
 
+    // The hop has tests on the node (`outbox.rs`).
+    fn hop_seal(&mut self, _: &str, _: &mut Json, _: &OutboxRow) -> Result<(), Stop> {
+        Ok(())
+    }
+
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64) {
         self.0
             .call(format!("freshness_seal:{}:{epoch}", pyjson::dumps(inner)));

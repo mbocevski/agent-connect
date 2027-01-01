@@ -142,6 +142,15 @@ pub trait SealTx {
     /// The store's.
     fn unsealed(&mut self, seq: i64) -> Result<bool, Stop>;
 
+    /// An agent's message takes its hop as it is sealed (SPEC §10.3), from
+    /// what it names as known then; recorded before the next message of the
+    /// group is sealed.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn hop_seal(&mut self, group_id: &str, inner: &mut Json, row: &OutboxRow) -> Result<(), Stop>;
+
     /// A beacon's body is filled as it is sealed (`Freshness.seal`).
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64);
 
@@ -411,7 +420,7 @@ fn truthy(v: Option<&Json>) -> bool {
 
 /// Set `key` as a Python dict does: in its place if present, else last. A
 /// payload that isn't an object becomes one.
-fn set(payload: &mut Json, key: &str, value: Json) {
+pub(crate) fn set(payload: &mut Json, key: &str, value: Json) {
     let Json::Object(m) = payload else {
         *payload = Json::Object(vec![(key.to_owned(), value)]);
         return;
@@ -434,7 +443,7 @@ fn pop(payload: &mut Json, key: &str) -> Option<Json> {
 }
 
 /// Python's `str()` of a JSON value that is a message id.
-fn py_str(v: &Json) -> String {
+pub(crate) fn py_str(v: &Json) -> String {
     match v {
         Json::String(s) => s.clone(),
         Json::Null => "None".into(),
@@ -611,6 +620,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     .get("inner")
                     .cloned()
                     .ok_or_else(|| Stop::Error("inner".into()))?;
+                tx.hop_seal(&group_id, &mut inner, row)?;
                 tx.freshness_seal(&mut inner, epoch);
                 set(&mut p, "inner", inner.clone());
                 let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner), row) {

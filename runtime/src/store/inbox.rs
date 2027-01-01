@@ -15,7 +15,7 @@
 
 use serde_json::Value;
 
-use super::{bad, int, opt_int, opt_text, t, text};
+use super::{bad, int, kv, opt_int, opt_text, t, text};
 use crate::limits;
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::{self, Json};
@@ -485,7 +485,10 @@ pub fn set_state(tx: &mut dyn Tx, seq: i64, state: &str) -> Result<(), StorageEr
     })
 }
 
-/// Remember the SPEC §10.3 `hop` of a message sent or received.
+/// Remember the SPEC §10.3 `hop` of a message sent or received, whatever
+/// became of it. A known id keeps its first hop, unless a resume marked it
+/// [`FROM_BEFORE`]: then it takes the new message's hop. A hop that isn't kept
+/// counts for [`reached`] all the same.
 ///
 /// # Errors
 ///
@@ -497,20 +500,138 @@ pub fn record_hop(
     hop: i64,
     now: i64,
 ) -> Result<(), StorageError> {
-    tx.execute(
-        "INSERT OR IGNORE INTO hops (group_id, msg_id, hop, at) VALUES (?, ?, ?, ?)",
+    let done = tx.execute(
+        "INSERT INTO hops (group_id, msg_id, hop, at) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (group_id, msg_id) DO UPDATE \
+         SET hop = excluded.hop, at = excluded.at \
+         WHERE hops.hop = ?",
         &[
             t(group_id),
             t(msg_id),
             SqlValue::Integer(hop),
             SqlValue::Integer(now),
+            SqlValue::Integer(FROM_BEFORE),
         ],
+    )?;
+    if done.changes > 0 || hop <= reused_hop(tx, group_id)? {
+        return Ok(());
+    }
+    kv::set(tx, &format!("{LOOP_HOP}/{group_id}"), &hop.to_string())
+}
+
+/// The `kv` key of the largest hop since the group's last `control.resume`
+/// of a message whose id another one had already: `hops` keeps the first's.
+pub const LOOP_HOP: &str = "loop_hop";
+
+fn reused_hop(tx: &dyn Tx, group_id: &str) -> Result<i64, StorageError> {
+    kv::get(tx, &format!("{LOOP_HOP}/{group_id}"))?
+        .map_or(Ok(0), |hop| hop.parse().map_err(|_| bad("kv.loop_hop")))
+}
+
+/// This instance's own message has `hop` as it is sealed, whatever was
+/// known of it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn sealed_hop(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+    hop: i64,
+    now: i64,
+) -> Result<(), StorageError> {
+    from_before(tx, group_id, msg_id)?;
+    record_hop(tx, group_id, msg_id, hop, now)
+}
+
+/// The message, if known, is [`FROM_BEFORE`]. So is this instance's own that
+/// the relay refused: it was never sent.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn from_before(tx: &mut dyn Tx, group_id: &str, msg_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE hops SET hop = ? WHERE group_id = ? AND msg_id = ?",
+        &[SqlValue::Integer(FROM_BEFORE), t(group_id), t(msg_id)],
     )
     .map(drop)
 }
 
+/// The `hop` of a message from before the group's last `control.resume`
+/// (SPEC §10.3): the next answer to it has hop 1, as one to a person's has.
+pub const FROM_BEFORE: i64 = -1;
+
+/// Mark every message known in the group as [`FROM_BEFORE`], but not those
+/// in `but`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn mark_from_before(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    but: &[String],
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE hops SET hop = ? WHERE group_id = ? AND hop != ? \
+         AND msg_id NOT IN (SELECT value FROM json_each(?))",
+        &[
+            SqlValue::Integer(FROM_BEFORE),
+            t(group_id),
+            SqlValue::Integer(FROM_BEFORE),
+            SqlValue::Text(serde_json::json!(but).to_string()),
+        ],
+    )?;
+    kv::delete(tx, &format!("{LOOP_HOP}/{group_id}"))
+}
+
+/// Whether `msg_ids` names a message, and each one named is known and
+/// [`FROM_BEFORE`].
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn only_from_before(
+    tx: &dyn Tx,
+    group_id: &str,
+    msg_ids: &[&str],
+) -> Result<bool, StorageError> {
+    let known = hops(tx, group_id, msg_ids)?;
+    Ok(!known.is_empty()
+        && known.len() == msg_ids.len()
+        && known.into_iter().all(|hop| hop == FROM_BEFORE))
+}
+
+/// Whether the group has had a message with this id.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn known(tx: &dyn Tx, group_id: &str, msg_id: &str) -> Result<bool, StorageError> {
+    Ok(!hops(tx, group_id, &[msg_id])?.is_empty())
+}
+
+/// Whether a message since the group's last `control.resume` had a `hop` of
+/// `limit` or more, also one whose id another message had before it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn reached(tx: &dyn Tx, group_id: &str, limit: i64) -> Result<bool, StorageError> {
+    Ok(reused_hop(tx, group_id)? >= limit
+        || !tx
+            .query(
+                "SELECT 1 FROM hops WHERE group_id = ? AND hop >= ? LIMIT 1",
+                &[t(group_id), SqlValue::Integer(limit)],
+            )?
+            .is_empty())
+}
+
 /// The known `hop` of messages sent or received in a group, in the order
-/// asked, skipping the unknown.
+/// asked, skipping the unknown ([`FROM_BEFORE`] for one from before the last
+/// resume).
 ///
 /// # Errors
 ///

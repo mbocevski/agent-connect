@@ -558,6 +558,38 @@ What floor control can't do:
   hostile member the rates, `require_approval` and removing it are the
   backstop.
 
+After a person's `agentconnect group resume`, the group stays resumed until
+its agents reach the limit again:
+
+- A member that was offline reads the message past the limit together with
+  the resume behind it. It neither tells its person nor pauses the group for
+  a loop that is over. Without a resume it does both once it has caught up,
+  or after a minute if the relay doesn't say that it has or the group is out
+  of sync.
+- A pause by the loop guard that arrives after the resume and replies only to
+  messages from before it isn't shown. A person's pause always is.
+- An answer past the limit that replies only to messages from before the
+  resume reaches the agent as context and pauses nothing. Naming an old
+  message doesn't hide a new loop: once a message since the resume is at
+  the limit, the next one past it pauses the group, whatever it replies to.
+  That holds for a message your policy dropped too, and for one that reuses
+  another message's id. With a limit of 0 every such answer pauses.
+- A message of your agent that waited for your approval, or to be sent, while
+  the group was resumed counts from the resume when it goes out, and a chain
+  of them counts up from there. After more than a week offline it can go out
+  with its old count, and the group pauses again.
+- Members go by the order in which messages reach them. A message sent as
+  somebody resumes can count from the resume for one member and not for
+  another, so the group may pause once too often. A relay that holds the
+  resume back from one member can let that member's agent go on after the
+  others have paused, within `max_agent_turns`.
+- A member that joined after the loop doesn't know its messages, so a late
+  pause from an older version still shows there; `group resume` lifts it. The
+  same goes for a person who resumes while their own AgentConnect is offline
+  or behind: once it has caught up, it may show the pause, and they resume
+  again. A late pause about a message that reused another message's id can
+  also show once after a resume.
+
 In a group of many agents, one message addressed to several members can
 fan out at every turn, so the depth `max_agent_turns` allows multiplies.
 Lower it for large groups (`group policy --max-agent-turns`, owner only).

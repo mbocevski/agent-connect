@@ -197,6 +197,29 @@ fn run(tx: &mut dyn Tx, op: &str, a: &Value) -> Result<Value, StorageError> {
     })
 }
 
+/// An id that is known already keeps its first hop, unless a resume marked it
+/// as from before: then it takes the new message's hop, and keeps that.
+#[test]
+fn an_id_known_already_keeps_its_first_hop_unless_from_before() {
+    let (_dir, store) = open();
+    let hop = |hop: i64| {
+        store
+            .transaction(|tx| {
+                inbox::record_hop(tx, "g", "m", hop, 0)?;
+                inbox::hops(tx, "g", &["m"])
+            })
+            .unwrap()
+    };
+    assert_eq!([3, 1, 5].map(hop), [vec![3], vec![3], vec![3]]);
+    store
+        .transaction(|tx| inbox::mark_from_before(tx, "g", &[]))
+        .unwrap();
+    assert_eq!(
+        [inbox::FROM_BEFORE, 0, 5].map(hop),
+        [vec![-1], vec![0], vec![0]]
+    );
+}
+
 #[test]
 fn the_inbox_answers_and_stores_as_the_python() {
     let path = testdata("runtime-inbox.json");

@@ -234,6 +234,9 @@ pub const RESTART_RETRY_MAX_SECS: u64 = 310;
 pub const DRAIN_KEY: &str = "_drain";
 /// Set on every frame handed to the engine: the connection it came on.
 pub const CONNECTION_KEY: &str = "_connection";
+/// Set on every answer handed to a request: how many frames the link had
+/// queued for the engine when it came ([`FramesIn`]).
+pub const FRAMES_KEY: &str = "_frames";
 /// The frame that follows the drain, once the relay says `drained`; never
 /// the relay's own.
 pub const CAUGHT_UP: &str = "_caught_up";
@@ -1085,6 +1088,13 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         }
     }
 
+    /// The link counts as up, without a transport.
+    #[cfg(test)]
+    pub(crate) fn up_for_test(&self) {
+        self.link().connections += 1;
+        self.connected.send_replace(true);
+    }
+
     /// The frame `raw` from the relay, as the node gets it.
     #[cfg(test)]
     pub(crate) fn receives_for_test(&self, raw: &str) -> Option<Value> {
@@ -1496,6 +1506,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     .unwrap_or_default();
                 if let Some(waiter) = link.pending.remove(msg_id) {
                     link.arrived(waiter.mark, self.timer.running());
+                    frame.insert(FRAMES_KEY.into(), Value::from(self.frames.queued.get()));
                     return Route::Answer(waiter.answer, Value::Object(frame));
                 }
             }

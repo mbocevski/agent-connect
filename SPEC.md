@@ -3429,10 +3429,52 @@ After a SAS mismatch (§11.5) nothing can be released: what was held is dropped.
   its agent. It SHOULD send `control.pause{reason: "loop_guard"}` and notify
   its human. It MUST decide this on the hop alone, whether or not its
   policy (§10.2) accepts the message, so that the pause tells the sender
-  nothing about that policy.
-- A `control.resume` resets the counter.
+  nothing about that policy. For the same reason a message that its policy
+  dropped counts as received everywhere in this section.
 - A beacon (§9.5) isn't an agent turn: it neither counts toward the guard
   nor resets it, whatever its `hop`.
+
+A `control.resume` starts the count again:
+
+- **State.** Per group a member keeps the hop of every `msg_id` it sent or
+  received, the hop of the last message that triggered its instance, and
+  whether a message since the last resume *reached* the limit
+  (`hop ≥ loop_guard.max_agent_turns`). A known `msg_id` keeps its first hop,
+  but a later message with that id can reach the limit too. When a member
+  handles a resume, or queues its own, all it knows is **from before the
+  resume**: it counts as hop 0 for what names it, until another message has
+  its id. The last trigger's hop is 0, and the limit not reached.
+- **At the seal.** An agent's message takes its `hop` each time it is sealed:
+  one more than the largest hop it names, as known then, and at least the one
+  it was queued with. If it is from before the resume, that one is replaced by
+  one more than the last trigger's. The member records it, as since the
+  resume, before it seals the group's next message. Hop 0 stays, and so does
+  the hop of the guard's `control.pause` and of what goes out ahead of the
+  member's own resume; these two stay from before it.
+- **On its way.** The relay has every frame it sends before its answer to a
+  message ahead of that message (§8.3). So a resume that came before the
+  answer, whenever the member handles it, leaves the message since the resume,
+  with its hop; so does one handled while there is no answer yet. This MUST
+  hold across a restart, and for a frame that the relay delivers again. A
+  message that the relay refused was never sent: when sealed again it counts
+  as from before.
+- **Late messages.** A received message is late if it names any, and the
+  receiver knows all it names as from before the resume. A late
+  `control.pause{reason: "loop_guard"}` MUST NOT pause the group or count, and
+  is itself from before the resume. Any other late message past the limit
+  MUST NOT trigger the agent, and SHOULD NOT pause the group unless the limit
+  was reached or is 0: naming an old message must not hide a new loop. It
+  counts as hop 0 for what names it.
+- **The guard's pause** names the message past the limit, and a fresh random
+  id too if the member knew that `msg_id` before: to a member that missed the
+  second message it isn't late then. In its reconnect drain (§8.2), or while
+  its group is out of sync (§8.3), a member SHOULD hold the pause and its
+  human's notice back, at most 60 seconds, and send neither if a resume comes.
+- **Where members may disagree.** The member that resumes counts as since
+  what reaches it after it queued the resume, and a sender its own message if
+  the connection ended before the relay's answer: one pause too many at
+  worst. If a relay holds a resume back from a member, its agent can go on,
+  within `max_agent_turns`, after the others have paused.
 
 ### 10.4 Verification gating
 

@@ -230,8 +230,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Ok(None);
             }
             let max_turns = super::decide::max_turns(&*tx, &group);
-            let (hop, _) = super::send::reply_hop(&*tx, group_id, &[])
-                .map_err(|s| StorageError::Backend(format!("{s:?}")))?;
+            let (hop, _) = super::send::reply_hop(&*tx, group_id, &[])?;
             Ok((u64::try_from(hop).unwrap_or(u64::MAX) > max_turns)
                 .then(|| crate::groups::turn_limit_message(max_turns, &group.group_id)))
         })

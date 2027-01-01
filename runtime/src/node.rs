@@ -1178,6 +1178,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // deliver again, would otherwise wait for the next start.
         let mut link = self.link.connected_changes();
         loop {
+            self.forget_taken();
             // Before the next frame, so that a flood of them puts none off.
             {
                 let _handled = self.waking_when_done();

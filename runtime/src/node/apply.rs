@@ -151,6 +151,8 @@ pub(super) struct Applying<'a, 't, T: Transport + 'static, M: Timer + 'static> {
     msg_id: &'a str,
     /// The loop guard's limit the decision read.
     max_turns: Cell<u64>,
+    /// Whether the message has an id that the group knew before it.
+    reused: Cell<bool>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T, M> {
@@ -253,6 +255,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// The delivery and its decision, over the message's transaction
     /// ([`super::decide`]).
     fn make_delivery(&self, event: &Value, replayed: bool) -> Result<Made, Failure> {
+        let known = self
+            .t
+            .stored(|tx| inbox::known(tx, self.group_id, self.msg_id))?;
+        self.reused.set(known);
         let (made, turns) = super::decide::decide(
             self.t,
             self.group_id,
@@ -294,10 +300,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// the node's send path queues in the message's transaction
     /// ([`super::guard`]).
     fn loop_guard<'a>(&'a self, identity: &'a str, hop: u64) -> BoxFuture<'a, Result<(), Failure>> {
-        ready(
-            self.t
-                .trip_loop_guard(self.group_id, self.msg_id, identity, hop, self.max_turns()),
-        )
+        ready(self.t.trip_loop_guard(
+            self.group_id,
+            self.msg_id,
+            identity,
+            hop,
+            self.max_turns(),
+            self.reused.get(),
+        ))
     }
 
     /// A beacon goes to freshness (`freshness.on_beacon`), over the
@@ -778,6 +788,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 sender,
                 msg_id,
                 max_turns: Cell::new(0),
+                reused: Cell::new(false),
             };
             let done = body(&applying).unwrap_or_else(|| {
                 tracing::error!(path, "transaction_body_suspended");
@@ -862,6 +873,7 @@ mod tests {
                     sender: "ac:v0:peer",
                     msg_id: "m1",
                     max_turns: Cell::new(0),
+                    reused: Cell::new(false),
                 };
                 applying.daemon_inner(b"{not json")
             })
@@ -1315,7 +1327,7 @@ mod tests {
     /// of it, and the guard isn't paused.
     #[tokio::test]
     async fn the_loop_guard_trips_with_the_message_or_not_at_all() {
-        let (_dir, node, group) = node();
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
         let pauses = |node: &Native| {
             query(
                 node,
