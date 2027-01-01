@@ -171,8 +171,9 @@ export function cleanName(raw: string | null | undefined): string | null {
       prevSpace = false;
     }
   }
-  const trimmed = spaced.replace(/ +$/, "");
-  const cut = [...trimmed.normalize("NFC")].slice(0, MAX_NAME_CHARS).join("").replace(/ +$/, "");
+  // No two spaces are side by side by now, so one at the end is all there is.
+  const trimmed = spaced.replace(/ $/, "");
+  const cut = [...trimmed.normalize("NFC")].slice(0, MAX_NAME_CHARS).join("").replace(/ $/, "");
   if (!isOneLineText(cut) || looksLikeId(cut)) return null;
   return cut;
 }
