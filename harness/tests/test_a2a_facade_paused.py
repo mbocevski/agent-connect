@@ -90,6 +90,17 @@ async def scripted() -> AsyncIterator[AgentServer]:
         await agent.stop()
 
 
+async def heard_out(a: Node, others: list[Node], gid: str) -> None:
+    """Wait until ``a`` has all that the guards of ``others`` sent: each one
+    pauses the group on its own, and a pause that comes after the resume would
+    trip the guard of ``a`` again. Messages keep their order, so a later one
+    of the same node says that its pause is there."""
+    for node in others:
+        await node.wait(lambda n=node: (n.group_info(gid) or {}).get("paused") is not None)
+        last = await node.post(gid, scope="human", text="echo heard out", to=[a.me])
+        await a.wait(lambda n=node, m=last: a.inbox_state(n.mailbox, m) is not None)
+
+
 async def test_facade_paused_group_and_group_resume(
     cluster: Cluster, scripted: AgentServer, advance: Any
 ) -> None:
@@ -148,9 +159,9 @@ async def test_facade_paused_group_and_group_resume(
             lambda: any("echo from person" in t for t in c.adapter.texts(gid)[before_c:]), WAIT
         )
 
+        await heard_out(a, [b, c], gid)
         code_r, out_r = await cli_for(cfg_path, "group", "resume", gid)
-        assert code_r == 0
-        assert f"Resumed {gid}" in out_r
+        assert (code_r, f"Resumed {gid}" in out_r) == (0, True)
         await b.wait(lambda: (b.group_info(gid) or {}).get("paused") is None)
         code_r2, out_r2 = await cli_for(cfg_path, "group", "resume", gid)
         assert code_r2 == 0
@@ -172,8 +183,15 @@ async def _check_waiting_call_pause(  # noqa: PLR0913, PLR0917
     advance: Any,
 ) -> None:
     waiting = asyncio.ensure_future(collect(f.stream.send_message(req("wait here"))))
-    seen = await executor.wait_for(len(executor.received) + 1)
-    sent_msg_id = str(seen[-1].message.metadata["msg_id"])
+
+    def asked() -> list[Message]:
+        """The call, at the agent: an earlier message may still come first."""
+        got = [s.message for s in executor.received]
+        return [m for m in got if any(p.text == "wait here" for p in m.parts)]
+
+    while not asked():
+        await executor.wait_for(len(executor.received) + 1)
+    sent_msg_id = str(asked()[0].metadata["msg_id"])
     await advance(15.0)
     c_since = int(cluster.clock.now().timestamp())
     await c.post(gid, scope="human", kind="control.pause", body={"reason": "human"})
