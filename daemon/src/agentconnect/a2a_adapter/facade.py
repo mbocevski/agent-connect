@@ -133,6 +133,16 @@ def _to_list(raw: Any) -> list[str] | None:
     return None
 
 
+def _refused_state(context: RequestContext) -> TaskState:
+    """The state of a request nobody will answer: ``rejected``, which ends its
+    task, but a follow-up leaves a task that waits for input or credentials
+    as it was, so that the client can go on with it after the resume."""
+    task = context.current_task
+    if task is not None and task.status.state in convert.INTERRUPTED:
+        return task.status.state
+    return TaskState.TASK_STATE_REJECTED
+
+
 class BridgeExecutor(AgentExecutor):
     """Runs one facade request: sends it to the group and turns the peer's
     replies (``reply_to`` naming it) into task events."""
@@ -169,11 +179,12 @@ class BridgeExecutor(AgentExecutor):
         body["contextId"] = self._group_id
         body.pop("taskId", None)
         replies: asyncio.Queue[Delivery] = asyncio.Queue()
+        refused = _refused_state(context)
         sent = await self._facade.send_for_executor(self, context, event_queue, msg, bound, body)
         if sent is None:
             return
         msg_id, one = sent
-        self._facade.wait(msg_id, replies, one, self._group_id)
+        self._facade.wait(msg_id, replies, one)
         task_mode = context.current_task is not None
         try:
             if isinstance(msg_id, SendReceipt) and msg_id.held:
@@ -189,7 +200,7 @@ class BridgeExecutor(AgentExecutor):
                         continue  # the task is bound to its first responder
                     if d.kind == "control.pause":
                         await self._facade.finish_pause(
-                            self, context, event_queue, d, task_mode=task_mode
+                            self, context, event_queue, d, refused, task_mode=task_mode
                         )
                         return
                     if d.kind == "a2a.message" and not task_mode:
@@ -430,7 +441,6 @@ class Facade:
         self._http = httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False)
         # msg_id sent by the facade -> the request waiting for replies to it
         self.waiters: dict[str, asyncio.Queue[Delivery]] = {}
-        self.waiter_groups: dict[str, str] = {}
         # msg_id of a request on a member's path -> the member it asked
         self.members: dict[str, str] = {}
         # facade task id -> its peer side
@@ -514,20 +524,15 @@ class Facade:
         if not future.done():
             future.set_result(outcome)
 
-    def wait(
-        self, msg_id: str, replies: asyncio.Queue[Delivery], member: str | None, group_id: str = ""
-    ) -> None:
+    def wait(self, msg_id: str, replies: asyncio.Queue[Delivery], member: str | None) -> None:
         """Route replies to the request ``msg_id`` to ``replies``; only
         ``member``'s, for a request that names one member."""
         self.waiters[msg_id] = replies
-        if group_id:
-            self.waiter_groups[msg_id] = group_id
         if member is not None:
             self.members[msg_id] = member
 
     def unwait(self, msg_id: str) -> None:
         self.waiters.pop(msg_id, None)
-        self.waiter_groups.pop(msg_id, None)
         self.members.pop(msg_id, None)
 
     async def send_for_executor(  # noqa: PLR0913, PLR0917
@@ -548,7 +553,7 @@ class Facade:
         paused = self.adapter.facade_pause(executor._group_id)
         if paused is not None:
             await executor._start_task(context, queue)
-            await executor._status(queue, context, TaskState.TASK_STATE_REJECTED, paused)
+            await executor._status(queue, context, _refused_state(context), paused)
             return None
         try:
             msg_id = await self.adapter.send_to_group(
@@ -565,52 +570,23 @@ class Facade:
     def skip_reply(d: Delivery, bound: Bound | None) -> bool:
         if bound is None:
             return False
-        if d.kind == "control.pause" and not d.sender.identity:
-            return False
         return d.sender.identity != bound.responder or d.sender.instance_id != bound.instance
 
-    async def finish_pause(
+    async def finish_pause(  # noqa: PLR0913
         self,
         executor: BridgeExecutor,
         context: RequestContext,
         queue: EventQueue,
         d: Delivery,
+        state: TaskState,
         *,
         task_mode: bool,
     ) -> None:
         if not task_mode:
             await executor._start_task(context, queue)
-        text = str(
-            d.body.get("message")
-            or self.adapter.pause_text(executor._group_id, str(d.body.get("reason", "loop_guard")))
-        )
-        await executor._status(queue, context, TaskState.TASK_STATE_REJECTED, text)
-
-    def guard_tripped(self, group_id: str, refs: list[str], text: str) -> None:
-        """End waiting facade calls in ``group_id`` whose exchange (``refs``)
-        tripped this node's own guard."""
-        from agentconnect.adapter import Delivery, Sender  # noqa: PLC0415
-
-        notice = Delivery(
-            group_id=group_id,
-            msg_id="",
-            kind="control.pause",
-            body={"reason": "loop_guard", "message": text},
-            sender=Sender("", "", None, False),
-            to=["*"],
-            addressed_to_me=False,
-            scope="",
-            trust_state={},
-            origin="agent",
-            hop=0,
-            inner={"kind": "control.pause", "body": {"reason": "loop_guard"}},
-        )
-        for ref in refs:
-            if (
-                self.waiter_groups.get(ref) == group_id
-                and (queue := self.waiters.get(ref)) is not None
-            ):
-                queue.put_nowait(notice)
+        reason = str(d.body.get("reason", "loop_guard"))
+        text = self.adapter.pause_text(executor._group_id, reason)
+        await executor._status(queue, context, state, text)
 
     def route_reply(self, d: Delivery) -> bool:
         """Hand a reply to the facade request it answers; False if none. Only

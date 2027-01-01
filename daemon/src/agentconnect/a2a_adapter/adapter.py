@@ -511,18 +511,10 @@ class A2AAdapter:
             hold_id = event.data.get("hold_id")
             if isinstance(hold_id, str):
                 self.facade.decided(hold_id, str(event.data.get("code", "approved")))
-        elif gid is not None and event.type == "loop_guard":
-            turns = event.data.get("max_agent_turns")
-            max_turns = turns if isinstance(turns, int) and not isinstance(turns, bool) else None
-            text, refs = self.pause_details(gid, "loop_guard", max_turns)
-            raw_refs = event.data.get("reply_to")
-            if not refs and isinstance(raw_refs, list):
-                refs = [str(r) for r in raw_refs if isinstance(r, str)]
-            self.facade.guard_tripped(gid, refs, text)
 
     def facade_pause(self, group_id: str) -> str | None:
         """If a new facade call in ``group_id`` must be refused before sending
-        (own guard tripped or hop > max_agent_turns), the runtime's message."""
+        (its own hop is past ``max_agent_turns``), the runtime's message."""
         if self._store is None:
             return None
         try:
@@ -530,20 +522,16 @@ class A2AAdapter:
         except RuntimeError:
             return None
 
-    def pause_details(
-        self, group_id: str, reason: str, max_turns: int | None = None
-    ) -> tuple[str, list[str]]:
+    def pause_text(self, group_id: str, reason: str) -> str:
+        """What a facade caller is told when the asked member's pause ends its call."""
         import agentconnect_core as ac  # noqa: PLC0415
 
         if self._store is not None:
             try:
-                return self._store.pause_details(group_id, reason)
+                return self._store.pause_text(group_id, reason)
             except RuntimeError:
                 pass
-        return ac.pause_message(reason, max_turns, group_id), []
-
-    def pause_text(self, group_id: str, reason: str, max_turns: int | None = None) -> str:
-        return self.pause_details(group_id, reason, max_turns)[0]
+        return ac.pause_message(reason, None, group_id)
 
     # -- inbound -------------------------------------------------------------
 

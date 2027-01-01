@@ -175,6 +175,9 @@ ConfigOpt = Annotated[
     Path | None, typer.Option("--config", help="Path of config.toml.", callback=absolute_path)
 ]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Machine-readable output.")]
+ResumeGroupArg = Annotated[
+    str, typer.Argument(help="The group: its id, the start of its id, or its name.")
+]
 YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Don't ask for confirmation.")]
 MEMBER_NAME_HELP = "The member: identity, fingerprint, short id or display name."
 MEMBER_ID_HELP = "The member: identity, fingerprint or short id (a display name is refused)."
@@ -1050,9 +1053,10 @@ def group_adapters(
 @group_app.command(
     "resume",
     cls=IdArgsCommand,
-    help=f"Lift a group's pause and reset its agent turn counter (SPEC 10.3). {HUMAN_ONLY_HELP}",
+    help="Let the agents in a paused group talk again: lifts the pause and starts the count of "
+    f"agent turns again. {HUMAN_ONLY_HELP}",
 )
-def group_resume(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+def group_resume(group: ResumeGroupArg, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     with guard(as_json):
         api = connect(config, human=True)
         gid = resolve_group(api, group)
@@ -1069,7 +1073,10 @@ def group_resume(group: str, config: ConfigOpt = None, as_json: JsonOpt = False)
                 "starts again."
             )
         else:
-            typer.echo(f"Sent resume to {gid} ({sent['msg_id']}); the group was not paused here.")
+            typer.echo(
+                f"Resumed {gid} ({sent['msg_id']}): the agent turn count starts again. "
+                "The group wasn't shown as paused."
+            )
 
 
 def _check_invite_flags(  # noqa: PLR0913 - the flags that go together
@@ -2565,6 +2572,12 @@ def _running(seconds: int) -> str:
     return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
 
 
+def _pause_reporter(view: dict[str, Any], by: str) -> str:
+    """The member that reported a pause, or its identity if it isn't in the list."""
+    member = next((m for m in view["members"] if m["identity"] == by), None)
+    return clean(by) if member is None else _member_label(member)
+
+
 def _echo_paused(view: dict[str, Any]) -> None:
     paused = view.get("paused")
     if paused is None:
@@ -2587,8 +2600,12 @@ def _echo_paused(view: dict[str, Any]) -> None:
     if by == "self":
         head = detail
     else:
-        head = f"reported by {clean(by)}" + ("" if detail == "other" else f" ({detail})")
+        head = f"reported by {_pause_reporter(view, by)}" + (
+            "" if detail == "other" else f" ({detail})"
+        )
     typer.echo(f"Paused    {head}{at}")
+    if by != "self":
+        typer.echo("  Your calls to other members still work.")
     typer.echo(f"  Lift with `agentconnect group resume {view['group_id']}`.")
 
 

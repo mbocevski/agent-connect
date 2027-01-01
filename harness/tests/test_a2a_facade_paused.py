@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+import pytest
 import pytest_asyncio
 from a2a.client import A2ACardResolver, Client, ClientConfig, ClientFactory
 from a2a.types import (
@@ -67,6 +68,13 @@ async def collect(stream: AsyncIterator[StreamResponse]) -> list[StreamResponse]
     return [r async for r in stream]
 
 
+def past_limit(gid: str, turns: int) -> str:
+    return (
+        f"this conversation reached its limit of {turns} agent turns; a person lets it go on "
+        f"with `agentconnect group resume {gid}`"
+    )
+
+
 async def cli_for(cfg_path: Any, *args: str) -> tuple[int, str]:
     res = await asyncio.to_thread(run_cli, [*args, "--config", str(cfg_path)])
     return res.exit_code, res.stdout
@@ -106,10 +114,7 @@ async def test_facade_paused_group_and_group_resume(
     f = await open_facade(a, gid, member=b.me)
     executor = scripted.executor
     assert isinstance(executor, ScriptedExecutor)
-    expected_msg = (
-        f"the group is paused after 2 agent turns; a person lifts it with "
-        f"`agentconnect group resume {gid}`"
-    )
+    expected_msg = past_limit(gid, 2)
     try:
         (r1,) = await collect(f.plain.send_message(req("echo one")))
         assert r1.message.parts[0].text.endswith("echo one")
@@ -149,7 +154,8 @@ async def test_facade_paused_group_and_group_resume(
         await b.wait(lambda: (b.group_info(gid) or {}).get("paused") is None)
         code_r2, out_r2 = await cli_for(cfg_path, "group", "resume", gid)
         assert code_r2 == 0
-        assert "was not paused here" in out_r2
+        assert "wasn't shown as paused" in out_r2
+        assert "turn count starts again" in out_r2
         await _check_waiting_call_pause(cluster, a, b, c, gid, f, executor, advance)
     finally:
         await f.http.aclose()
@@ -194,3 +200,119 @@ async def _check_waiting_call_pause(  # noqa: PLR0913, PLR0917
     info_after = a.group_info(gid)
     assert info_after is not None
     assert info_after["paused"] == {"by": c.me, "reason": "human", "since": c_since}
+
+
+@dataclass
+class Trio:
+    """``a`` calls ``b`` through its facade; ``c`` is in the group too."""
+
+    a: Node
+    b: Node
+    c: Node
+    gid: str
+    f: FacadeHandle
+    executor: ScriptedExecutor
+
+    async def ask(self, text: str, task_id: str = "") -> StreamResponse:
+        request = req(text)
+        request.message.task_id = task_id
+        return (await asyncio.wait_for(collect(self.f.plain.send_message(request)), WAIT))[-1]
+
+    async def limit(self, turns: int) -> None:
+        await self.a.change_policy(self.gid, {"max_agent_turns": turns})
+        await converged([self.a, self.b, self.c], self.gid)
+
+    def paused(self) -> Any:
+        return (self.a.group_info(self.gid) or {}).get("paused")
+
+    def say(self, node: Node, hop: int, **fields: Any) -> None:
+        """An agent message of ``node`` that claims ``hop``."""
+        body = {"messageId": "m", "role": "ROLE_AGENT", "parts": [{"text": "hi"}]}
+        node.queue_inner(self.gid, "a2a.message", body, hop=hop, **fields)
+
+
+@pytest_asyncio.fixture
+async def trio(cluster: Cluster, scripted: AgentServer) -> AsyncIterator[Trio]:
+    a = await a2a_node(cluster, "a", facade=True)
+    b = await a2a_node(cluster, "b", scripted)
+    c = await cluster.node("c", python_adapter=True)
+    gid = await a.create_group("Ops", "Trip planning")
+    await cluster.invite(a, b, gid)
+    await cluster.invite(a, c, gid)
+    await converged([a, b, c], gid)
+    await a.wait(lambda: b.me in a2a_of(a).peer_cards(gid))
+    f = await open_facade(a, gid, member=b.me)
+    executor = scripted.executor
+    assert isinstance(executor, ScriptedExecutor)
+    try:
+        yield Trio(a, b, c, gid, f, executor)
+    finally:
+        await f.http.aclose()
+
+
+async def test_a_members_message_past_the_limit_refuses_no_other_call(
+    trio: Trio, cluster: Cluster
+) -> None:
+    """The guard trips and says so, with the time; the calls, whose own hop
+    is low, are answered."""
+    trio.say(trio.c, hop=99)
+    await trio.a.wait(lambda: trio.paused() is not None and trio.paused()["by"] == "self")
+    now = int(cluster.clock.now().timestamp())
+    assert trio.paused() == {"by": "self", "reason": "loop_guard", "since": now}
+    for i in range(3):
+        assert (await trio.ask(f"echo {i}")).message.parts[0].text == f"echo: echo {i}"
+    assert len(trio.executor.received) == 3
+
+
+async def test_only_the_asked_members_pause_ends_a_waiting_call(trio: Trio) -> None:
+    waiting = asyncio.ensure_future(collect(trio.f.stream.send_message(req("wait here"))))
+    seen = await trio.executor.wait_for(1)
+    asked = str(seen[-1].message.metadata["msg_id"])
+    trio.say(trio.c, hop=99, reply_to=[asked])
+    await trio.a.wait(lambda: trio.paused() is not None and trio.paused()["by"] == "self")
+    await trio.a.idle()
+    assert not waiting.done()
+
+    trio.b.queue_inner(trio.gid, "control.pause", {"reason": "human"}, reply_to=[asked])
+    last = (await asyncio.wait_for(waiting, WAIT))[-1].status_update.status
+    assert last.state == TaskState.TASK_STATE_REJECTED
+    # In the words of b's pause: c's message, which came first, ended nothing.
+    assert last.message.parts[0].text.startswith("the group was paused by a person")
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+async def test_an_answer_past_the_limit_still_answers_its_call(trio: Trio, limit: int) -> None:
+    """The call's hop is the limit, so its answer's is past it: this node's
+    guard trips on the answer, which the caller gets all the same."""
+    await trio.limit(limit)
+    for i in range(3):
+        assert (await trio.ask(f"echo {i}")).message.parts[0].text == f"echo: echo {i}"
+    assert trio.paused()["reason"] == "loop_guard"
+
+
+async def test_calls_in_a_row_stop_at_the_limit(trio: Trio) -> None:
+    await trio.limit(4)
+    for i in range(2):
+        assert (await trio.ask(f"echo {i}")).message.parts[0].text == f"echo: echo {i}"
+    refused = (await trio.ask("echo 2")).task.status
+    assert refused.state == TaskState.TASK_STATE_REJECTED
+    assert refused.message.parts[0].text == past_limit(trio.gid, 4)
+    assert len(trio.executor.received) == 2
+
+
+async def test_a_follow_up_past_the_limit_keeps_its_task_open(trio: Trio) -> None:
+    question = (await trio.ask("ask me")).task
+    assert question.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    trio.say(trio.c, hop=20, to=[trio.a.me])  # the limit: it triggers, its answer can't
+    await trio.a.wait(lambda: a2a_of(trio.a).facade_pause(trio.gid) is not None)
+
+    refused = (await trio.ask("answer", question.id)).task
+    assert (refused.id, refused.status.state) == (question.id, question.status.state)
+    assert refused.status.message.parts[0].text == past_limit(trio.gid, 20)
+    assert len(trio.executor.received) == 1
+
+    await trio.a.post(trio.gid, scope="human", kind="control.resume", body={})
+    await trio.b.idle()
+    done = (await trio.ask("answer", question.id)).task
+    assert (done.id, done.status.state) == (question.id, TaskState.TASK_STATE_COMPLETED)
+    assert done.status.message.parts[0].text == "thanks, answer"

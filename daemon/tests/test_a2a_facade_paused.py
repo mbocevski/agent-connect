@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -21,6 +22,7 @@ from a2a.types import (
     SendMessageRequest,
     StreamResponse,
     TaskState,
+    TaskStatusUpdateEvent,
 )
 from typer.testing import CliRunner
 
@@ -105,6 +107,15 @@ def message_delivery(reply_to: str, text: str) -> Delivery:
     )
 
 
+def status_delivery(reply_to: str, state: TaskState) -> Delivery:
+    event = TaskStatusUpdateEvent(task_id="theirs", context_id=GID)
+    event.status.state = state
+    body = convert.to_json(event)
+    d = message_delivery(reply_to, "")
+    inner = {"kind": "a2a.task_status", "body": body, "reply_to": [reply_to]}
+    return replace(d, msg_id=f"s-{reply_to}", kind="a2a.task_status", body=body, inner=inner)
+
+
 async def collect(stream: AsyncIterator[StreamResponse]) -> list[StreamResponse]:
     return [e async for e in stream]
 
@@ -153,60 +164,75 @@ async def test_waiting_and_new_facade_calls_follow_own_guard_and_awaited_peer(
     assert "peer-custom-word" not in text
     assert text == f"the group is paused; a person lifts it with `agentconnect group resume {GID}`"
 
-    # 2. Own loop_guard trip on another exchange leaves an unrelated waiting call alone,
-    # while a trip on sent-2 ends sent-2 at once.
+    # 2. This node's own guard ends no waiting call, even when it tripped on a
+    # message that names the call.
     waiting_stream = asyncio.ensure_future(collect(stream_client.send_message(send_req("turn-2"))))
     await asyncio.wait_for(outbox.wait_for(2), 5)
+    own = {"msg_id": "m-21", "sender": PEER, "hop": 21, "max_agent_turns": 20}
     await adapter.on_event(
-        VIEW,
-        Event(
-            "loop_guard",
-            GID,
-            {
-                "msg_id": "m-other",
-                "sender": OTHER_PEER,
-                "hop": 21,
-                "max_agent_turns": 20,
-                "reply_to": ["other-req"],
-            },
-        ),
+        VIEW, Event("loop_guard", GID, {**own, "reply_to": ["sent-2"]}, event_id="ev-own-2")
     )
     assert not waiting_stream.done()
-    await adapter.on_event(
-        VIEW,
-        Event(
-            "loop_guard",
-            GID,
-            {
-                "msg_id": "m-21",
-                "sender": PEER,
-                "hop": 21,
-                "max_agent_turns": 20,
-                "reply_to": ["sent-2"],
-            },
-            event_id="ev-own-2",
-        ),
-    )
+    answer = message_delivery("sent-2", "answered")
+    await adapter.deliver(VIEW, answer.sender, answer.to, answer)
     events = await asyncio.wait_for(waiting_stream, 5)
-    assert events[-1].status_update.status.state == TaskState.TASK_STATE_REJECTED
-    want_text = (
-        f"the group is paused after 20 agent turns; a person lifts it with "
-        f"`agentconnect group resume {GID}`"
-    )
-    assert events[-1].status_update.status.message.parts[0].text == want_text
+    assert events[-1].message.parts[0].text == "answered"
 
-    # 3. When facade_pause reports own guard tripped / hop > max_agent_turns, a new call
-    # is refused before sending.
-    expected = (
-        f"the group is paused after 20 agent turns; a person lifts it with "
-        f"`agentconnect group resume {GID}`"
-    )
+    # 3. When the runtime says the call's own hop is past the limit, the call is
+    # refused before sending, with the runtime's words.
+    expected = "past the limit"
     monkeypatch.setattr(adapter, "facade_pause", lambda _gid: expected)
     before = len(outbox.sent)
     (refused,) = await collect(plain_client.send_message(send_req("after-pause")))
     assert len(outbox.sent) == before
     assert refused.task.status.state == TaskState.TASK_STATE_REJECTED
     assert refused.task.status.message.parts[0].text == expected
+
+
+@pytest.mark.parametrize(
+    "state", [TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED]
+)
+async def test_a_refused_or_paused_follow_up_leaves_its_task_open(
+    setup: Any, monkeypatch: pytest.MonkeyPatch, state: TaskState
+) -> None:
+    adapter, outbox, _, client = setup
+
+    async def deliver(d: Delivery) -> None:
+        await adapter.deliver(VIEW, d.sender, d.to, d)
+
+    def follow_up(text: str) -> asyncio.Future[list[StreamResponse]]:
+        request = send_req(text)
+        request.message.task_id = task_id
+        return asyncio.ensure_future(collect(client.send_message(request)))
+
+    first = asyncio.ensure_future(collect(client.send_message(send_req("first"))))
+    await asyncio.wait_for(outbox.wait_for(1), 5)
+    await deliver(status_delivery("sent-1", state))
+    task_id = (await asyncio.wait_for(first, 5))[-1].task.id
+
+    # Refused before it is sent.
+    with monkeypatch.context() as patched:
+        patched.setattr(adapter, "facade_pause", lambda _gid: "past the limit")
+        refused = (await asyncio.wait_for(follow_up("early"), 5))[-1].task
+    assert (refused.id, refused.status.state) == (task_id, state)
+    assert refused.status.message.parts[0].text == "past the limit"
+    assert len(outbox.sent) == 1
+
+    # Sent, then ended by the asked member's pause.
+    paused = follow_up("again")
+    await asyncio.wait_for(outbox.wait_for(2), 5)
+    await deliver(pause_delivery("human", reply_to="sent-2"))
+    after = (await asyncio.wait_for(paused, 5))[-1].task
+    assert (after.id, after.status.state) == (task_id, state)
+    assert "paused by a person" in after.status.message.parts[0].text
+
+    # The task goes on.
+    last = follow_up("more")
+    await asyncio.wait_for(outbox.wait_for(3), 5)
+    assert outbox.sent[2]["body"]["taskId"] == "theirs"
+    await deliver(status_delivery("sent-3", TaskState.TASK_STATE_COMPLETED))
+    done = (await asyncio.wait_for(last, 5))[-1].task
+    assert (done.id, done.status.state) == (task_id, TaskState.TASK_STATE_COMPLETED)
 
 
 def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -294,10 +320,31 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
     assert conforms(parsed, SCHEMAS["groups show"])
     assert parsed["paused"] == {"by": "self", "reason": "loop_guard", "since": 1_740_000_000}
 
-    # Peer-reported pause shows peer identity.
+    # A member's pause: its identity if it isn't in the list, else its name (cleaned
+    # and quoted, so that it can't pass for the short id) and its short id.
     group_data["paused"] = {"by": PEER, "reason": "human", "since": None}
     peer_plain = runner.invoke(cli.app, ["groups", "show", GID])
     assert f"Paused    reported by {PEER} (by a person)" in peer_plain.output
+    assert "Your calls to other members still work." in peer_plain.output
+    assert "Your calls to other members still work." not in plain.output
+    fingerprint = "-".join(["cd59", "3c15", "df4c", "cccc", "0011", "2233", "4455", "6677"])
+    member = {
+        "identity": PEER,
+        "display_name": 'Bo"b\u202e',
+        "display_name_verified": False,
+        "fingerprint": fingerprint,
+        "role": "member",
+        "self": False,
+        "verified": True,
+        "instances": [],
+    }
+    group_data["members"] = [member]
+    named = runner.invoke(cli.app, ["groups", "show", GID])
+    assert """Paused    reported by "Bo'b?" [cd59-3c15-df4c-cccc] (by a person)""" in named.output
+    member["display_name"] = None
+    unnamed = runner.invoke(cli.app, ["groups", "show", GID])
+    assert "Paused    reported by [cd59-3c15-df4c-cccc] (by a person)" in unnamed.output
+    group_data["members"] = []
 
     # `group resume` when paused: uses human token, sends control.resume.
     res_plain = runner.invoke(cli.app, ["group", "resume", GID])
@@ -316,8 +363,9 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
     assert conforms(res_data, SCHEMAS["group resume"])
     assert res_data == {"group_id": GID, "msg_id": "m-resume-1", "was_paused": True}
 
-    # `group resume` when not paused says so.
+    # Not shown as paused: the turn count starts again all the same.
     group_data["paused"] = None
     unpaused_plain = runner.invoke(cli.app, ["group", "resume", GID])
     assert unpaused_plain.exit_code == 0, unpaused_plain.output
-    assert "was not paused here" in unpaused_plain.output
+    assert "turn count starts again" in unpaused_plain.output
+    assert "wasn't shown as paused" in unpaused_plain.output

@@ -230,39 +230,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Ok(None);
             }
             let max_turns = super::decide::max_turns(&*tx, &group);
-            let tripped = crate::store::kv::get(&*tx, &format!("loop_paused/{group_id}"))?
-                .as_deref()
-                == Some("1");
             let (hop, _) = super::send::reply_hop(&*tx, group_id, &[])
                 .map_err(|s| StorageError::Backend(format!("{s:?}")))?;
-            if tripped || u64::try_from(hop).unwrap_or(u64::MAX) > max_turns {
-                return Ok(Some(crate::groups::pause_message(
-                    "loop_guard",
-                    Some(max_turns),
-                    &group.group_id,
-                )));
-            }
-            Ok(None)
+            Ok((u64::try_from(hop).unwrap_or(u64::MAX) > max_turns)
+                .then(|| crate::groups::turn_limit_message(max_turns, &group.group_id)))
         })
     }
 
     /// Format a `control.pause` message for `group_id` with the group's
-    /// stored `max_agent_turns`, and return any `reply_to` ids that tripped
-    /// this node's own guard.
+    /// stored `max_agent_turns`.
     ///
     /// # Errors
     ///
     /// [`StorageError`] from the store, or for a node that is stopped.
-    pub fn a2a_pause_details(
+    pub fn a2a_pause_text(
         self: &Arc<Self>,
         group_id: &str,
         reason: &str,
-    ) -> Result<(String, Vec<String>), StorageError> {
+    ) -> Result<String, StorageError> {
         self.host_tx(DELIVERABLE_WAIT, |tx| {
             let turns = crate::store::groups::get(&*tx, group_id)?
                 .map(|g| super::decide::max_turns(&*tx, &g));
-            let refs = crate::groups::paused_refs(&*tx, group_id)?;
-            Ok((crate::groups::pause_message(reason, turns, group_id), refs))
+            Ok(crate::groups::pause_message(reason, turns, group_id))
         })
     }
 

@@ -1340,7 +1340,7 @@ pub fn refuse_if_ending(
 
 /// SPEC 10.3's trip (`_loop_guard`): a received message's hop past the
 /// group's `max_turns` when the agent wasn't triggered pauses the group
-/// once. The data of the human's `loop_guard` event, or `None` when the
+/// once, at `now`. The data of the human's `loop_guard` event, or `None` when the
 /// group is paused already. The caller raises the event and queues the
 /// group's internal `control.pause` (reason `loop_guard`, replying to
 /// `msg_id`), a refusal of which it lets pass.
@@ -1355,11 +1355,15 @@ pub fn loop_guard(
     sender: &str,
     hop: i64,
     max_turns: u64,
+    now: i64,
 ) -> Result<Option<Json>, crate::platform::StorageError> {
     let key = format!("loop_paused/{group_id}");
     if crate::store::kv::get(&*tx, &key)?.as_deref() == Some("1") {
         return Ok(None);
     }
+    // Before the key, which alone reads as an older database's pause,
+    // recorded without its time.
+    pause_group(tx, group_id, "self", "loop_guard", now)?;
     crate::store::kv::set(tx, &key, "1")?;
     Ok(Some(object(vec![
         ("msg_id", Json::String(msg_id.to_owned())),
@@ -1394,8 +1398,20 @@ pub fn normalize_pause_reason(reason: &str) -> &'static str {
     }
 }
 
-/// What the runtime tells a facade caller whose request cannot be answered
-/// because the group is paused.
+/// What the runtime tells a facade caller whose request nobody could answer:
+/// its own hop would be past `max_agent_turns`, whether or not the group is
+/// paused.
+#[must_use]
+pub fn turn_limit_message(max_agent_turns: u64, group_id: &str) -> String {
+    let s = if max_agent_turns == 1 { "" } else { "s" };
+    format!(
+        "this conversation reached its limit of {max_agent_turns} agent turn{s}; \
+         a person lets it go on with `agentconnect group resume {group_id}`"
+    )
+}
+
+/// What the runtime tells a facade caller whose request the asked member
+/// answered with a `control.pause`.
 #[must_use]
 pub fn pause_message(reason: &str, max_agent_turns: Option<u64>, group_id: &str) -> String {
     let resume = format!("`agentconnect group resume {group_id}`");
@@ -1430,85 +1446,21 @@ pub fn pause_group(
     by: &str,
     reason: &str,
     now: i64,
-    refs: &[String],
 ) -> Result<(), crate::platform::StorageError> {
-    let existing = paused(&*tx, group_id)?;
-    if let Some(cur) = &existing
-        && cur.by == "self"
+    if let Some(current) = paused(&*tx, group_id)?
+        && (current.by == "self" || by != "self")
     {
-        if by == "self" && !refs.is_empty() && paused_refs(&*tx, group_id)?.is_empty() {
-            return write_pause(tx, group_id, "self", &cur.reason, cur.since, refs);
-        }
         return Ok(());
     }
-    if existing.is_some() && by != "self" {
-        return Ok(());
-    }
-    write_pause(
-        tx,
-        group_id,
-        by,
-        normalize_pause_reason(reason),
-        Some(now),
-        refs,
-    )
-}
-
-fn write_pause(
-    tx: &mut dyn crate::platform::Tx,
-    group_id: &str,
-    by: &str,
-    reason: &str,
-    since: Option<i64>,
-    refs: &[String],
-) -> Result<(), crate::platform::StorageError> {
-    let mut fields = vec![
+    let value = crate::pyjson::dumps(&object(vec![
         ("by", Json::String(by.to_owned())),
-        ("reason", Json::String(reason.to_owned())),
         (
-            "since",
-            since.map_or(Json::Null, |s| Json::Number(s.into())),
+            "reason",
+            Json::String(normalize_pause_reason(reason).to_owned()),
         ),
-    ];
-    if !refs.is_empty() {
-        fields.push((
-            "refs",
-            Json::Array(refs.iter().cloned().map(Json::String).collect()),
-        ));
-    }
-    let value = crate::pyjson::dumps(&object(fields));
+        ("since", Json::Number(now.into())),
+    ]));
     crate::store::kv::set(tx, &format!("group_paused/{group_id}"), &value)
-}
-
-/// The `reply_to` ids of the message that tripped this node's own guard in
-/// `group_id`, if any.
-///
-/// # Errors
-///
-/// The store's.
-pub fn paused_refs(
-    tx: &dyn crate::platform::Tx,
-    group_id: &str,
-) -> Result<Vec<String>, crate::platform::StorageError> {
-    let Some(raw) = crate::store::kv::get(tx, &format!("group_paused/{group_id}"))? else {
-        return Ok(Vec::new());
-    };
-    let Ok(parsed) = crate::pyjson::loads(raw.as_bytes(), crate::limits::MAX_DEPTH) else {
-        return Ok(Vec::new());
-    };
-    if parsed.get("by") != Some(&Json::String("self".into())) {
-        return Ok(Vec::new());
-    }
-    let Some(Json::Array(items)) = parsed.get("refs") else {
-        return Ok(Vec::new());
-    };
-    Ok(items
-        .iter()
-        .filter_map(|v| match v {
-            Json::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect())
 }
 
 /// Whether `group_id` is paused, who reported it, why, and since when.

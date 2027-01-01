@@ -691,7 +691,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     }
 
     fn pause_group(&self, group_id: &str, reason: &str, now: i64) -> Result<(), Stop> {
-        self.stored(|tx| crate::groups::pause_group(tx, group_id, "self", reason, now, &[]))
+        self.stored(|tx| crate::groups::pause_group(tx, group_id, "self", reason, now))
     }
 
     fn wake_outbox(&self) {

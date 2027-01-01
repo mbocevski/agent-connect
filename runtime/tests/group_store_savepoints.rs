@@ -256,7 +256,7 @@ fn the_loop_guard_trips_once_until_resumed() {
     let (_dir, store) = open();
     store
         .transaction(|tx| {
-            let tripped = loop_guard(tx, GROUP, "m1", "ac:v0:bob", 21, 20)?.unwrap();
+            let tripped = loop_guard(tx, GROUP, "m1", "ac:v0:bob", 21, 20, 1_740_000_000)?.unwrap();
             assert_eq!(
                 pyjson::dumps(&tripped),
                 r#"{"msg_id": "m1", "sender": "ac:v0:bob", "hop": 21, "max_agent_turns": 20}"#
@@ -266,10 +266,10 @@ fn the_loop_guard_trips_once_until_resumed() {
                 Some("1")
             );
             // Paused already: not again.
-            assert!(loop_guard(tx, GROUP, "m2", "ac:v0:bob", 22, 20)?.is_none());
+            assert!(loop_guard(tx, GROUP, "m2", "ac:v0:bob", 22, 20, 1_740_000_000)?.is_none());
             // Until a human control.resume starts it again.
             reset_loop_guard(tx, GROUP)?;
-            assert!(loop_guard(tx, GROUP, "m3", "ac:v0:bob", 23, 20)?.is_some());
+            assert!(loop_guard(tx, GROUP, "m3", "ac:v0:bob", 23, 20, 1_740_000_000)?.is_some());
             Ok(())
         })
         .unwrap();

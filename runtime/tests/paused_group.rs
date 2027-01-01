@@ -1,6 +1,6 @@
 //! Paused groups: `group_info` (`by`, `reason`, `since`), precedence of own
 //! state over peer claims, no peer text, general `send_message` staying open,
-//! and `a2a_facade_pause` answering from `loop_paused` and `reply_hop`.
+//! and `a2a_facade_pause` answering from `reply_hop` alone.
 #![cfg(feature = "native")]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -169,20 +169,13 @@ async fn pause_precedence_general_send_facade_check_and_resume() {
     assert_eq!(node.a2a_facade_pause(&gid).unwrap(), None);
 
     // 1. Peer claims: first peer kept, custom control word becomes "other" (no peer text),
-    // second peer ignored, and facade_pause stays None because our own guard has not tripped.
+    // second peer ignored, and facade_pause stays None because no call's hop is past the limit.
     node.databases()
         .unwrap()
         .store()
         .transaction(|tx| {
-            groups::pause_group(
-                tx,
-                &gid,
-                "ac:v0:peer1",
-                "peer-custom-word",
-                1_740_000_050,
-                &[],
-            )?;
-            groups::pause_group(tx, &gid, "ac:v0:peer2", "human", 1_740_000_060, &[])
+            groups::pause_group(tx, &gid, "ac:v0:peer1", "peer-custom-word", 1_740_000_050)?;
+            groups::pause_group(tx, &gid, "ac:v0:peer2", "human", 1_740_000_060)
         })
         .unwrap();
     let peer_shown = Value::from(&node.group_info(&Caller::Agent, &gid).await.unwrap());
@@ -204,9 +197,7 @@ async fn pause_precedence_general_send_facade_check_and_resume() {
     node.databases()
         .unwrap()
         .store()
-        .transaction(|tx| {
-            groups::pause_group(tx, &gid, "ac:v0:peer3", "loop_guard", 1_740_000_200, &[])
-        })
+        .transaction(|tx| groups::pause_group(tx, &gid, "ac:v0:peer3", "loop_guard", 1_740_000_200))
         .unwrap();
     let own_shown = Value::from(&node.group_info(&Caller::Agent, &gid).await.unwrap());
     assert_eq!(
@@ -248,7 +239,7 @@ async fn pause_precedence_general_send_facade_check_and_resume() {
     assert_eq!(
         node.a2a_facade_pause(&gid).unwrap(),
         Some(format!(
-            "the group is paused after 20 agent turns; a person lifts it with \
+            "this conversation reached its limit of 20 agent turns; a person lets it go on with \
              `agentconnect group resume {gid}`"
         ))
     );
@@ -264,7 +255,7 @@ async fn pause_precedence_general_send_facade_check_and_resume() {
     assert_eq!(resumed["paused"], Value::Null);
     assert_eq!(node.a2a_facade_pause(&gid).unwrap(), None);
 
-    // 6. Legacy loop_paused without group_paused reports by="self" and trips a2a_facade_pause.
+    // 6. Legacy loop_paused without group_paused reports by="self" and refuses no call by itself.
     node.databases()
         .unwrap()
         .store()
@@ -281,5 +272,5 @@ async fn pause_precedence_general_send_facade_check_and_resume() {
         legacy["paused"],
         json!({"by": "self", "reason": "loop_guard", "since": null})
     );
-    assert!(node.a2a_facade_pause(&gid).unwrap().is_some());
+    assert_eq!(node.a2a_facade_pause(&gid).unwrap(), None);
 }
