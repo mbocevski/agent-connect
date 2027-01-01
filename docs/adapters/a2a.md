@@ -404,14 +404,18 @@ and rate limits apply to them.
   its `/g/<group_id>/` and `/g/<group_id>/m/<identity>/` paths. The path
   decides the group. When the client sends no `contextId`, answers and task
   events carry the group id. A client-chosen `contextId` (`[A-Za-z0-9._:-]`,
-  1 to 128 characters) is kept locally for that group (up to 256 per group,
-  forgetting the oldest idle one first and keeping any id whose task has not
-  ended; lost on restart, after which an unknown id is new) and returned on
+  1 to 128 characters) is kept locally for that group (up to 256 per group;
+  lost on restart, after which an unknown id is new) and returned on
   the client's answers, events, `GetTask`, `ListTasks` and push
   notifications, while the group message still carries the group id and the
   client's id is never logged. An id used with one group, or another group's
   id, is refused at any other group's path, and a follow-up whose `contextId`
-  differs from its task's is refused.
+  differs from its task's is refused. A new id in a full group takes the
+  place of the oldest one without an open task, or else of the oldest whose
+  tasks all wait for the client (`input-required`, `auth-required`); such a
+  task can still be answered by its `taskId`. An id with a running call is
+  never dropped: if all 256 have one, the new id is refused until one ends,
+  and a call without a `contextId` still works.
 - `GetTask`, `CancelTask`, `SubscribeToTask` and the
   push-notification config methods work on the facade's tasks. A push URL
   must be `http` or `https` to a literal loopback address (`127.0.0.0/8` or

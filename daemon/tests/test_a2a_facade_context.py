@@ -321,7 +321,7 @@ async def test_context_isolation_limits_and_no_logging(
             await collect(g1.send_message(send_req("x", context_id=OTHER)))
 
         for bad in ("has space", "bad/slash", "bad?query", "bad#frag", "bad\nline", "x" * 129, "é"):
-            with pytest.raises(A2AError):
+            with pytest.raises(A2AError, match=r"1 to 128 characters.*digits and \. _ : -"):
                 await collect(g1.send_message(send_req("x", context_id=bad)))
 
         max_ctx = "c" * 128
@@ -475,3 +475,125 @@ async def test_context_eviction_keeps_live_tasks(
         peer_reply("sent-8", "a2a.message", convert.to_json(convert.agent_text("y", GID))),
     )
     assert (await asyncio.wait_for(reuse, 5))[0].message.context_id == "live-a"
+
+
+def start(client: Client, text: str, **fields: str) -> asyncio.Future[list[StreamResponse]]:
+    return asyncio.ensure_future(collect(client.send_message(send_req(text, **fields))))
+
+
+async def reply(
+    adapter: A2AAdapter, n: int, state: TaskState | None = None, group_id: str = GID
+) -> None:
+    """Answer the ``n``th message sent: with a plain answer, or with a task in ``state``."""
+    if state is None:
+        kind, body = "a2a.message", convert.to_json(convert.agent_text("ok", group_id))
+    else:
+        kind, body = "a2a.task_status", peer_status(f"remote-{n}", state, group_id=group_id)
+    d = peer_reply(f"sent-{n}", kind, body, group_id=group_id)
+    view = GroupView(group_id, "Group", "Testing", 1, "free")
+    await adapter.deliver(view, d.sender, d.to, d)
+
+
+async def test_unanswered_questions_make_room_for_new_conversations(
+    harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full table drops a context without open tasks first, then the oldest
+    that only waits for its client, and never one with a running turn."""
+    adapter, outbox, http = harness
+    _, client = client_for(adapter, http, GID)
+    monkeypatch.setattr(facade_module, "MAX_CONTEXTS", 4)
+    contexts = adapter.facade._group_apps(GID).contexts
+
+    running = start(client, "r", context_id="running")
+    await wait_sent(outbox, 1, running)
+    asked = {}
+    for n, (ctx, state) in enumerate(
+        [
+            ("asks-input", TaskState.TASK_STATE_INPUT_REQUIRED),
+            ("asks-auth", TaskState.TASK_STATE_AUTH_REQUIRED),
+            ("idle", None),
+        ],
+        start=2,
+    ):
+        call = start(client, ctx, context_id=ctx)
+        await wait_sent(outbox, n, call)
+        await reply(adapter, n, state)
+        asked[ctx] = (await asyncio.wait_for(call, 5))[-1].task.id
+
+    new = {}
+    for n, (ctx, left) in enumerate(
+        [
+            ("new-1", ["running", "asks-input", "asks-auth", "new-1"]),
+            ("new-2", ["running", "asks-auth", "new-1", "new-2"]),
+            ("new-3", ["running", "new-1", "new-2", "new-3"]),
+        ],
+        start=5,
+    ):
+        new[n] = start(client, ctx, context_id=ctx)
+        await wait_sent(outbox, n, new[n])
+        assert list(contexts) == left
+
+    # Nothing but running turns: refused, saying what helps.
+    with pytest.raises(A2AError, match=r"wait for one to end.*without a contextId"):
+        await collect(client.send_message(send_req("over", context_id="new-4")))
+    plain = start(client, "plain")
+    await wait_sent(outbox, 8, plain)
+    await reply(adapter, 8)
+    assert (await asyncio.wait_for(plain, 5))[-1].message.context_id == GID
+
+    await reply(adapter, 1)
+    assert (await asyncio.wait_for(running, 5))[-1].message.context_id == "running"
+    for n, call in new.items():
+        await reply(adapter, n)
+        await asyncio.wait_for(call, 5)
+
+    # A question whose context was dropped can still be answered, under its id.
+    late = start(client, "late", task_id=asked["asks-input"])
+    await wait_sent(outbox, 9, late)
+    await reply(adapter, 9, TaskState.TASK_STATE_COMPLETED)
+    done = (await asyncio.wait_for(late, 5))[-1].task
+    assert (done.id, done.context_id) == (asked["asks-input"], "asks-input")
+    assert done.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+async def test_a_running_calls_id_stays_taken_when_many_groups_come(
+    harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, outbox, http = harness
+    monkeypatch.setattr(facade_module, "MAX_GROUPS", 1)
+    _, here = client_for(adapter, http, GID)
+    _, there = client_for(adapter, http, OTHER)
+    call = start(here, "long", context_id="mine")
+    await wait_sent(outbox, 1, call)
+
+    for _ in range(2):
+        with pytest.raises(A2AError, match="belongs to another group"):
+            await collect(there.send_message(send_req("steal", context_id="mine")))
+    await reply(adapter, 1)
+    assert (await asyncio.wait_for(call, 5))[-1].message.context_id == "mine"
+
+    # Idle now: the next group takes its place, and the limit holds again.
+    third = "dGhpcmQ"
+    _, last = client_for(adapter, http, third)
+    free = start(last, "free", context_id="mine")
+    await wait_sent(outbox, 2, free)
+    assert list(adapter.facade._groups) == [third]
+    await reply(adapter, 2, group_id=third)
+    assert (await asyncio.wait_for(free, 5))[-1].message.context_id == "mine"
+
+
+async def test_an_old_calls_end_leaves_the_rejoined_groups_count_alone(harness: Any) -> None:
+    adapter, outbox, http = harness
+    _, client = client_for(adapter, http, GID)
+    old = start(client, "old", context_id="same")
+    await wait_sent(outbox, 1, old)
+    adapter.facade.forget_group(GID)  # left, and joined again
+    new = start(client, "new", context_id="same")
+    await wait_sent(outbox, 2, new)
+
+    await reply(adapter, 1)
+    await asyncio.wait_for(old, 5)
+    assert adapter.facade._groups[GID].running == {"same": 1}
+    await reply(adapter, 2)
+    await asyncio.wait_for(new, 5)
+    assert not adapter.facade._groups[GID].running

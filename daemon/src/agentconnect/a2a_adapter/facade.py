@@ -86,11 +86,11 @@ if TYPE_CHECKING:
 
 LOG = log.get("a2a.facade")
 CONTEXT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-MAX_CONTEXTS = 256  # client contextIds kept per group; live tasks are never evicted
+MAX_CONTEXTS = 256  # client contextIds kept per group; one with a running turn stays
 MAX_TASK_CONTEXTS = 4096
 CARD_PATH = "/.well-known/agent-card.json"
 MAX_TO = 50
-MAX_GROUPS = 256  # facade apps kept; the oldest is dropped beyond this
+MAX_GROUPS = 256  # facade apps kept; beyond this the oldest without a running call goes
 MAX_EARLY = 256  # decisions kept that arrived before their send was waited on
 EARLY_TTL_SECS = 3600.0  # ...and for at most this long
 GROUP_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -176,11 +176,11 @@ class BridgeExecutor(AgentExecutor):
         if msg is None or not task_id:
             return
         ctx_id = self._ctx(context)
-        self._facade.begin_turn(self._group_id, task_id, ctx_id)
+        group = self._facade.begin_turn(self._group_id, task_id, ctx_id)
         try:
             await self._execute_turn(context, event_queue, msg, task_id, ctx_id)
         finally:
-            self._facade.end_turn(self._group_id, ctx_id)
+            group.end_turn(ctx_id)
 
     async def _execute_turn(
         self,
@@ -392,15 +392,16 @@ class _GroupTasks(InMemoryTaskStore):
     def __init__(self) -> None:
         super().__init__()
         self.open_by_task: dict[str, str] = {}
-        self.open_by_context: dict[str, set[str]] = {}
+        # context -> its open tasks, and whether each waits for the client
+        self.open_by_context: dict[str, dict[str, bool]] = {}
 
     def _drop(self, task_id: str) -> None:
         prev = self.open_by_task.pop(task_id, None)
         if prev is not None:
-            ids = self.open_by_context.get(prev)
-            if ids is not None:
-                ids.discard(task_id)
-                if not ids:
+            tasks = self.open_by_context.get(prev)
+            if tasks is not None:
+                tasks.pop(task_id, None)
+                if not tasks:
                     del self.open_by_context[prev]
 
     @override
@@ -409,7 +410,8 @@ class _GroupTasks(InMemoryTaskStore):
         self._drop(task.id)
         if task.status.state not in convert.TERMINAL and task.context_id:
             self.open_by_task[task.id] = task.context_id
-            self.open_by_context.setdefault(task.context_id, set()).add(task.id)
+            waits = task.status.state in convert.INTERRUPTED
+            self.open_by_context.setdefault(task.context_id, {})[task.id] = waits
 
     @override
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
@@ -430,10 +432,27 @@ class _GroupApps:
         self.contexts: OrderedDict[str, None] = OrderedDict()
         self.running: Counter[str] = Counter()
 
-    def is_live(self, context_id: str) -> bool:
-        return self.running.get(context_id, 0) > 0 or bool(
-            self.tasks.open_by_context.get(context_id)
-        )
+    def spare_context(self) -> str | None:
+        """The context to drop from a full table: the oldest without open
+        tasks, else the oldest whose open tasks all wait for the client.
+        ``None`` if every one has a running turn or a task at work."""
+        waiting = None
+        for context_id in self.contexts:
+            if self.running.get(context_id, 0) > 0:
+                continue
+            tasks = self.tasks.open_by_context.get(context_id)
+            if tasks is None:
+                return context_id
+            if waiting is None and all(tasks.values()):
+                waiting = context_id
+        return waiting
+
+    def end_turn(self, context_id: str) -> None:
+        left = self.running.get(context_id, 0) - 1
+        if left <= 0:
+            self.running.pop(context_id, None)
+        else:
+            self.running[context_id] = left
 
 
 # a2a-sdk logs card contents, request errors (with contextId) and push URLs
@@ -665,9 +684,12 @@ class Facade:
     def _group_apps(self, group_id: str) -> _GroupApps:
         group = self._groups.get(group_id)
         if group is None:
-            if len(self._groups) >= MAX_GROUPS:
-                oldest_id = next(iter(self._groups))
-                self.forget_group(oldest_id)
+            while len(self._groups) >= MAX_GROUPS:
+                # Its running calls' contextIds would be free for other groups.
+                oldest = next((gid for gid, g in self._groups.items() if not g.running), None)
+                if oldest is None:
+                    break
+                self.forget_group(oldest)
             group = self._groups[group_id] = _GroupApps(self._http)
         return group
 
@@ -683,7 +705,10 @@ class Facade:
         if context_id is None or context_id in ("", group_id):
             return group_id
         if not CONTEXT_ID.fullmatch(context_id):
-            raise InvalidParamsError(message="invalid contextId")
+            raise InvalidParamsError(
+                message="invalid contextId: use 1 to 128 characters, only ASCII letters, "
+                "digits and . _ : -"
+            )
         owner = self.context_groups.get(context_id)
         if (owner is not None and owner != group_id) or (
             context_id != group_id
@@ -695,33 +720,29 @@ class Facade:
             group.contexts.move_to_end(context_id)
             return context_id
         while len(group.contexts) >= MAX_CONTEXTS:
-            idle = next((old for old in group.contexts if not group.is_live(old)), None)
-            if idle is None:
-                raise InvalidParamsError(message="too many active contexts in this group")
-            del group.contexts[idle]
-            if self.context_groups.get(idle) == group_id:
-                del self.context_groups[idle]
+            spare = group.spare_context()
+            if spare is None:
+                raise InvalidParamsError(
+                    message=f"{MAX_CONTEXTS} conversations of this group are still being "
+                    "answered: wait for one to end, cancel one, or send without a contextId"
+                )
+            del group.contexts[spare]
+            if self.context_groups.get(spare) == group_id:
+                del self.context_groups[spare]
         group.contexts[context_id] = None
         self.context_groups[context_id] = group_id
         return context_id
 
-    def begin_turn(self, group_id: str, task_id: str, context_id: str) -> None:
+    def begin_turn(self, group_id: str, task_id: str, context_id: str) -> _GroupApps:
+        """Count a running turn. Its end is counted on the group returned: the
+        group may be left and joined again meanwhile, with calls of its own."""
         group = self._group_apps(group_id)
         group.running[context_id] += 1
         self.task_contexts[task_id] = context_id
         self.task_contexts.move_to_end(task_id)
         while len(self.task_contexts) > MAX_TASK_CONTEXTS:
             self.task_contexts.popitem(last=False)
-
-    def end_turn(self, group_id: str, context_id: str) -> None:
-        group = self._groups.get(group_id)
-        if group is None:
-            return
-        left = group.running.get(context_id, 0) - 1
-        if left <= 0:
-            group.running.pop(context_id, None)
-        else:
-            group.running[context_id] = left
+        return group
 
     # -- ASGI --------------------------------------------------------------
 
