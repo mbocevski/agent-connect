@@ -284,6 +284,10 @@ async fn application<E: Effects + ?Sized>(
         e.accept_floor(event, grant).await?;
     }
     let Some(delivery) = made.delivery else {
+        if made.decision.verdict != Verdict::Drop {
+            e.record("done", None, None)?;
+            return Ok("done".into());
+        }
         e.record("dropped", None, None)?;
         // A replay counts too: it follows an attempt that rolled back, whose
         // count was given back (or a restart, which kept none).

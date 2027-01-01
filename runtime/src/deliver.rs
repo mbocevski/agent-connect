@@ -788,8 +788,9 @@ fn framed(
     Ok(delivery)
 }
 
-/// Keep a peer's Agent Card, and the name in it, once its delivery passed
-/// the SPEC §10.4 gate and the safety policy (`_keep_card`).
+/// Keep a peer's Agent Card, and its name when the member has none yet, once
+/// its delivery passed the SPEC §10.4 gate and the safety policy
+/// (`_keep_card`).
 fn keep_card(host: &dyn Host, delivery: &Stored) -> Result<(), Failure> {
     let identity = &delivery.identity;
     if delivery.kind != AGENT_CARD || identity == host.me() {
@@ -797,7 +798,8 @@ fn keep_card(host: &dyn Host, delivery: &Stored) -> Result<(), Failure> {
     }
     let body = Json::Object(delivery.body.clone());
     host.put_card(&delivery.group_id, identity, &body)?;
-    if let Some(Json::String(name)) = body.get("name")
+    if delivery.display_name.is_none()
+        && let Some(Json::String(name)) = body.get("name")
         && !name.is_empty()
     {
         let name: String = name.chars().take(MAX_CARD_NAME).collect();

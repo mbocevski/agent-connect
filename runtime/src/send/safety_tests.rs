@@ -279,6 +279,7 @@ fn received(group_id: &str, text: &str) -> Inbound {
         addressed: true,
         replayed: false,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested: false,
         progress: false,
@@ -734,7 +735,8 @@ fn a_replayed_message_took_no_slot_so_a_drop_gives_none_back() {
 fn changed_card(group: &str) -> Inbound {
     let mut m = received(group, "card");
     m.inner.insert("kind".into(), json!("a2a.agent_card"));
-    m.inner.insert("body".into(), json!({"name": "Agent"}));
+    m.inner
+        .insert("body".into(), json!({"name": "Agent", "description": "d"}));
     m.card_changed = true;
     m
 }

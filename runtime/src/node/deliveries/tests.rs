@@ -643,11 +643,16 @@ async fn an_ending_connections_delivery_is_dropped_and_audited() {
 }
 
 /// A peer's Agent Card is kept once delivered, and the name in it becomes
-/// the member's display name.
+/// the member's display name when the member has none yet.
 #[tokio::test(flavor = "current_thread")]
 async fn an_agent_card_is_kept_with_its_name() {
     let (_dir, node, group, _timer) = opened();
     member(&node, &group, false);
+    write(
+        &node,
+        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
+        &[],
+    );
     receive(
         &node,
         &group,
@@ -679,6 +684,11 @@ async fn an_agent_card_is_kept_with_its_name() {
 async fn an_agent_card_keeps_its_bytes_and_cleans_the_members_name() {
     let (_dir, node, group, _timer) = opened();
     member(&node, &group, false);
+    write(
+        &node,
+        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
+        &[],
+    );
     let raw = r#"{"name": "\u202e  Scout\u001b[2J\u2028bot  "}"#;
     receive(&node, &group, "m-0", "a2a.agent_card", raw);
     let a = Recorder::new("a", Mode::Ack);
@@ -697,6 +707,11 @@ async fn an_agent_card_keeps_its_bytes_and_cleans_the_members_name() {
     );
     assert_eq!(card, [[text("\u{202e}  Scout\x1b[2J\u{2028}bot  ")]]);
 
+    write(
+        &node,
+        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
+        &[],
+    );
     receive(
         &node,
         &group,
@@ -1750,4 +1765,44 @@ async fn an_adapter_stuck_in_an_event_still_gets_its_messages() {
     assert_eq!(hole.msg_ids(), ["m-0", "m-1"]);
     assert_eq!(a.msg_ids(), hole.msg_ids());
     assert_eq!(hole.events.load(Ordering::SeqCst), 1, "and still is");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keep_card_sets_the_name_only_when_the_member_has_none() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    write(
+        &node,
+        &format!("UPDATE members SET display_name = 'Newer' WHERE identity = '{PEER}'"),
+        &[],
+    );
+    receive(
+        &node,
+        &group,
+        "m-old",
+        "a2a.agent_card",
+        r#"{"name": "Older", "description": "d"}"#,
+    );
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-old"]);
+    assert_eq!(
+        query(
+            &node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        ),
+        [[text("Newer")]],
+        "an older pending card does not clobber a name already recorded"
+    );
+    assert_eq!(
+        query(
+            &node,
+            &format!(
+                "SELECT json_extract(card, '$.name') FROM agent_cards WHERE identity = '{PEER}'"
+            ),
+        ),
+        [[text("Older")]],
+        "the card itself is still kept"
+    );
 }

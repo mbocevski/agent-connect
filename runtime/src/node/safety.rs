@@ -300,6 +300,7 @@ mod tests {
             addressed: true,
             replayed: false,
             card_changed: false,
+            card_held: false,
             card_problem: String::new(),
             requested: false,
             progress: false,

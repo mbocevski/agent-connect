@@ -111,6 +111,7 @@ fn the_policy_messages_hide_their_inner_message() {
         addressed: true,
         replayed: false,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested: false,
         progress: false,

@@ -20,6 +20,10 @@ use serde_json::Value;
 
 #[path = "common/log_hygiene.rs"]
 mod log_hygiene;
+#[path = "common/replay.rs"]
+mod replay;
+
+const FILE: &str = "runtime-deliver.json";
 
 const START: i64 = 1_735_689_600;
 
@@ -447,8 +451,8 @@ impl Workers for Running<'_> {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn delivering_asks_what_the_python_asks() {
+#[test]
+fn delivering_asks_what_the_python_asks() {
     log_hygiene::capture();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -460,12 +464,17 @@ async fn delivering_asks_what_the_python_asks() {
     let Some(Json::Array(ordered)) = ordered.get("cases") else {
         panic!("cases");
     };
-    let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() > 200);
-    let (mut failed, mut workers) = (0, 0);
-    for (case, ordered) in cases.iter().zip(ordered) {
-        let fake = Fake::new(case, ordered);
-        let want = &case["want"];
+    assert!(v["cases"].as_array().unwrap().len() > 200);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut idx, mut failed, mut workers) = (0usize, 0usize, 0usize);
+    replay::check(FILE, &["want"], |case| {
+        let ordered_case = &ordered[idx];
+        idx += 1;
+        let fake = Fake::new(case, ordered_case);
+        let mut want = serde_json::Map::new();
         let result = if case["run"] == "start" {
             let mut settled: Settled = case["settled"]
                 .as_object()
@@ -479,45 +488,44 @@ async fn delivering_asks_what_the_python_asks() {
                 .iter()
                 .map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()))
                 .collect();
-            let mut workers = Running {
+            let mut running_workers = Running {
                 fake: &fake,
                 running,
             };
-            let result = start(&fake, &mut settled, &mut workers).await;
-            let want_settled: Settled = want["settled"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(g, n)| (g.clone(), (Fake::strings(n), fake.cursors.generation(g))))
+            let res = rt.block_on(start(&fake, &mut settled, &mut running_workers));
+            let settled_json: serde_json::Map<String, Value> = settled
+                .into_iter()
+                .map(|(g, (n, _))| (g, serde_json::json!(n)))
                 .collect();
-            assert_eq!(settled, want_settled, "{case}");
-            result
+            want.insert(
+                "calls".into(),
+                serde_json::json!(*fake.calls.lock().unwrap()),
+            );
+            want.insert("failed".into(), Value::Bool(res.is_err()));
+            want.insert("settled".into(), Value::Object(settled_json));
+            res
         } else {
             workers += 1;
             let mut backoff = Backoff::new(1.0, 300.0, 2.0, Rng::seeded([7; 32])).unwrap();
-            let result = deliver_group(&fake, "g", "a", &mut backoff).await;
-            assert_eq!(
-                fake.cursors.after("g", "a"),
-                want["cursor"].as_i64().unwrap(),
-                "{case}"
+            let res = rt.block_on(deliver_group(&fake, "g", "a", &mut backoff));
+            want.insert(
+                "calls".into(),
+                serde_json::json!(*fake.calls.lock().unwrap()),
             );
-            assert_eq!(
-                fake.cursors.generation("g"),
-                want["generation"].as_u64().unwrap(),
-                "{case}"
+            want.insert("failed".into(), Value::Bool(res.is_err()));
+            want.insert(
+                "cursor".into(),
+                serde_json::json!(fake.cursors.after("g", "a")),
             );
-            result
+            want.insert(
+                "generation".into(),
+                serde_json::json!(fake.cursors.generation("g")),
+            );
+            res
         };
-        let want_calls: Vec<String> = want["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(*fake.calls.lock().unwrap(), want_calls, "{case}");
-        assert_eq!(result.is_err(), want["failed"].as_bool().unwrap(), "{case}");
         failed += usize::from(result.is_err());
-    }
+        serde_json::json!({"want": Value::Object(want)})
+    });
     assert!(failed > 40 && workers > 70);
     log_hygiene::check(
         &v,
@@ -528,4 +536,50 @@ async fn delivering_asks_what_the_python_asks() {
             "group_delivery_stalled",
         ],
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keep_card_sets_display_name_only_when_the_member_has_none() {
+    for (existing, sets_name) in [(Value::Null, true), (serde_json::json!("Already"), false)] {
+        let case = serde_json::json!({
+            "run": "deliver_group",
+            "names": ["a"],
+            "cursor": 0,
+            "answers": {
+                "pending": [[{
+                    "seq": 1,
+                    "msg_id": "m1",
+                    "group_id": "g",
+                    "delivery": {
+                        "group_id": "g",
+                        "msg_id": "m1",
+                        "kind": "a2a.agent_card",
+                        "body": {"name": "CardName", "description": "d"},
+                        "sender": {"identity": "ac:v0:p", "instance_id": "00", "verified": false, "trust": "unverified"},
+                        "to": [],
+                        "addressed_to_me": false,
+                        "scope": "s",
+                        "trust_state": {"verified": false},
+                        "origin": "agent",
+                        "hop": 0,
+                        "inner": {"kind": "a2a.agent_card", "body": {"name": "CardName", "description": "d"}},
+                        "untrusted": true,
+                        "frame_text": true,
+                        "tier": null
+                    }
+                }], []],
+                "members": [[{"identity": "ac:v0:p", "verified": false, "display_name": existing}]]
+            }
+        });
+        let ordered = json(&case);
+        let fake = Fake::new(&case, &ordered);
+        let mut backoff = Backoff::new(1.0, 300.0, 2.0, Rng::seeded([7; 32])).unwrap();
+        deliver_group(&fake, "g", "a", &mut backoff).await.unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.starts_with("put_card:g:ac:v0:p:")));
+        assert_eq!(
+            calls.contains(&"display_name:g:ac:v0:p:CardName".to_owned()),
+            sets_name
+        );
+    }
 }

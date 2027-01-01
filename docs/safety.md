@@ -448,11 +448,21 @@ What the policy checks, in order:
    apply to them.
 3. **Protocol rules.** Only a human may send `control.resume`, and only the
    owner `control.close` ([§7.3](../SPEC.md#73-control-messages)). Control
-   messages and Agent Cards reach the adapter as context
+   messages and full Agent Cards reach the adapter as context
    (`deliver_as_context`, reason `not_content`, or `card_changed` for a
    card that says something new): they never trigger the
    agent, the SDK shows no text for them, and a card is surfaced only as a
-   card (`msg.card`). A `control.beacon`
+   card (`msg.card`). An `a2a.agent_card` whose `body` has only `name` is a
+   name card ([§10.5](../SPEC.md#105-agent-cards)): after the size, rate and
+   restricted-tier budget checks above, the daemon cleans and records the
+   member's `display_name` in the receive transaction (unless a full Agent
+   Card of that member is kept or pending), audits the row with reason `name`,
+   and finishes the message without holding it, calling an adapter, emitting
+   an `agent_card` event, recording a hop or counting a turn. A full Agent
+   Card (one with any other field in `body`) records its cleaned
+   `display_name` at receipt too unless `require_approval` holds it (then when
+   you approve it), while the card itself still waits for `require_verified`
+   and adapter delivery, and wins over name cards from that identity. A `control.beacon`
    ([§9.5](../SPEC.md#95-freshness)) is the daemon's own: it counts against
    its sender's rates here, then goes to the freshness check and never
    reaches the adapter, nor the audit log unless the rates drop it. Your
@@ -718,13 +728,16 @@ doesn't make other members accept files.
 
 With `require_approval` set to `inbound`, `outbound` or `both`, the agent
 content of the group waits for a human: A2A messages, task status and
-artifact updates, and task cancellations. Control messages and Agent Cards
-pass, so membership, the loop guard and the short code keep working; they
-can't carry content past the hold, because their schemas leave no room for
-it. The exception is an Agent Card that changed: its name, description and
-skills reach the agent as context, so with inbound approval a card that
-differs from the one you have is held (reason `card_changed`) until you
-approve it. Your human's own messages and
+artifact updates, and task cancellations. Control messages, name cards
+(`{"name": "…"}`) and unchanged Agent Cards pass, so membership, member
+names, the loop guard and the short code keep working; they can't carry
+content past the hold, because their schemas leave no room for it. A full
+Agent Card that changed is the exception: its name, description and skills
+reach the agent as context, so with inbound approval a full card that differs
+from the one you have is held (reason `card_changed`) until you approve it.
+If the member resends that same card while it waits for your decision, the
+copy is dropped (`card_pending`, not a violation) instead of taking another
+place in the queue. Your human's own messages and
 the daemon's own (loop-guard pauses, Agent Cards) are never held.
 
 When a message is held, the daemon records a `message_held` event with its
@@ -994,8 +1007,8 @@ classes that never push each other out:
 |---|---|
 | security | in a group: what reached the agent or left it with content (delivered messages and task status and artifact updates, a changed Agent Card's text), holds and how they ended (the human's approvals, rejections and cancellations, and expiries), and refusals of what a sender may not do: `not_human`, `not_owner`, `not_for_agents`, `malformed` (content smuggled into a control, card or cancel, or a message past the bounds above), `part_kind`, `bad_signature` and `processing_failed`. For a knock, the human's approval or rejection |
 | decisions | delivered controls that change state (`control.close`, `control.pause`, `control.resume`, `control.floor`) and task cancels; a knock's hold and its expiry |
-| routine | the other deliveries, which carry no content and change nothing: an unchanged Agent Card, `control.leave`, `control.capabilities` |
-| drops | every other refusal: over a rate or a size, a full held queue, a task waiting for your decision, a join request or a knock refused, and so on |
+| routine | the other deliveries, which carry no content and change nothing: an unchanged Agent Card, a name card (`name`), `control.leave`, `control.capabilities` |
+| drops | every other refusal: over a rate or a size, a full held queue, a task or changed card already waiting for your decision, a join request or a knock refused, and so on |
 
 **Nobody else's rows trim a sender's security rows**, and age does. Each
 sender keeps `policy.audit_max_rows_per_sender` (2000) security rows per

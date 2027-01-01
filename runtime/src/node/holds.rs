@@ -464,9 +464,19 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             // it arrived.
             return Ok(());
         }
-        if delivery.get("addressed_to_me") == Some(&Json::Bool(true))
-            && HeldRoutes::group_active(self, &item.group_id)?
+        let active = HeldRoutes::group_active(self, &item.group_id)?;
+        if active
+            && delivery.get("kind") == Some(&Json::String("a2a.agent_card".into()))
+            && item.sender != self.t.node.me()
+            && let Some(Json::String(name)) = delivery.get("body").and_then(|b| b.get("name"))
+            && !name.is_empty()
         {
+            let name: String = name.chars().take(crate::schemas::MAX_CARD_NAME).collect();
+            self.stored(|tx| {
+                store::membership::set_display_name(tx, &item.group_id, &item.sender, &name)
+            })?;
+        }
+        if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) && active {
             // The delivery's hop, as the decision wrote it: a whole number.
             let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
             super::decide::triggered(self.t, &item.group_id, hop, &item.msg_id, &item.sender)?;

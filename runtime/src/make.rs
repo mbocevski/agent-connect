@@ -99,6 +99,20 @@ pub trait Making {
     fn inbound(&self, m: &Inbound) -> Decision;
     /// Whether an Agent Card differs from the one kept.
     fn card_changed(&self, identity: &str, inner: &Map<String, Value>) -> bool;
+    /// Whether this Agent Card is already held for approval from `identity`.
+    fn card_held(&self, identity: &str, inner: &Map<String, Value>) -> bool;
+    /// Record the sender's display name from a received card (`name_card` says
+    /// whether it is a name-only card, ignored when a real card is kept).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn record_card_name(
+        &self,
+        sender: &Instance,
+        name: &str,
+        name_card: bool,
+    ) -> Result<(), Failure>;
     /// An unusable card's problem, or empty. `plaintext` is the message as
     /// received, so the card's body is read in its keys' order.
     fn card_problem(&self, inner: &Map<String, Value>, plaintext: &[u8]) -> String;
@@ -262,8 +276,9 @@ pub fn make<M: Making + ?Sized>(
         ),
     };
     let requested = facts.granting.is_some();
-    let guard_hop =
-        (inner.get("origin").and_then(Value::as_str) != Some("human")).then_some(facts.hop);
+    let name_card = crate::policy::is_name_card(&inner);
+    let guard_hop = (!name_card && inner.get("origin").and_then(Value::as_str) != Some("human"))
+        .then_some(facts.hop);
     let mut message = Inbound {
         group_id: m.group_id().to_owned(),
         sender: identity.to_owned(),
@@ -276,6 +291,7 @@ pub fn make<M: Making + ?Sized>(
         addressed: facts.addressed,
         replayed,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested,
         progress: requested && !facts.trigger,
@@ -296,8 +312,11 @@ pub fn make<M: Making + ?Sized>(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    message.card_changed = m.card_changed(identity, &inner);
-    message.card_problem = m.card_problem(&inner, plaintext);
+    if !name_card {
+        message.card_changed = m.card_changed(identity, &inner);
+        message.card_held = message.card_changed && m.card_held(identity, &inner);
+        message.card_problem = m.card_problem(&inner, plaintext);
+    }
     message.admitted = true;
     let mut decision = m.inbound(&message);
     if decision.verdict != Verdict::Drop
@@ -323,13 +342,32 @@ pub fn make<M: Making + ?Sized>(
             hop: guard_hop,
         });
     }
-    let hop = facts.hop;
-    m.record_hop(msg_id, hop)?;
+    let sender = Instance {
+        identity: identity.to_owned(),
+        instance_id: instance.to_owned(),
+        mailbox_id: event["sender"]["mailbox_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
     let empty = Map::new();
     let body = inner
         .get("body")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
+    if name_card {
+        if let Some(name) = body.get("name").and_then(Value::as_str) {
+            m.record_card_name(&sender, name, true)?;
+        }
+        return Ok(Made {
+            delivery: None,
+            decision,
+            kind,
+            hop: None,
+        });
+    }
+    let hop = facts.hop;
+    m.record_hop(msg_id, hop)?;
     if REQUEST_KINDS.contains(&raw_kind) && facts.addressed && identity != m.me() {
         m.record_asked(msg_id, request_task(raw_kind, body), identity)?;
     }
@@ -355,6 +393,12 @@ pub fn make<M: Making + ?Sized>(
         let terminal = TERMINAL_STATES.contains(&state.as_str());
         m.task_entered(granting, identity, &state, terminal)?;
     }
+    if raw_kind == "a2a.agent_card"
+        && decision.delivered()
+        && let Some(name) = body.get("name").and_then(Value::as_str)
+    {
+        m.record_card_name(&sender, name, false)?;
+    }
     // The inner message as received, keys in order; a schema's reshaped
     // body in its place.
     let mut ordered = pyjson::loads(plaintext, MAX_DEPTH).unwrap_or(Json::Null);
@@ -377,14 +421,6 @@ pub fn make<M: Making + ?Sized>(
             }
         }
     }
-    let sender = Instance {
-        identity: identity.to_owned(),
-        instance_id: instance.to_owned(),
-        mailbox_id: event["sender"]["mailbox_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-    };
     let verified = m.verified(&sender);
     let (trust, anchor) = m.trust_of(identity, verified);
     let to = match inner.get("to") {

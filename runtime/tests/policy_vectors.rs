@@ -160,6 +160,7 @@ fn decision_sequences_answer_as_the_python() {
                         addressed: flag(step, "addressed"),
                         replayed: flag(step, "replayed"),
                         card_changed: false,
+                        card_held: false,
                         card_problem: step["card_problem"].as_str().unwrap().into(),
                         requested: flag(step, "requested"),
                         progress: flag(step, "progress"),

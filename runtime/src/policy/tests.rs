@@ -40,6 +40,7 @@ fn inbound(inner: Map<String, Value>, sender: &str) -> Inbound {
         addressed: true,
         replayed: false,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested: true,
         progress: false,
@@ -207,7 +208,7 @@ fn require_approval_holds_content_but_not_controls() {
         d.inbound(&inbound(pause, ALICE)),
         Decision::as_context("not_content")
     );
-    let card = obj(json!({"kind": "a2a.agent_card", "body": {"name": "x"}}));
+    let card = obj(json!({"kind": "a2a.agent_card", "body": {"name": "x", "description": "d"}}));
     assert_eq!(
         d.inbound(&inbound(card, ALICE)),
         Decision::as_context("not_content")
@@ -230,7 +231,7 @@ fn require_approval_holds_content_but_not_controls() {
 fn a_changed_card_is_held_only_while_approval_is_on() {
     let mut d = Daemon::new();
     let mut card = inbound(
-        obj(json!({"kind": "a2a.agent_card", "body": {"name": "x"}})),
+        obj(json!({"kind": "a2a.agent_card", "body": {"name": "x", "description": "d"}})),
         ALICE,
     );
     card.card_changed = true;
@@ -834,7 +835,7 @@ fn a_held_queue_that_declines_lets_the_rest_of_the_policy_decide() {
     d.update(json!({"require_approval": "both"}), None);
     let mut decline = |_: &HoldRequest<'_>| None;
     let mut card = inbound(
-        obj(json!({"kind": "a2a.agent_card", "body": {"name": "x"}})),
+        obj(json!({"kind": "a2a.agent_card", "body": {"name": "x", "description": "d"}})),
         ALICE,
     );
     card.card_changed = true;
@@ -883,4 +884,42 @@ fn replacing_an_unknown_knob_changes_nothing() {
         .replaced("require_approval", json!("inbound"));
     assert_eq!(changed.get("require_approval"), Some(&json!("inbound")));
     assert_ne!(changed, settings);
+}
+
+#[test]
+fn a_name_card_is_never_held_and_a_card_with_any_other_field_still_is() {
+    let mut d = Daemon::new();
+    for mode in ["off", "inbound", "outbound", "both"] {
+        d.update(json!({"require_approval": mode}), None);
+        let mut name_only = inbound(
+            obj(json!({"kind": "a2a.agent_card", "body": {"name": "Scout"}})),
+            ALICE,
+        );
+        name_only.card_changed = true;
+        name_only.hop = 99;
+        assert_eq!(
+            d.inbound(&name_only),
+            Decision::as_context("name"),
+            "mode {mode}"
+        );
+
+        let mut with_desc = inbound(
+            obj(json!({"kind": "a2a.agent_card", "body": {"name": "Scout", "description": "d"}})),
+            ALICE,
+        );
+        with_desc.card_changed = true;
+        let expected = if matches!(mode, "inbound" | "both") {
+            Decision::hold("card_changed")
+        } else {
+            Decision::as_context("card_changed")
+        };
+        assert_eq!(d.inbound(&with_desc), expected, "real card in {mode}");
+
+        let mut with_extra = inbound(
+            obj(json!({"kind": "a2a.agent_card", "body": {"name": "Scout", "extra": 1}})),
+            ALICE,
+        );
+        with_extra.card_changed = true;
+        assert_eq!(d.inbound(&with_extra), expected, "extra field in {mode}");
+    }
 }

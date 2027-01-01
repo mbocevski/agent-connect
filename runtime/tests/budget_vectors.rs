@@ -180,6 +180,7 @@ fn the_tier_budgets_decide_as_the_python_does() {
                     addressed: true,
                     replayed: step["replayed"].as_bool().unwrap(),
                     card_changed: false,
+                    card_held: false,
                     card_problem: String::new(),
                     requested: step["requested"].as_bool().unwrap(),
                     progress: false,

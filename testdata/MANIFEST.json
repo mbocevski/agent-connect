@@ -114,9 +114,9 @@
       "frozen": "bdc13b485d93659a822e32c1c19015e98644468b9d159efc42934ca8f47a9a3c"
     },
     "runtime-deliver.json": {
-      "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. The Rust runtime checks it (runtime/tests/deliver_vectors.rs).",
+      "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, keeping a delivered Agent Card (setting display_name only when the member has none yet), each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. Recorded from the Python runtime and updated by runtime/tests/deliver_vectors.rs (TESTING.md).",
       "suites": ["rust"],
-      "frozen": "5dbab36be9b4dc9b45b0b6c78796e9027a65e40d97bfbd4afcc2cae2612f164d"
+      "written_by": "runtime/tests/deliver_vectors.rs"
     },
     "runtime-emit.json": {
       "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, and the ids batched. The Rust runtime checks it (runtime/tests/emit_vectors.rs).",
@@ -174,9 +174,9 @@
       "frozen": "cf291373a1675ab43689fdd04fff4b3fb4d23af0ee8ab8c266e1ec2828ed5dd4"
     },
     "runtime-make.json": {
-      "description": "Engine._make_delivery, a received application message's safety decision and delivery, for inner messages of each kind and malformed ones across the task facts, a connection ending, the policy's admission and decision and the floor's judgement: the questions it asked in order with the policy facts it filled, the decision, and Delivery.to_json's JSON text. The Rust runtime checks it (runtime/tests/make_vectors.rs).",
+      "description": "Engine._make_delivery, a received application message's safety decision and delivery, for inner messages of each kind, minimal name cards (at and around the 80-character name cap) and malformed ones across the task facts, a connection ending, the policy's admission and decision and the floor's judgement: the questions it asked in order with the policy facts it filled, the decision, and Delivery.to_json's JSON text. Recorded from the Python runtime and updated by runtime/tests/make_vectors.rs (TESTING.md).",
       "suites": ["rust"],
-      "frozen": "306a1d12b3d7fb914bca43c2a5b237f8edca0b380bce67b738fcd752f044f5a9"
+      "written_by": "runtime/tests/make_vectors.rs"
     },
     "runtime-notify.json": {
       "description": "Engine._notify_group, one group's events to one adapter, and Engine._start_event_workers, which group and adapter gets an events worker, against a stand-in engine: events of a group or of none, human-only ones among them, the adapter taken out, an adapter that raises, events every adapter has or not, held groups and changed adapter lists, and a store error at each call that can fail: every call in order, whether it ended on an error, and the settled lists left. The Rust runtime checks it (runtime/tests/notify_vectors.rs).",
