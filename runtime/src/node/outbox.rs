@@ -30,6 +30,7 @@
 //! So does this instance's leave proposal ([`super::proposals`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -50,8 +51,8 @@ use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
 use crate::send::{self, AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop};
-use crate::store::outbox::{self, OutboxRow};
-use crate::store::{self, GroupRow, membership};
+use crate::store::outbox::{self, Handled, OutboxRow};
+use crate::store::{self, GroupRow, inbox, membership};
 use crate::worker::{self, Sched, WorkerHost};
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
@@ -69,6 +70,11 @@ pub(super) fn unit(rng: &Rng) -> f64 {
 /// What the outbox worker keeps on the node.
 pub(super) struct OutboxState {
     sched: Mutex<Scheduler>,
+    /// The last message the relay took, and its mark ([`outbox::ON_THE_WAY`]),
+    /// until its row ends.
+    took: Mutex<Option<(String, u64)>>,
+    /// The largest mark remembered, 0 if none is.
+    largest_mark: AtomicU64,
     /// Called each time a message's run has read its group's epoch, for a
     /// test to move the group on before the message is sealed.
     #[cfg(test)]
@@ -84,6 +90,8 @@ impl OutboxState {
     pub(super) fn new(rng: Rng) -> Self {
         Self {
             sched: Mutex::new(Scheduler::new(Box::new(move || unit(&rng)))),
+            took: Mutex::new(None),
+            largest_mark: AtomicU64::new(0),
             #[cfg(test)]
             epoch_read: Mutex::new(None),
             #[cfg(test)]
@@ -133,7 +141,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let frame: Value =
             serde_json::from_str(&pyjson::dumps(frame)).map_err(|_| Stop::Error("frame".into()))?;
         match self.link.request(&frame, msg_id, || {}).await {
-            Ok(_) => Ok(Ok(())),
+            Ok(answer) => {
+                let mark = answer.get(crate::relay::FRAMES_KEY).and_then(Value::as_u64);
+                *lock(&self.outbox.took) = mark.map(|mark| (msg_id.to_owned(), mark));
+                Ok(Ok(()))
+            }
             Err(RelayError::Refused {
                 code,
                 current_epoch,
@@ -155,6 +167,66 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Err(RelayError::NotSigned(_)) => Err(Stop::Error("not_signed".into())),
             // The link checked its URL when it was made.
             Err(RelayError::BadUrl(_)) => Err(Stop::Error("bad_relay_url".into())),
+        }
+    }
+
+    /// The frames handled, as the marks of messages are compared with them.
+    pub(super) fn handled(&self) -> Handled {
+        let connections = self.link.connections();
+        Handled {
+            frames: self.frames_counted().1,
+            caught_up: connections > 0 && self.drained() == connections,
+        }
+    }
+
+    /// The relay took the message of `row`, whose row ends in `t`
+    /// ([`outbox::taken`]).
+    fn message_taken(&self, tx: &mut dyn Tx, row: &OutboxRow) -> Result<(), StorageError> {
+        let msg_id = row.payload.get("msg_id").map(send::py_str);
+        let took = lock(&self.outbox.took).clone();
+        let Some((_, mark)) = took.filter(|(id, _)| Some(id) == msg_id.as_ref()) else {
+            return Ok(());
+        };
+        if outbox::taken(tx, row, mark, self.handled())? {
+            self.outbox
+                .largest_mark
+                .fetch_max(mark.max(1), Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// After a restart ([`outbox::recover_taken`]).
+    pub(super) fn recover_taken(&self) -> Result<(), Failure> {
+        if self.tx(outbox::recover_taken)? {
+            self.outbox.largest_mark.store(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// After each frame: once all that a remembered message waited for is
+    /// handled, none is remembered. Left behind, one would count as on its way
+    /// at the next reconnect. A failure is tried again after the next frame.
+    pub(super) fn forget_taken(&self) {
+        // Judged in the transaction, as a message is remembered in its own.
+        let over = || {
+            !self
+                .handled()
+                .owes(self.outbox.largest_mark.load(Ordering::SeqCst))
+        };
+        if self.outbox.largest_mark.load(Ordering::SeqCst) == 0 || !over() {
+            return;
+        }
+        let forgotten = self.tx(|tx| {
+            if over() {
+                outbox::forget_taken(tx)?;
+                self.outbox.largest_mark.store(0, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        if let Err(failure) = forgotten {
+            // Cleared, perhaps, in a transaction that then failed.
+            self.outbox.largest_mark.fetch_max(1, Ordering::SeqCst);
+            tracing::warn!(reason = %failure.reason, "taken_messages_not_forgotten");
         }
     }
 
@@ -451,6 +523,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
                 outbox::REFUSED => outbox::set_refused(tx, row.seq, None),
                 _ => outbox::update(tx, row.seq, None, Some(state)),
             })?;
+            if state == "done" && row.kind == "app" {
+                t.stored(|tx| self.node.message_taken(tx, row))?;
+            }
             unsent.map_or(Ok(()), |(group_id, msg_id)| {
                 super::floor::unsent(t, group_id, msg_id)
             })
@@ -967,7 +1042,12 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         sealed: u64,
         late: bool,
     ) -> Result<Conflict, Stop> {
-        self.update_outbox(seq, Some(payload), None)?;
+        // It was never sent, so its hop is worked out as a new message's.
+        let msg_id = payload.get("msg_id").map_or_else(String::new, send::py_str);
+        self.node.outbox_stored(|tx| {
+            inbox::from_before(tx, group_id, &msg_id)?;
+            outbox::update(tx, seq, Some(payload), None)
+        })?;
         let (at, leaving) =
             self.core(group_id, |_, g| Ok((g.epoch(), g.has_pending_proposals())))?;
         if leaving {
@@ -1071,6 +1151,43 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     fn unsealed(&mut self, seq: i64) -> Result<bool, Stop> {
         let tx = self.t.lend();
         outbox::unsealed(&**tx, seq).map_err(retried)
+    }
+
+    /// One more than the largest hop it names as known now, and not below the
+    /// one it was queued with. That one counts no more once a resume was
+    /// handled since, or the relay refused the message, which was never sent
+    /// then: the last trigger's does, as for a new message. With this person's
+    /// own resume behind it in the lane it goes out before it, and keeps its
+    /// hop, as does the guard's pause, which tells of the old episode. A
+    /// person's message (or daemon control) has hop 0 and keeps it.
+    fn hop_seal(&mut self, group_id: &str, inner: &mut Json, row: &OutboxRow) -> Result<(), Stop> {
+        let msg_id = &row
+            .payload
+            .get("msg_id")
+            .map_or_else(String::new, send::py_str);
+        let now = self.t.now_secs();
+        let mut tx = self.t.lend();
+        let before = inbox::only_from_before(&**tx, group_id, &[msg_id]).map_err(retried)?;
+        if outbox::guard_pause(row)
+            || (before && outbox::resume_behind(&**tx, group_id, row.seq).map_err(retried)?)
+        {
+            return Ok(());
+        }
+        let map = Value::from(&*inner);
+        let queued = map.get("hop").and_then(Value::as_i64).unwrap_or(0);
+        let hop = if queued == 0 {
+            0
+        } else {
+            let refs = map.as_object().map_or_default(super::decide::refs);
+            let least = if before {
+                super::send::after_trigger(&**tx, group_id).map_err(retried)?
+            } else {
+                queued
+            };
+            super::send::hop_after(&**tx, group_id, &refs, least).map_err(retried)?
+        };
+        send::set(inner, "hop", hop.into());
+        inbox::sealed_hop(&mut **tx, group_id, msg_id, hop, now).map_err(retried)
     }
 
     /// A beacon's body is the epoch it goes in and this instance's clock
@@ -1330,6 +1447,312 @@ pub(super) mod tests {
             [vec![SqlValue::Integer(1)]]
         );
         assert!(env["ct"].as_str().is_some_and(|ct| !ct.is_empty()));
+    }
+
+    /// A message queued before a resume that goes out after it has the hop of
+    /// a first answer, for its sender and the others alike. One with the
+    /// person's own resume behind it in the lane goes first, and keeps its
+    /// hop, as the guard's pause does.
+    #[tokio::test]
+    async fn a_message_that_goes_out_after_a_resume_starts_the_count_again() {
+        for (resumed, behind, kind, sent, known) in [
+            (false, false, "a2a.message", 4, 4),
+            (true, false, "a2a.message", 1, 1),
+            (true, true, "a2a.message", 4, -1),
+            (true, false, "control.pause", 4, -1),
+        ] {
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
+            let msg_id = queue(&node, &group);
+            write(
+                &node,
+                &format!(
+                    "UPDATE outbox SET payload = json_set(payload, '$.inner.hop', 4, \
+                     '$.inner.kind', '{kind}', '$.inner.body.reason', 'loop_guard') \
+                     WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                ),
+            );
+            write(&node, "UPDATE hops SET hop = 4");
+            if resumed {
+                node.stored(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
+                    .unwrap();
+            }
+            if behind {
+                let mut resume = message(&group);
+                resume.kind = "control.resume".into();
+                resume.origin = "human".into();
+                resume.body = json_object! {};
+                node.queue_message(&resume).unwrap();
+            }
+            let relay = async {
+                let frame = next(&mut peer).await;
+                assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+                let inner = query(
+                    &node,
+                    &format!(
+                        "SELECT json_extract(payload, '$.inner.hop') FROM outbox \
+                         WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                    ),
+                );
+                say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                inner
+            };
+            let ((), inner) = tokio::join!(step(&node), relay);
+            assert_eq!(inner, [vec![SqlValue::Integer(sent)]], "{kind} {behind}");
+            assert_eq!(
+                query(
+                    &node,
+                    &format!("SELECT hop FROM hops WHERE msg_id = '{msg_id}'")
+                ),
+                [vec![SqlValue::Integer(known)]],
+                "{kind} {behind}"
+            );
+        }
+    }
+
+    /// A chain of agent messages queued before a resume counts up as each is
+    /// sealed, a person's message keeps hop 0, and a burst without `reply_to`
+    /// still counts a trigger received since the resume.
+    #[tokio::test]
+    async fn a_chain_or_burst_sealed_after_a_resume_counts_by_the_ordinary_rule() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let mut human = message(&group);
+        human.origin = "human".into();
+        let super::super::send::Queued::Done(h_id, _) = node.queue_message(&human).unwrap() else {
+            panic!();
+        };
+        let mut chain = Vec::new();
+        let mut prev = h_id.clone();
+        for _ in 0..3 {
+            let mut m = message(&group);
+            m.reply_to = Some(vec![prev]);
+            let super::super::send::Queued::Done(id, _) = node.queue_message(&m).unwrap() else {
+                panic!();
+            };
+            prev = id.clone();
+            chain.push(id);
+        }
+        let burst = [queue(&node, &group), queue(&node, &group)];
+        node.stored(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
+            .unwrap();
+        // Seal the person's message and the 3-step chain: 0, 1, 2, 3.
+        for (expected, msg_id) in [
+            (0_i64, &h_id),
+            (1, &chain[0]),
+            (2, &chain[1]),
+            (3, &chain[2]),
+        ] {
+            let relay = async {
+                let frame = next(&mut peer).await;
+                assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+                let sent = query(
+                    &node,
+                    &format!(
+                        "SELECT json_extract(payload, '$.inner.hop') FROM outbox \
+                         WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                    ),
+                );
+                say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                sent
+            };
+            let ((), sent) = tokio::join!(step(&node), relay);
+            assert_eq!(sent, [vec![SqlValue::Integer(expected)]]);
+            assert_eq!(
+                query(
+                    &node,
+                    &format!("SELECT hop FROM hops WHERE msg_id = '{msg_id}'")
+                ),
+                [vec![SqlValue::Integer(expected)]]
+            );
+        }
+        // Now a message triggers this instance at hop 2 before the burst seals.
+        node.stored(|tx| store::kv::set(tx, &format!("trigger_hop/{group}"), "2"))
+            .unwrap();
+        for msg_id in &burst {
+            let relay = async {
+                let frame = next(&mut peer).await;
+                assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+                let sent = query(
+                    &node,
+                    &format!(
+                        "SELECT json_extract(payload, '$.inner.hop') FROM outbox \
+                         WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+                    ),
+                );
+                say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                sent
+            };
+            let ((), sent) = tokio::join!(step(&node), relay);
+            assert_eq!(sent, [vec![SqlValue::Integer(3)]]);
+        }
+    }
+
+    /// The hop of `msg_id` in its stored payload and as the group knows it.
+    fn hops_of(node: &Memory, msg_id: &str) -> [SqlValue; 2] {
+        [
+            format!(
+                "SELECT json_extract(payload, '$.inner.hop') FROM outbox \
+                 WHERE json_extract(payload, '$.msg_id') = '{msg_id}'"
+            ),
+            format!("SELECT hop FROM hops WHERE msg_id = '{msg_id}'"),
+        ]
+        .map(|sql| query(node, &sql)[0][0].clone())
+    }
+
+    /// Any agent's message takes its hop as it is sealed: one more than what
+    /// it names as known then, and not below the one it was queued with.
+    #[tokio::test]
+    async fn a_message_counts_what_it_names_as_it_is_sealed() {
+        for (known, sent) in [(-1, 2), (0, 2), (1, 2), (4, 5)] {
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
+            node.stored(|tx| inbox::record_hop(tx, &group, "named", 1, 0))
+                .unwrap();
+            let mut answer = message(&group);
+            answer.reply_to = Some(vec!["named".into()]);
+            let Queued::Done(msg_id, _) = node.queue_message(&answer).unwrap() else {
+                panic!()
+            };
+            write(
+                &node,
+                &format!("UPDATE hops SET hop = {known} WHERE msg_id = 'named'"),
+            );
+            let relay = async {
+                next(&mut peer).await;
+                let hops = hops_of(&node, &msg_id);
+                say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                hops
+            };
+            let ((), hops) = tokio::join!(step(&node), relay);
+            assert_eq!(hops, [SqlValue::Integer(sent), SqlValue::Integer(sent)]);
+        }
+    }
+
+    /// A resume handled while a message is on its way: the relay had the
+    /// resume first if it takes the message, which keeps its hop. Refused,
+    /// the message was never sent, and is a first answer as it goes again.
+    #[tokio::test]
+    async fn a_refused_message_is_from_before_the_resume() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        write(
+            &node,
+            "UPDATE outbox SET payload = json_set(payload, '$.inner.hop', 4)",
+        );
+        let relay = async {
+            next(&mut peer).await;
+            node.stored(|tx| {
+                let on_the_way = outbox::on_the_way(tx, &group, node.handled())?;
+                crate::groups::reset_loop_guard(tx, &group, &on_the_way)
+            })
+            .unwrap();
+            let before = hops_of(&node, &msg_id);
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 0}),
+            );
+            next(&mut peer).await;
+            let after = hops_of(&node, &msg_id);
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            [before, after]
+        };
+        let ((), hops) = tokio::join!(step(&node), relay);
+        assert_eq!(
+            hops,
+            [4, 1].map(|hop| [0, 1].map(|_| SqlValue::Integer(hop)))
+        );
+    }
+
+    /// The relay's end: it has delivered `frames` before it takes `msg_id`.
+    /// Nobody handles them.
+    async fn taken_after(node: &Memory, peer: &mut Peer, msg_id: &str, frames: u64) {
+        next(peer).await;
+        let (queued, _) = node.frames_counted();
+        for _ in 0..frames {
+            say(peer, &json!({"t": "deliver", "env": {}}));
+        }
+        while node.frames_counted().0 < queued + frames {
+            tokio::task::yield_now().await;
+        }
+        say(peer, &json!({"t": "accepted", "msg_id": msg_id}));
+    }
+
+    /// The relay's drain of the first connection is handled.
+    async fn drain_handled(node: &Memory) {
+        let drained = json!({"t": crate::relay::CAUGHT_UP, "connection": 1});
+        crate::inbound::Frames::dispatch(node, &drained)
+            .await
+            .unwrap();
+        assert!(node.link_drained());
+    }
+
+    fn on_the_way(node: &Memory, group: &str) -> Vec<String> {
+        node.stored(|tx| outbox::on_the_way(tx, group, node.handled()))
+            .unwrap()
+    }
+
+    /// The relay's answer comes after what it had for this instance before
+    /// the message. The message is done at once, and a resume among those
+    /// frames finds it on its way; one behind them doesn't.
+    #[tokio::test]
+    async fn a_message_is_on_its_way_for_the_frames_before_its_answer() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        drain_handled(&node).await;
+        let msg_id = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &msg_id, 2));
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        for _ in 0..2 {
+            assert_eq!(on_the_way(&node, &group), [msg_id.as_str()]);
+            node.frame_done();
+        }
+        assert_eq!(on_the_way(&node, &group), [""; 0]);
+        // The next message done forgets it.
+        let kept = "SELECT COUNT(*) FROM kv WHERE key LIKE 'on-the-way/%'";
+        assert_eq!(query(&node, kept), [[SqlValue::Integer(1)]]);
+        let next_one = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &next_one, 0));
+        assert_eq!(query(&node, kept), [[SqlValue::Integer(0)]]);
+    }
+
+    /// The frames that nobody handled before a stop come again, in the
+    /// reconnect's drain, and counting starts anew: the message is on its way
+    /// until the drain is handled.
+    #[tokio::test]
+    async fn a_restart_keeps_a_message_on_its_way_until_the_drain_is_handled() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        drain_handled(&node).await;
+        let msg_id = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &msg_id, 8));
+        // As the next run begins: nothing handled, no connection caught up.
+        node.recover();
+        node.not_caught_up();
+        for _ in 0..3 {
+            node.frame_done();
+            assert_eq!(on_the_way(&node, &group), [msg_id.as_str()]);
+        }
+        drain_handled(&node).await;
+        assert_eq!(on_the_way(&node, &group), [""; 0]);
+    }
+
+    /// A frame that failed for now is counted, and comes again on a later
+    /// connection: the message behind it is on its way until that one's drain
+    /// is handled, also if it was sent after the failure. Then nothing is
+    /// remembered.
+    #[tokio::test]
+    async fn a_frame_given_up_keeps_the_messages_behind_it_on_their_way() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        drain_handled(&node).await;
+        let before = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &before, 1));
+        node.unsettled();
+        node.frame_done();
+        let after = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &after, 0));
+        node.forget_taken();
+        assert_eq!(on_the_way(&node, &group), [before, after]);
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        node.forget_taken();
+        assert_eq!(on_the_way(&node, &group), [""; 0]);
+        let kept = "SELECT COUNT(*) FROM kv WHERE key LIKE 'on-the-way/%'";
+        assert_eq!(query(&node, kept), [[SqlValue::Integer(0)]]);
     }
 
     /// SPEC §3.1: a message queued while the group's cadence Update is due

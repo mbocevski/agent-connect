@@ -65,7 +65,7 @@ fn safety_failure(_: Stop) -> Failure {
 
 /// The `reply_to` entries the runtime reads (`_refs`; SPEC §7.2: at most
 /// [`MAX_REPLY_TO`]).
-fn refs(inner: &Map<String, Value>) -> Vec<&str> {
+pub(super) fn refs(inner: &Map<String, Value>) -> Vec<&str> {
     match inner.get("reply_to") {
         Some(Value::Array(refs)) => refs
             .iter()
@@ -115,6 +115,23 @@ pub(super) fn received_hop(
         hop = hop.max(u64::try_from(max).unwrap_or(0).saturating_add(1));
     }
     Ok(hop.min(U32_MAX))
+}
+
+/// Whether a message at `hop` belongs to an episode that a person's resume
+/// has ended (SPEC §10.3): the guard's pause, if it names only messages from
+/// before the resume, or anything past `max_turns` that is
+/// [`crate::groups::late`].
+pub(super) fn late(
+    tx: &dyn Tx,
+    group_id: &str,
+    inner: &Map<String, Value>,
+    hop: u64,
+    max_turns: u64,
+) -> Result<bool, StorageError> {
+    if crate::groups::is_guard_pause(inner) {
+        return inbox::only_from_before(tx, group_id, &refs(inner));
+    }
+    Ok(hop > max_turns && crate::groups::late(tx, group_id, &refs(inner), max_turns)?)
 }
 
 /// The default "message replied to" for this instance's next agent message
@@ -578,24 +595,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     }
 
     /// The hop of a message dropped as malformed (`_dropped_hop`): `None`
-    /// for a human's or a malformed hop; the one it claims if the messages
-    /// it replies to can't be read.
-    fn dropped_hop(&self, inner: &Map<String, Value>) -> Option<u64> {
+    /// for a human's or a malformed hop, and for a [`late`] message; the one
+    /// it claims if the messages it replies to can't be read. Remembered, as
+    /// any other message's.
+    fn dropped_hop(&self, msg_id: &str, inner: &Map<String, Value>) -> Option<u64> {
         let zero = Value::from(0);
         let claimed = inner.get("hop").unwrap_or(&zero);
         if inner.get("origin").and_then(Value::as_str) == Some("human") || !valid_hop(claimed) {
             return None;
         }
         self.t
-            .stored(|tx| self.received_hop(tx, inner))
-            .map_or_else(
-                |failure| {
-                    let group = crate::log::hid_str(Some(self.group_id_()));
-                    tracing::warn!(group = %group, error = %failure.reason, "hop_unread");
-                    claimed.as_u64()
-                },
-                Some,
-            )
+            .stored(|tx| {
+                let hop = self.received_hop(tx, inner)?;
+                let late = late(tx, self.group_id_(), inner, hop, self.max_turns)?;
+                let known = crate::groups::remembered(inner, hop, late);
+                inbox::record_hop(tx, self.group_id_(), msg_id, known, self.t.now_secs())?;
+                Ok((!late).then_some(hop))
+            })
+            .unwrap_or_else(|failure| {
+                let group = crate::log::hid_str(Some(self.group_id_()));
+                tracing::warn!(group = %group, error = %failure.reason, "hop_unread");
+                claimed.as_u64()
+            })
     }
 
     fn task_facts(
@@ -751,8 +772,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             )
     }
 
-    fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure> {
-        let hop = i64::try_from(hop).unwrap_or(i64::MAX);
+    fn late(&self, inner: &Map<String, Value>, hop: u64) -> bool {
+        self.or_strict(false, |tx| {
+            late(tx, self.group_id_(), inner, hop, self.max_turns)
+        })
+    }
+
+    fn record_dropped(&self, msg_id: &str, hop: i64) -> Result<(), Failure> {
+        self.record_hop(msg_id, hop)
+    }
+
+    fn record_hop(&self, msg_id: &str, hop: i64) -> Result<(), Failure> {
         let now = self.t.now_secs();
         self.t
             .stored(|tx| inbox::record_hop(tx, self.group_id_(), msg_id, hop, now))
@@ -770,8 +800,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     }
 
     fn reset_loop_guard(&self) -> Result<(), Failure> {
-        self.t
-            .stored(|tx| crate::groups::reset_loop_guard(tx, self.group_id_()))
+        self.t.stored(|tx| {
+            let on_the_way =
+                crate::store::outbox::on_the_way(tx, self.group_id_(), self.t.node.handled())?;
+            crate::groups::reset_loop_guard(tx, self.group_id_(), &on_the_way)
+        })
     }
 
     fn pause_group(&self, by: &str, reason: &str) -> Result<(), Failure> {
@@ -1493,7 +1526,7 @@ mod tests {
     /// arrives as context.
     #[tokio::test]
     async fn a_message_past_the_limit_trips_the_loop_guard_once() {
-        let (_dir, node, group) = node();
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
         let mut far = message();
         far["hop"] = json!(25);
         for msg_id in ["m-1", "m-2"] {
@@ -2152,7 +2185,9 @@ mod tests {
         inner["hop"] = json!(2);
         inner["reply_to"] = json!(["m-0", 5]);
         let hop = |node: &Native, inner: &Value| {
-            decided(node, &group, |d| d.dropped_hop(inner.as_object().unwrap()))
+            decided(node, &group, |d| {
+                d.dropped_hop("m-d", inner.as_object().unwrap())
+            })
         };
         assert_eq!(hop(&node, &inner), Some(7));
         let mut human = inner.clone();
@@ -2185,6 +2220,295 @@ mod tests {
             ),
             [vec![SqlValue::Text("0".into())]]
         );
+    }
+
+    /// An agent message, or a control, at `hop` that replies to `refs`.
+    fn named(kind: &str, body: &Value, hop: u64, refs: &[&str]) -> Value {
+        let mut inner = inner_of(kind, body);
+        inner["hop"] = json!(hop);
+        if !refs.is_empty() {
+            inner["reply_to"] = json!(refs);
+        }
+        inner
+    }
+
+    /// Steps against one group: an inner received, and what the group shows
+    /// after it: who reported a pause, how often this node's guard tripped
+    /// and how often the agent was triggered.
+    async fn play(steps: &[(&str, Value, Option<&str>, i64, i64)]) {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        for (msg_id, inner, by, trips, triggered) in steps {
+            receive(&node, &group, msg_id, &event_of(inner, false), true)
+                .await
+                .unwrap();
+            let paused = store(&node, |tx| crate::groups::paused(tx, &group));
+            assert_eq!(paused.map(|p| p.by).as_deref(), *by, "{msg_id}");
+            let count = |sql: &str| one(&node, sql)[0].clone();
+            assert_eq!(
+                count("SELECT COUNT(*) FROM events WHERE type = 'loop_guard'"),
+                SqlValue::Integer(*trips),
+                "{msg_id}"
+            );
+            assert_eq!(
+                count(
+                    "SELECT COUNT(*) FROM inbox WHERE group_id IS NOT NULL \
+                     AND msg_id LIKE 't-%' \
+                     AND json_extract(delivery, '$.addressed_to_me') = 1"
+                ),
+                SqlValue::Integer(*triggered),
+                "{msg_id}"
+            );
+        }
+    }
+
+    fn said(hop: u64, refs: &[&str]) -> Value {
+        named(
+            "a2a.message",
+            &json!({"parts": [{"text": "hi"}]}),
+            hop,
+            refs,
+        )
+    }
+
+    fn pause(hop: u64, refs: &[&str]) -> Value {
+        named("control.pause", &json!({"reason": "loop_guard"}), hop, refs)
+    }
+
+    fn resume() -> Value {
+        let mut resume = inner_of("control.resume", &json!({}));
+        resume["origin"] = json!("human");
+        resume
+    }
+
+    /// A pause about the episode that a person ended isn't shown and trips no
+    /// guard, nor does one about that one; any other counts as before.
+    #[tokio::test]
+    async fn a_late_pause_pauses_nothing() {
+        play(&[
+            ("p-0", pause(0, &["x"]), Some(PEER), 0, 0),
+            ("r-0", resume(), None, 0, 0),
+            ("t-1", said(21, &[]), Some("self"), 1, 0),
+            ("p-1", pause(22, &["t-1"]), Some("self"), 1, 0),
+            ("r-1", resume(), None, 1, 0),
+            ("p-2", pause(22, &["t-1"]), None, 1, 0),
+            ("p-3", pause(23, &["p-2"]), None, 1, 0),
+            ("p-4", pause(23, &["p-1"]), None, 1, 0),
+            ("t-2", said(21, &[]), Some("self"), 2, 0),
+            ("r-2", resume(), None, 2, 0),
+            ("p-5", pause(22, &["t-2"]), None, 2, 0),
+            // One that names a message since, one that isn't known, or nothing
+            // is shown, as reported.
+            ("t-3", said(1, &[]), None, 2, 1),
+            ("p-6", pause(2, &["t-3", "t-2"]), Some(PEER), 2, 1),
+            ("r-3", resume(), None, 2, 1),
+            ("p-7", pause(0, &["t-2", "x"]), Some(PEER), 2, 1),
+            ("r-4", resume(), None, 2, 1),
+            ("p-8", pause(0, &[]), Some(PEER), 2, 1),
+            // Past the limit, it trips this node's guard too, so that its
+            // person hears of a loop that only the others saw the end of.
+            ("r-5", resume(), None, 2, 1),
+            ("p-9", pause(22, &["x"]), Some("self"), 3, 1),
+        ])
+        .await;
+    }
+
+    /// A person's pause counts whatever it names.
+    #[tokio::test]
+    async fn a_persons_late_pause_counts() {
+        let human = named("control.pause", &json!({"reason": "human"}), 0, &["t-1"]);
+        play(&[
+            ("t-1", said(21, &[]), Some("self"), 1, 0),
+            ("r-1", resume(), None, 1, 0),
+            ("p-1", human, Some(PEER), 1, 0),
+        ])
+        .await;
+    }
+
+    /// What an ended episode left behind triggers nobody and pauses nothing,
+    /// but naming it hides no new loop: a message at the limit since the
+    /// resume, and the next one past it pauses whatever it names.
+    #[tokio::test]
+    async fn an_old_name_neither_pauses_nor_hides() {
+        play(&[
+            ("t-1", said(21, &[]), Some("self"), 1, 0),
+            ("r-1", resume(), None, 1, 0),
+            ("t-2", said(22, &["t-1"]), None, 1, 0),
+            // Its hop isn't raised by the old message any more.
+            ("t-4", said(1, &["t-1"]), None, 1, 1),
+            ("t-5", said(19, &["t-1"]), None, 1, 2),
+            ("t-6", said(21, &["t-1"]), None, 1, 2),
+            // Raised by what came since, as before: 20, the limit.
+            ("t-7", said(0, &["t-5"]), None, 1, 3),
+            ("t-8", said(21, &["t-1"]), Some("self"), 2, 3),
+        ])
+        .await;
+        // A claimed hop below what it names since the resume is raised past it.
+        play(&[
+            ("t-1", said(21, &[]), Some("self"), 1, 0),
+            ("r-1", resume(), None, 1, 0),
+            ("t-2", said(20, &["t-1"]), None, 1, 1),
+            ("t-3", said(0, &["t-1", "t-2"]), Some("self"), 2, 1),
+        ])
+        .await;
+    }
+
+    /// An id from before the resume that another sender's message has since is
+    /// from before it no more: the next message past the limit that names it
+    /// pauses, and so does another member's pause.
+    #[tokio::test]
+    async fn a_reused_id_hides_no_new_loop() {
+        for last in [said(21, &["t-1"]), pause(0, &["t-1"])] {
+            let (_dir, node, group) = crate::node::test_support::node_caught_up();
+            let steps = [
+                ("mb-peer", "t-1", said(3, &[])),
+                ("mb-peer", "r-1", resume()),
+                ("mb-other", "t-1", said(19, &[])),
+                ("mb-peer", "t-2", last),
+            ];
+            for (sender, msg_id, inner) in steps {
+                assert!(store(&node, |tx| crate::groups::paused(tx, &group)).is_none());
+                let mut env = env(&group, msg_id);
+                env["sender"] = json!(sender);
+                let event = event_of(&inner, false);
+                receive::finish(&node, &env, &event, true, "receive")
+                    .await
+                    .unwrap();
+            }
+            assert!(store(&node, |tx| crate::groups::paused(tx, &group)).is_some());
+        }
+    }
+
+    /// An id recorded since the resume keeps its first hop even if another
+    /// sender reuses it with a higher hop on an accepted or dropped message.
+    #[tokio::test]
+    async fn an_id_since_the_resume_keeps_its_first_hop() {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        let mut human = said(0, &[]);
+        human["origin"] = json!("human");
+        let mut malformed = said(20, &[]);
+        malformed["to"] = json!("me");
+        for (sender, msg_id, inner) in [
+            ("mb-peer", "q-1", human),
+            ("mb-other", "q-1", malformed),
+            ("mb-other", "q-1", said(20, &[])),
+            ("mb-peer", "a-1", said(1, &["q-1"])),
+        ] {
+            let mut env = env(&group, msg_id);
+            env["sender"] = json!(sender);
+            receive::finish(&node, &env, &event_of(&inner, false), true, "receive")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store(&node, |tx| inbox::hops(tx, &group, &["q-1", "a-1"])),
+            [0, 1]
+        );
+        assert!(store(&node, |tx| crate::groups::paused(tx, &group)).is_none());
+    }
+
+    /// The limit reached by a message that the agent never gets is reached: a
+    /// late one past it pauses.
+    #[tokio::test]
+    async fn a_dropped_message_at_the_limit_counts() {
+        let mut odd = said(20, &[]);
+        odd["to"] = json!("me");
+        let close = named("control.close", &json!({}), 20, &[]);
+        for dropped in [odd, close] {
+            play(&[
+                ("t-1", said(21, &[]), Some("self"), 1, 0),
+                ("r-1", resume(), None, 1, 0),
+                ("o-1", dropped, None, 1, 0),
+                ("t-2", said(21, &["t-1"]), Some("self"), 2, 0),
+            ])
+            .await;
+        }
+    }
+
+    /// Where no turn is allowed, the first answer after the resume is past
+    /// the limit, whatever it names: nothing is late but a guard's pause.
+    #[tokio::test]
+    async fn nothing_past_a_limit_of_no_turn_is_late() {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        store(&node, |tx| {
+            inbox::record_hop(tx, &group, "m", 1, 0)?;
+            crate::groups::reset_loop_guard(tx, &group, &[])?;
+            let late =
+                |inner: Value, turns| super::late(tx, &group, inner.as_object().unwrap(), 1, turns);
+            assert!(!late(said(1, &["m"]), 0)?);
+            assert!(late(pause(1, &["m"]), 0)?);
+            Ok(())
+        });
+    }
+
+    /// This instance's own message that is sealed when a resume arrives may
+    /// reach the others after it, so it keeps its count; one that isn't, and
+    /// the guard's own pause, are from before it.
+    #[tokio::test]
+    async fn an_own_message_on_the_way_keeps_its_count_across_a_resume() {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        store(&node, |tx| {
+            for (msg_id, kind, sealed) in [
+                ("m-sealed", "a2a.message", true),
+                ("m-waits", "a2a.message", false),
+                ("m-pause", "control.pause", true),
+            ] {
+                let mut payload = json!({"msg_id": msg_id,
+                    "inner": {"kind": kind, "body": {"reason": "loop_guard"}}});
+                if sealed {
+                    payload["env"] = json!({});
+                }
+                let payload = crate::pyjson::Json::from(&payload);
+                store::outbox::enqueue(tx, "app", Some(&group), &payload, 0)?;
+                inbox::record_hop(tx, &group, msg_id, 4, 0)?;
+            }
+            Ok(())
+        });
+        receive(&node, &group, "r-1", &event_of(&resume(), false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store(&node, |tx| inbox::hops(
+                tx,
+                &group,
+                &["m-sealed", "m-waits", "m-pause"]
+            )),
+            [4, -1, -1]
+        );
+    }
+
+    /// A late message is new all the same: what names it is not late. Another
+    /// member's guard may have tripped on it, not knowing what it names.
+    #[tokio::test]
+    async fn what_names_a_late_message_counts() {
+        for (last, by, trips) in [
+            (pause(0, &["t-2"]), PEER, 1),
+            (said(23, &["t-2"]), "self", 2),
+        ] {
+            play(&[
+                ("t-1", said(21, &[]), Some("self"), 1, 0),
+                ("r-1", resume(), None, 1, 0),
+                ("t-2", said(22, &["t-1"]), None, 1, 0),
+                ("t-3", last, Some(by), trips, 0),
+            ])
+            .await;
+        }
+    }
+
+    /// A malformed message counts by its hop, as before, unless it is late.
+    #[tokio::test]
+    async fn a_malformed_message_past_the_limit_counts_unless_it_is_late() {
+        let odd = |refs: &[&str]| {
+            let mut inner = said(22, refs);
+            inner["to"] = json!("me");
+            inner
+        };
+        play(&[
+            ("t-1", said(21, &[]), Some("self"), 1, 0),
+            ("r-1", resume(), None, 1, 0),
+            ("o-1", odd(&["t-1"]), None, 1, 0),
+            ("o-2", odd(&["x"]), Some("self"), 2, 0),
+        ])
+        .await;
     }
 
     /// The safety policy failing to read the group's settings fails the

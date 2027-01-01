@@ -179,10 +179,12 @@ fn a_tier_budget_is_taken_all_or_none() {
 
 #[test]
 fn the_loop_guard_starts_again_all_or_none() {
-    all_or_none("reset_loop_guard", &|tx| reset_loop_guard(tx, GROUP));
+    all_or_none("reset_loop_guard", &|tx| reset_loop_guard(tx, GROUP, &[]));
     let (_dir, store) = open();
     store.transaction(setup).unwrap();
-    store.transaction(|tx| reset_loop_guard(tx, GROUP)).unwrap();
+    store
+        .transaction(|tx| reset_loop_guard(tx, GROUP, &[]))
+        .unwrap();
     let keys = store
         .transaction(|tx| {
             ["trigger_hop", "trigger_msg", "loop_paused"]
@@ -268,7 +270,7 @@ fn the_loop_guard_trips_once_until_resumed() {
             // Paused already: not again.
             assert!(loop_guard(tx, GROUP, "m2", "ac:v0:bob", 22, 20, 1_740_000_000)?.is_none());
             // Until a human control.resume starts it again.
-            reset_loop_guard(tx, GROUP)?;
+            reset_loop_guard(tx, GROUP, &[])?;
             assert!(loop_guard(tx, GROUP, "m3", "ac:v0:bob", 23, 20, 1_740_000_000)?.is_some());
             Ok(())
         })

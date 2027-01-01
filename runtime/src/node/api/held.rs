@@ -326,6 +326,44 @@ mod tests {
         assert_eq!(again.status, 404, "{again:?}");
     }
 
+    /// A message that was held when a person resumed the group is from before
+    /// the resume: released, it triggers the agent, and its hop counts no more.
+    #[tokio::test]
+    async fn a_message_held_across_a_resume_counts_as_from_before_it() {
+        for (resumed, hop) in [(false, "9"), (true, "0")] {
+            let (_dir, node, group, _) = fixture();
+            let hid = hold(&node, &group, "m-1");
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| {
+                    tx.execute("DELETE FROM hops WHERE msg_id = 'm-1'", &[])?;
+                    crate::store::inbox::record_hop(tx, &group, "m-1", 9, 0)?;
+                    tx.execute(
+                        "UPDATE inbox SET delivery = json_set(delivery, '$.hop', 9) \
+                         WHERE msg_id = 'm-1'",
+                        &[],
+                    )?;
+                    if resumed {
+                        crate::groups::reset_loop_guard(tx, &group, &[])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let digest = HumanDigest::for_tests(TOKEN);
+            let human = digest.admit(TOKEN).unwrap();
+            node.approve_message(&human, &hid).unwrap();
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT value FROM kv WHERE key = 'trigger_hop/{group}'")
+                ),
+                SqlValue::Text(hop.into()),
+                "{resumed}"
+            );
+        }
+    }
+
     /// The size of the store's write-ahead log.
     fn wal(dir: &tempfile::TempDir) -> u64 {
         let log = format!("{}-wal", crate::data_dir::DAEMON_DB);

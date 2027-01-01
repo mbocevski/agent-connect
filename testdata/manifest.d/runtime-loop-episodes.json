@@ -1,0 +1,5 @@
+{
+  "description": "What a control.resume leaves of the loop guard's memory (runtime::groups::late and reset_loop_guard, store::inbox::only_from_before, SPEC 10.3): steps of messages known with their hop (known), a resume, and questions (ask: a message past max_turns that names refs) answered with the hop its names raise it to, whether a guard's pause naming them is late, and whether the message is. The limit comes just before it, at it and just after it. Replayed and written by runtime/tests/loop_episodes_vectors.rs (TESTING.md).",
+  "suites": ["rust"],
+  "written_by": "runtime/tests/loop_episodes_vectors.rs"
+}

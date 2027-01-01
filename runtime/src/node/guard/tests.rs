@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use super::super::failed::guard_failed;
 use crate::inbound::Failure;
 use crate::node::inbound::storage;
-use crate::node::test_support::{Native, node, query};
+use crate::node::test_support::{Native, catch_up, node, node_caught_up, query};
 use crate::platform::{SqlValue, Storage as _};
 use crate::store::groups as groups_store;
 
@@ -93,7 +93,7 @@ fn run(node: &Native, group: &str, max_turns: u64, step: &Value, at: &str) {
             let (msg_id, sender) = (text("msg_id"), text("sender"));
             let hop = step["hop"].as_u64().unwrap();
             node.transact(scope, |t| {
-                t.trip_loop_guard(group, &msg_id, &sender, hop, max_turns)
+                t.trip_loop_guard(group, &msg_id, &sender, hop, max_turns, false)
             })
             .unwrap();
         }
@@ -111,19 +111,24 @@ fn run(node: &Native, group: &str, max_turns: u64, step: &Value, at: &str) {
         }
         "resume" => node
             .transact(scope, |t| {
-                t.stored(|tx| crate::groups::reset_loop_guard(tx, group))
+                t.stored(|tx| crate::groups::reset_loop_guard(tx, group, &[]))
             })
             .unwrap(),
         other => panic!("{at}: {other}"),
     }
 }
 
+/// The recorded step that tells another hop since, as (case, step, hop): the
+/// messages it names are from before the resume, so it has the one it claims
+/// (SPEC 10.3). It still trips: the message before it reached the limit.
+const HOP_SINCE: (usize, usize, u64) = (19, 3, 10);
+
 /// Contract vector `testdata/runtime-loop-guard.json`: the trip, the guard
 /// on a failed message's hop and the reset do on the node what the Python
 /// engine's `_loop_guard`, `_guard_failed` and `_reset_loop_guard` do over
 /// the same seeded data directory: the same `loop_guard` event, the same
 /// `control.pause` queued (or refused, the trip standing), and the same
-/// keys after each step.
+/// keys after each step, but for [`HOP_SINCE`].
 #[test]
 fn the_trip_matches_the_python_vectors() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-loop-guard.json");
@@ -132,7 +137,7 @@ fn the_trip_matches_the_python_vectors() {
     let (mut trips, mut refused) = (0, 0);
     // One node for every case, set back to the fixture's group before each:
     // opening one per case would take most of the tier's budget.
-    let (_dir, node, group) = node();
+    let (_dir, node, group) = node_caught_up();
     assert!(!group_row(&node, &group).tier);
     let policy = query(
         &node,
@@ -175,11 +180,11 @@ fn the_trip_matches_the_python_vectors() {
             run(&node, &group, max_turns, step, &at);
             let raised = &tripped(&node)[events..];
             assert_eq!(json!(raised.len()), step["events"], "{at}");
-            assert_eq!(
-                raised.first().unwrap_or(&Value::Null),
-                &step["event"],
-                "{at}"
-            );
+            let mut event = step["event"].clone();
+            if (i, n) == (HOP_SINCE.0, HOP_SINCE.1) {
+                event["hop"] = json!(HOP_SINCE.2);
+            }
+            assert_eq!(raised.first().unwrap_or(&Value::Null), &event, "{at}");
             let pauses = &queued(&node)[sent..];
             match &step["pause"] {
                 Value::Null => assert_eq!(pauses, &[] as &[Value], "{at}"),
@@ -187,7 +192,10 @@ fn the_trip_matches_the_python_vectors() {
                     assert_eq!(pauses.len(), 1, "{at}");
                     assert_eq!(pauses[0]["kind"], pause["kind"], "{at}");
                     assert_eq!(pauses[0]["body"], pause["body"], "{at}");
-                    assert_eq!(pauses[0]["reply_to"], pause["reply_to"], "{at}");
+                    // A step may take the id of an earlier one: then the
+                    // pause names one more, which nobody knows.
+                    let named = pauses[0]["reply_to"].as_array().unwrap();
+                    assert_eq!(json!(named[..1]), pause["reply_to"], "{at}");
                     assert_eq!(pause["internal"], true, "{at}");
                     trips += 1;
                 }
@@ -207,10 +215,10 @@ fn the_trip_matches_the_python_vectors() {
 /// again.
 #[test]
 fn a_group_is_paused_once_until_a_resume() {
-    let (_dir, node, group) = node();
+    let (_dir, node, group) = node_caught_up();
     let trip = |msg_id: &str| {
         node.transact(None, |t| {
-            t.trip_loop_guard(&group, msg_id, "ac:v0:peer", 21, 20)
+            t.trip_loop_guard(&group, msg_id, "ac:v0:peer", 21, 20, false)
         })
         .unwrap();
     };
@@ -219,7 +227,7 @@ fn a_group_is_paused_once_until_a_resume() {
     assert_eq!(tripped(&node).len(), 1);
     assert_eq!(queued(&node).len(), 1);
     node.transact(None, |t| {
-        t.stored(|tx| crate::groups::reset_loop_guard(tx, &group))
+        t.stored(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
     })
     .unwrap();
     trip("m-3");
@@ -234,9 +242,9 @@ fn a_group_is_paused_once_until_a_resume() {
 /// they accept (their names aren't sent).
 #[test]
 fn every_word_this_code_sends_is_a_control_word() {
-    let (_dir, node, group) = node();
+    let (_dir, node, group) = node_caught_up();
     node.transact(None, |t| {
-        t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20)
+        t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20, false)
     })
     .unwrap();
     let mut sent = vec![
@@ -257,10 +265,10 @@ fn every_word_this_code_sends_is_a_control_word() {
 /// and commits.
 #[test]
 fn a_step_that_fails_keeps_no_writes_and_tells_no_events() {
-    let (_dir, node, group) = node();
+    let (_dir, node, group) = node_caught_up();
     node.transact(None, |t| {
         let failed: Result<(), Failure> = t.step(|| {
-            t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20)?;
+            t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20, false)?;
             Err(storage("after the trip"))
         });
         assert!(failed.is_err());
@@ -273,9 +281,143 @@ fn a_step_that_fails_keeps_no_writes_and_tells_no_events() {
     assert_eq!(keys(&node, &group)["loop_paused"], Value::Null);
     // A step that succeeds keeps all of it.
     node.transact(None, |t| {
-        t.step(|| t.trip_loop_guard(&group, "m-2", "ac:v0:peer", 21, 20))
+        t.step(|| t.trip_loop_guard(&group, "m-2", "ac:v0:peer", 21, 20, false))
     })
     .unwrap();
     assert_eq!(tripped(&node).len(), 1);
     assert_eq!(queued(&node).len(), 1);
+}
+
+/// What the group's pause is, as the API shows it.
+fn paused(node: &Native, group: &str) -> Option<crate::groups::GroupPause> {
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| crate::groups::paused(tx, group))
+        .unwrap()
+}
+
+/// The guard's look at a trip that isn't told yet, as the group timer's.
+fn look(node: &Native, group: &str) -> Option<i64> {
+    node.transact(None, |t| t.tell_waiting_loop_guard(group, false))
+        .unwrap()
+}
+
+fn trip(node: &Native, group: &str, msg_id: &str) {
+    node.transact(None, |t| {
+        t.trip_loop_guard(group, msg_id, "ac:v0:peer", 21, 20, false)
+    })
+    .unwrap();
+}
+
+/// A trip before the reconnect drain is handled pauses the group at once,
+/// and is told when the drain is, once.
+#[test]
+fn a_trip_in_the_drain_is_told_when_the_drain_is_handled() {
+    let (_dir, node, group) = node();
+    trip(&node, &group, "m-1");
+    assert_eq!(paused(&node, &group).unwrap().by, "self");
+    assert!(tripped(&node).is_empty() && queued(&node).is_empty());
+    assert_eq!(look(&node, &group), Some(node.now_secs() + 60));
+    assert!(tripped(&node).is_empty() && queued(&node).is_empty());
+    catch_up(&node);
+    assert_eq!(look(&node, &group), None);
+    assert_eq!(tripped(&node)[0]["msg_id"], "m-1");
+    assert_eq!(queued(&node)[0]["reply_to"], json!(["m-1"]));
+    assert_eq!(look(&node, &group), None);
+    assert_eq!((tripped(&node).len(), queued(&node).len()), (1, 1));
+}
+
+/// In a group out of sync the notice waits for its time and no longer, also
+/// once the drain is handled: what can't be read yet may hold the resume.
+#[tokio::test]
+async fn a_trip_in_a_group_out_of_sync_is_told_after_a_minute() {
+    let (_dir, node, group) = node();
+    trip(&node, &group, "m-1");
+    execute(&node, "UPDATE groups SET out_of_sync = 1", &[]);
+    catch_up(&node);
+    let mut revoke = node.timer_backoff();
+    let until = node.now_secs() + 60;
+    #[allow(clippy::cast_precision_loss)] // unix seconds
+    let at = until as f64;
+    assert_eq!(node.group_timer_step(&mut revoke).await.unwrap(), Some(at));
+    assert_eq!(tripped(&node), Vec::<Value>::new());
+    execute(
+        &node,
+        "UPDATE kv SET value = json_set(value, '$.until', ?) WHERE key LIKE 'loop_notice/%'",
+        &[SqlValue::Integer(node.now_secs())],
+    );
+    node.group_timer_step(&mut revoke).await.unwrap();
+    assert_eq!(tripped(&node).len(), 1);
+}
+
+/// A notice that can't be read is logged and stops no other check.
+#[tokio::test]
+async fn a_waiting_notice_that_cant_be_read_stops_no_pass() {
+    let records = crate::node::test_support::log_records();
+    let (_dir, node, group) = node();
+    trip(&node, &group, "m-1");
+    let notices = ["{}", "{\"data\": {}}", "{\"data\": {\"msg_id\": \"m\"}}"];
+    for notice in notices {
+        execute(
+            &node,
+            "UPDATE kv SET value = ? WHERE key LIKE 'loop_notice/%'",
+            &[SqlValue::Text(notice.into())],
+        );
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+    }
+    let records = records.lock().unwrap();
+    let failed = records.iter().filter(|r| r.event == "group_timer_failed");
+    assert_eq!(failed.count(), notices.len());
+}
+
+/// The pause about a message whose id another one had before names an id that
+/// nobody knows too, also if it waited: to the others that id may be from
+/// before the resume, and a pause that names nothing else would be late.
+#[test]
+fn a_pause_about_a_reused_id_is_never_late() {
+    for waits in [false, true] {
+        let (_dir, node, group) = if waits { node() } else { node_caught_up() };
+        node.transact(None, |t| {
+            t.trip_loop_guard(&group, "m-1", "ac:v0:peer", 21, 20, true)
+        })
+        .unwrap();
+        catch_up(&node);
+        look(&node, &group);
+        let names = queued(&node)[0]["reply_to"].clone();
+        assert_eq!(names[0], "m-1");
+        assert_eq!(names.as_array().unwrap().len(), 2, "{names}");
+    }
+}
+
+/// A resume among the rest of the drain takes the notice away: neither the
+/// person nor the group hears of an episode that is over.
+#[test]
+fn a_resume_in_the_drain_takes_the_notice_away() {
+    let (_dir, node, group) = node();
+    trip(&node, &group, "m-1");
+    run(&node, &group, 20, &json!({"op": "resume"}), "resume");
+    catch_up(&node);
+    assert_eq!(look(&node, &group), None);
+    assert!(tripped(&node).is_empty() && queued(&node).is_empty());
+    assert_eq!(paused(&node, &group), None);
+}
+
+/// A relay that never ends the drain holds the notice up for a minute and no
+/// longer, and a clock that went back doesn't make it longer.
+#[test]
+fn a_drain_that_never_ends_holds_the_notice_for_a_minute() {
+    for (until, told) in [(1, false), (0, true), (60, false), (61, true)] {
+        let (_dir, node, group) = node();
+        trip(&node, &group, "m-1");
+        execute(
+            &node,
+            "UPDATE kv SET value = json_set(value, '$.until', ?) WHERE key LIKE 'loop_notice/%'",
+            &[SqlValue::Integer(node.now_secs() + until)],
+        );
+        assert_eq!(look(&node, &group).is_none(), told, "{until}");
+        assert_eq!(tripped(&node).len(), usize::from(told), "{until}");
+        assert_eq!(queued(&node).len(), usize::from(told), "{until}");
+    }
 }

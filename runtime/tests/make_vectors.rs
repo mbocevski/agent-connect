@@ -94,7 +94,7 @@ impl Making for Runtime<'_> {
     fn max_turns(&self) -> u64 {
         self.a["max_turns"].as_u64().unwrap()
     }
-    fn dropped_hop(&self, _: &Map<String, Value>) -> Option<u64> {
+    fn dropped_hop(&self, _: &str, _: &Map<String, Value>) -> Option<u64> {
         self.a["dropped_hop"].as_u64()
     }
     fn task_facts(
@@ -176,7 +176,15 @@ impl Making for Runtime<'_> {
         self.call(format!("floor:{epoch}:{identity}"));
         self.a["floor_ignores"].as_bool().unwrap()
     }
-    fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure> {
+    // The episodes have vectors of their own (`runtime-loop-episodes.json`).
+    fn late(&self, _: &Map<String, Value>, _: u64) -> bool {
+        false
+    }
+    // What a drop is remembered for has tests on the node (`decide.rs`).
+    fn record_dropped(&self, _: &str, _: i64) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn record_hop(&self, msg_id: &str, hop: i64) -> Result<(), Failure> {
         self.call(format!("record_hop:{msg_id}:{hop}"));
         Ok(())
     }

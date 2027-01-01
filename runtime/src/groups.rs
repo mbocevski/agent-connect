@@ -1339,6 +1339,60 @@ pub fn refuse_if_ending(
     Ok(group)
 }
 
+/// The reason of the loop guard's own `control.pause`.
+pub const GUARD_REASON: &str = "loop_guard";
+
+/// Whether `inner` is a loop guard's pause, not a person's.
+#[must_use]
+pub fn is_guard_pause(inner: &serde_json::Map<String, serde_json::Value>) -> bool {
+    inner.get("kind").and_then(serde_json::Value::as_str) == Some("control.pause")
+        && inner
+            .get("body")
+            .and_then(|b| b.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(GUARD_REASON)
+}
+
+/// The `kv` key of a group whose loop guard tripped while this instance was
+/// still reading what it had missed: what its person and the group are told
+/// unless a resume is among the rest.
+pub const GUARD_NOTICE: &str = "loop_notice";
+
+/// Whether a message past `max_turns` that names `refs` belongs to an
+/// episode that a person's resume has ended (SPEC 10.3): it names only
+/// messages from before the resume, and no message since has reached the
+/// limit. Without the second, an agent could hide the end of a new loop by
+/// naming an old message. Where the limit allows no turn, the first answer
+/// after the resume is past it already, so nothing is late.
+///
+/// # Errors
+///
+/// The store's.
+pub fn late(
+    tx: &dyn crate::platform::Tx,
+    group_id: &str,
+    refs: &[&str],
+    max_turns: u64,
+) -> Result<bool, crate::platform::StorageError> {
+    use crate::store::inbox;
+    Ok(max_turns > 0
+        && inbox::only_from_before(tx, group_id, refs)?
+        && !inbox::reached(tx, group_id, i64::try_from(max_turns).unwrap_or(i64::MAX))?)
+}
+
+/// The hop that the received message `inner` at `hop` is remembered with. A
+/// [`late`] one counts for nothing, but it is new: only the guard's late pause
+/// is itself from before the resume, as an older version answers a pause with
+/// one about it.
+#[must_use]
+pub fn remembered(inner: &serde_json::Map<String, serde_json::Value>, hop: u64, late: bool) -> i64 {
+    match (late, is_guard_pause(inner)) {
+        (false, _) => i64::try_from(hop).unwrap_or(i64::MAX),
+        (true, false) => 0,
+        (true, true) => crate::store::inbox::FROM_BEFORE,
+    }
+}
+
 /// SPEC 10.3's trip (`_loop_guard`): a received message's hop past the
 /// group's `max_turns` when the agent wasn't triggered pauses the group
 /// once, at `now`. The data of the human's `loop_guard` event, or `None` when the
@@ -1505,7 +1559,10 @@ pub fn paused(
 }
 
 /// A human `control.resume`, sent or received, starts the loop guard again
-/// (`_reset_loop_guard`, SPEC 10.3): all pause and trigger keys or none.
+/// (`_reset_loop_guard`, SPEC 10.3): the pause and trigger keys go, and every
+/// message known so far is from before it; all of it or nothing. Not one
+/// in `on_the_way`, this instance's own that the relay may have taken only
+/// after the resume ([`crate::store::outbox::on_the_way`]).
 ///
 /// # Errors
 ///
@@ -1513,11 +1570,14 @@ pub fn paused(
 pub fn reset_loop_guard(
     tx: &mut dyn crate::platform::Tx,
     group_id: &str,
+    on_the_way: &[String],
 ) -> Result<(), crate::platform::StorageError> {
     crate::store::savepoint(tx, |tx| {
         crate::store::kv::set(tx, &format!("trigger_hop/{group_id}"), "0")?;
         crate::store::kv::set(tx, &format!("trigger_msg/{group_id}"), "")?;
         crate::store::kv::delete(tx, &format!("group_paused/{group_id}"))?;
+        crate::store::kv::delete(tx, &format!("{GUARD_NOTICE}/{group_id}"))?;
+        crate::store::inbox::mark_from_before(tx, group_id, on_the_way)?;
         crate::store::kv::set(tx, &format!("loop_paused/{group_id}"), "0")
     })
 }

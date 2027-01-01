@@ -26,6 +26,22 @@ pub(crate) fn node() -> (tempfile::TempDir, Native, String) {
     node_on(clock, Arc::new(TokioTimer))
 }
 
+/// [`node`] with its relay link up and the reconnect drain handled: what
+/// arrives now is live.
+pub(crate) fn node_caught_up() -> (tempfile::TempDir, Native, String) {
+    let (dir, node, group) = node();
+    catch_up(&node);
+    (dir, node, group)
+}
+
+/// The node's relay link comes up, without a transport, and its reconnect
+/// drain is handled.
+pub(crate) fn catch_up(node: &Native) {
+    node.link.up_for_test();
+    crate::receive::Dispatching::caught_up(node, node.link.connections());
+    assert!(node.link_drained());
+}
+
 /// [`node`] on `clock` and `timer`.
 pub(crate) fn node_on<M: crate::platform::Timer + 'static>(
     clock: Arc<FakeClock>,

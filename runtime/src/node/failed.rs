@@ -496,7 +496,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 /// SPEC 10.3 for a message that failed (`_guard_failed`): the pause is
-/// decided on its hop alone, as for any other, and the guard trips past the
+/// decided on its hop alone, which is remembered, as for any other, and the guard trips past the
 /// group's limit ([`InTx::trip_loop_guard`]), in a step of the failure's
 /// transaction. Whatever fails here (a hop that can't be read, the trip) is
 /// logged and leaves nothing, so it never keeps the message from failing
@@ -512,12 +512,18 @@ pub(super) fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
         return;
     }
     let tripped = t.step(|| {
-        let (hop, max_turns) = t.stored(|tx| {
+        let now = t.now_secs();
+        let (hop, max_turns, late, reused) = t.stored(|tx| {
             let hop = super::decide::received_hop(tx, &group.group_id, inner)?;
-            Ok((hop, super::decide::max_turns(tx, group)))
+            let max_turns = super::decide::max_turns(tx, group);
+            let late = super::decide::late(tx, &group.group_id, inner, hop, max_turns)?;
+            let reused = inbox::known(tx, &group.group_id, msg_id)?;
+            let known = crate::groups::remembered(inner, hop, late);
+            inbox::record_hop(tx, &group.group_id, msg_id, known, now)?;
+            Ok((hop, max_turns, late, reused))
         })?;
-        if hop > max_turns {
-            t.trip_loop_guard(&group.group_id, msg_id, identity, hop, max_turns)?;
+        if hop > max_turns && !late {
+            t.trip_loop_guard(&group.group_id, msg_id, identity, hop, max_turns, reused)?;
         }
         Ok(())
     });
@@ -1140,7 +1146,7 @@ mod tests {
     /// transaction.
     #[test]
     fn a_failed_message_past_the_limit_trips_the_loop_guard() {
-        let (_dir, node, group) = node();
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
         let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
         let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
         let state = node
@@ -1174,6 +1180,32 @@ mod tests {
         );
     }
 
+    /// A failed message or pause of an episode that a person's resume ended
+    /// trips nothing.
+    #[test]
+    fn a_failed_late_message_or_pause_trips_nothing() {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                crate::store::inbox::record_hop(tx, &group, "m-old", 21, 0)?;
+                crate::groups::reset_loop_guard(tx, &group, &[])
+            })
+            .unwrap();
+        let fail = |msg_id: &str, kind: &str, refs: &str| {
+            let inner = json!({"v": 1, "kind": kind, "hop": 22, "reply_to": [refs],
+                "body": {"reason": "loop_guard"}});
+            let (env, event) = application(&group, "mbox-peer", msg_id, &inner);
+            node.fail_message(&env, &failure(), Some(&event), None, true)
+                .unwrap();
+            events(&node, "loop_guard").len()
+        };
+        assert_eq!(fail("m-late", "a2a.message", "m-old"), 0);
+        assert_eq!(fail("m-pause", "control.pause", "m-old"), 0);
+        assert_eq!(fail("m-new", "control.pause", "m-other"), 1);
+    }
+
     /// A trip that fails (here the pause can't be queued) never keeps the
     /// message from failing alone (`_guard_failed` logs it), and leaves
     /// nothing of itself: no pause, no `loop_guard` event, the guard not
@@ -1181,7 +1213,7 @@ mod tests {
     #[test]
     fn a_trip_that_fails_leaves_nothing_and_the_message_fails_alone() {
         let records = crate::node::test_support::log_records();
-        let (_dir, node, group) = node();
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
         node.databases()
             .unwrap()
             .store()

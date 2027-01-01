@@ -488,27 +488,37 @@ pub(super) fn reply_hop(
     tx: &dyn Tx,
     group_id: &str,
     reply_to: &[String],
-) -> Result<(i64, Vec<String>), Stop> {
+) -> Result<(i64, Vec<String>), StorageError> {
     let mut refs: Vec<String> = reply_to.iter().take(MAX_REPLY_TO).cloned().collect();
     let asked: Vec<&str> = refs.iter().map(String::as_str).collect();
-    let hops = inbox::hops(tx, group_id, &asked).map_err(stopped)?;
-    let last = store::kv::get(tx, &format!("trigger_msg/{group_id}"))
-        .map_err(stopped)?
-        .unwrap_or_default();
-    let trigger = store::kv::get(tx, &format!("trigger_hop/{group_id}"))
-        .map_err(stopped)?
-        .unwrap_or_else(|| "0".into());
-    let mut hop = trigger
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| Stop::Error("trigger_hop".into()))?
-        .saturating_add(1);
-    if let Some(max) = hops.into_iter().max() {
-        hop = hop.max(max.saturating_add(1));
-    } else if refs.is_empty() && !last.is_empty() {
+    let hop = hop_after(tx, group_id, &asked, after_trigger(tx, group_id)?)?;
+    let last = store::kv::get(tx, &format!("trigger_msg/{group_id}"))?.unwrap_or_default();
+    if refs.is_empty() && !last.is_empty() {
         refs = vec![last];
     }
-    Ok((hop.min(i64::try_from(U32_MAX).unwrap_or(i64::MAX)), refs))
+    Ok((hop, refs))
+}
+
+/// One more than the hop of the last message that triggered this instance
+/// since the last resume.
+pub(super) fn after_trigger(tx: &dyn Tx, group_id: &str) -> Result<i64, StorageError> {
+    let hop = store::kv::get(tx, &format!("trigger_hop/{group_id}"))?;
+    hop.map_or(Ok(0), |hop| hop.trim().parse::<i64>())
+        .map(|hop| hop.saturating_add(1))
+        .map_err(|_| StorageError::Corrupt("kv.trigger_hop".into()))
+}
+
+/// One more than the largest known hop of the messages `refs`, at least
+/// `least`, never past a u32.
+pub(super) fn hop_after(
+    tx: &dyn Tx,
+    group_id: &str,
+    refs: &[&str],
+    least: i64,
+) -> Result<i64, StorageError> {
+    let named = inbox::hops(tx, group_id, refs)?.into_iter().max();
+    let hop = named.map_or(least, |max| least.max(max.saturating_add(1)));
+    Ok(hop.min(i64::try_from(U32_MAX).unwrap_or(i64::MAX)))
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
@@ -607,7 +617,8 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
             _ => Self::task_request(&**tx, group_id, kind, &body, addressee)?,
         };
         let named_any = named.as_ref().is_some_and(|n| !n.is_empty());
-        let (hop, mut refs) = reply_hop(&**tx, group_id, named.as_deref().unwrap_or_default())?;
+        let (hop, mut refs) =
+            reply_hop(&**tx, group_id, named.as_deref().unwrap_or_default()).map_err(stopped)?;
         if !named_any && TASK_UPDATE_KINDS.contains(&kind) {
             refs = Vec::new();
         }
@@ -747,7 +758,8 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     /// A human's `control.resume` starts the loop guard again
     /// (`_reset_loop_guard`).
     fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop> {
-        self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id))
+        // Its lane keeps the order: what was queued before it goes first.
+        self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id, &[]))
     }
 
     fn pause_group(&self, group_id: &str, reason: &str, now: i64) -> Result<(), Stop> {

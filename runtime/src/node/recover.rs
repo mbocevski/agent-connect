@@ -38,6 +38,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Err(failure) = self.tx(crate::succession::recover) {
             tracing::warn!(reason = %failure.reason, "succession_recover_failed");
         }
+        if let Err(failure) = self.recover_taken() {
+            tracing::warn!(reason = %failure.reason, "taken_messages_recover_failed");
+        }
         // A join recorded as ended whose secret a crash left in the keystore.
         if let Err(failure) = self.forget_join_secrets() {
             tracing::warn!(reason = %failure.reason, "join_secrets_sweep_failed");

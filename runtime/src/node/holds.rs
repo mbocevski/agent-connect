@@ -469,7 +469,11 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             && HeldRoutes::group_active(self, &item.group_id)?
         {
             // The delivery's hop, as the decision wrote it: a whole number.
-            let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
+            let mut hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
+            // A person's resume came while it was held: it counts no more.
+            if self.stored(|tx| inbox::only_from_before(tx, &item.group_id, &[&item.msg_id]))? {
+                hop = 0;
+            }
             super::decide::triggered(self.t, &item.group_id, hop, &item.msg_id, &item.sender)?;
         }
         let inner = delivery.get("inner").unwrap_or(&Json::Null);

@@ -1,0 +1,33 @@
+{
+"about": "The messages a control.resume leaves as from before it (SPEC 10.3): steps (known: a message and its hop, here or elsewhere in another group; resume), then refs, which a pause or a message past max_turns names. hops is the memory of refs (-1: from before), pause_late whether the guard's pause is late, message_late whether the message is.",
+"cases": [
+{"name":"nothing known","max_turns":20,"steps":[],"refs":["m"],"hops":[],"pause_late":false,"message_late":false},
+{"name":"names nothing","max_turns":20,"steps":[{"known":["m",21]},{"resume":true}],"refs":[],"hops":[],"pause_late":false,"message_late":false},
+{"name":"known, no resume","max_turns":20,"steps":[{"known":["m",21]}],"refs":["m"],"hops":[21],"pause_late":false,"message_late":false},
+{"name":"known before the resume","max_turns":20,"steps":[{"known":["m",21]},{"resume":true}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"known since the resume","max_turns":20,"steps":[{"resume":true},{"known":["m",21]}],"refs":["m"],"hops":[21],"pause_late":false,"message_late":false},
+{"name":"unknown after a resume","max_turns":20,"steps":[{"resume":true}],"refs":["m"],"hops":[],"pause_late":false,"message_late":false},
+{"name":"one from before, one unknown","max_turns":20,"steps":[{"known":["m",21]},{"resume":true}],"refs":["m","x"],"hops":[-1],"pause_late":false,"message_late":false},
+{"name":"one from before, one since","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",1]}],"refs":["m","n"],"hops":[-1,1],"pause_late":false,"message_late":false},
+{"name":"two from before","max_turns":20,"steps":[{"known":["m",21]},{"known":["n",3]},{"resume":true}],"refs":["m","n"],"hops":[-1,-1],"pause_late":true,"message_late":true},
+{"name":"a person's message from before","max_turns":20,"steps":[{"known":["m",0]},{"resume":true}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"a person's message since","max_turns":20,"steps":[{"resume":true},{"known":["m",0]}],"refs":["m"],"hops":[0],"pause_late":false,"message_late":false},
+{"name":"since the resume one below the limit","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",19]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"since the resume the limit","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",20]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"since the resume past the limit","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",21]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"a second resume ends the second episode","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",21]},{"resume":true}],"refs":["n"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"the first episode after two resumes","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",21]},{"resume":true}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"a late message known as one","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",-1]}],"refs":["n"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"another message with its id since the resume","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["m",21]}],"refs":["m"],"hops":[21],"pause_late":false,"message_late":false},
+{"name":"an id since the resume keeps its first hop","max_turns":20,"steps":[{"resume":true},{"known":["m",0]},{"known":["m",20]}],"refs":["m"],"hops":[0],"pause_late":false,"message_late":false},
+{"name":"an id replaced after the resume keeps that hop","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["m",1]},{"known":["m",20]}],"refs":["m"],"hops":[1],"pause_late":false,"message_late":false},
+{"name":"an id since the resume used again at the limit","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",1]},{"known":["n",20]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"an id since the resume used again one below the limit","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"known":["n",1]},{"known":["n",19]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"an id used again at the limit before the last resume","max_turns":20,"steps":[{"known":["m",1]},{"known":["m",20]},{"resume":true}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"another limit, one below","max_turns":2,"steps":[{"known":["m",3]},{"resume":true},{"known":["n",1]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true},
+{"name":"another limit, at it","max_turns":2,"steps":[{"known":["m",3]},{"resume":true},{"known":["n",2]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"no turn allowed, a person's message since","max_turns":0,"steps":[{"known":["m",1]},{"resume":true},{"known":["n",0]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"no turn allowed, none since","max_turns":0,"steps":[{"known":["m",1]},{"resume":true}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":false},
+{"name":"another group's messages don't count","max_turns":20,"steps":[{"known":["m",21]},{"resume":true},{"elsewhere":["n",21]}],"refs":["m"],"hops":[-1],"pause_late":true,"message_late":true}
+]
+}

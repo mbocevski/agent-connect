@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agentconnect_core::encoding::b64_decode;
 use zeroize::Zeroizing;
 
-use super::{bad, int, opt_text, t, text};
+use super::{bad, int, kv, opt_text, t, text};
 use crate::limits;
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::{self, Json};
@@ -159,6 +159,160 @@ fn lane(v: &SqlValue) -> Result<Option<String>, StorageError> {
         ),
         SqlValue::Blob(_) => return Err(bad("outbox lane")),
     })
+}
+
+/// The `kv` key of a group's messages that the relay took behind frames not
+/// handled yet: `[[mark, msg_id], …]`, oldest first. A message's mark is how
+/// many frames the link had queued when the relay's answer came, so the relay
+/// had frame `k` before the message if `k <= mark`.
+pub const ON_THE_WAY: &str = "on-the-way";
+
+/// The most messages of a group remembered so. Only a relay that never ends
+/// its drain, or a frame that fails for long, lets more wait.
+const MAX_ON_THE_WAY: usize = 512;
+
+/// Which frames are behind this instance, for the marks of [`ON_THE_WAY`].
+#[derive(Clone, Copy, Debug)]
+pub struct Handled {
+    /// How many frames were handled.
+    pub frames: u64,
+    /// Whether none of them comes again: one given up, set aside or cut off
+    /// by a stop does.
+    pub caught_up: bool,
+}
+
+impl Handled {
+    /// Whether a frame up to `mark` may still come.
+    #[must_use]
+    pub fn owes(self, mark: u64) -> bool {
+        !self.caught_up || mark > self.frames
+    }
+}
+
+fn marked(tx: &dyn Tx, group_id: &str) -> Result<Vec<(u64, String)>, StorageError> {
+    kv::get(tx, &format!("{ON_THE_WAY}/{group_id}"))?.map_or(Ok(Vec::new()), |kept| {
+        serde_json::from_str(&kept).map_err(|_| bad("kv.on-the-way"))
+    })
+}
+
+/// The ids of the group's messages that the relay may have taken only after a
+/// frame that isn't handled yet: those sealed and not answered, and those
+/// answered behind it ([`ON_THE_WAY`]). A row that can't be read is left out:
+/// it fails when its turn comes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], [`StorageError::Corrupt`].
+pub fn on_the_way(
+    tx: &dyn Tx,
+    group_id: &str,
+    handled: Handled,
+) -> Result<Vec<String>, StorageError> {
+    let sealed = queued_messages(tx, group_id, 0)?
+        .into_iter()
+        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row))
+        .filter_map(|row| row.payload.get("msg_id").map(crate::send::py_str));
+    let marked = marked(tx, group_id)?.into_iter();
+    let taken = marked.filter_map(|(mark, msg_id)| handled.owes(mark).then_some(msg_id));
+    Ok(sealed.chain(taken).collect())
+}
+
+/// The relay took the message of `row` with `mark`: remembered while a frame
+/// it had before may still come, in the transaction that ends the row. What
+/// waits for none any more is forgotten. Whether it is remembered.
+///
+/// # Errors
+///
+/// As [`on_the_way`].
+pub fn taken(
+    tx: &mut dyn Tx,
+    row: &OutboxRow,
+    mark: u64,
+    handled: Handled,
+) -> Result<bool, StorageError> {
+    let group_id = row.group_id.as_deref().unwrap_or_default();
+    let key = format!("{ON_THE_WAY}/{group_id}");
+    let before = marked(tx, group_id)?;
+    let had = !before.is_empty();
+    let mut kept: Vec<_> = before.into_iter().filter(|m| handled.owes(m.0)).collect();
+    let remembered = handled.owes(mark) && !guard_pause(row);
+    if remembered {
+        let msg_id = row.payload.get("msg_id");
+        kept.push((mark, msg_id.map_or_else(String::new, crate::send::py_str)));
+        kept.drain(..kept.len().saturating_sub(MAX_ON_THE_WAY));
+    }
+    if !kept.is_empty() {
+        kv::set(tx, &key, &serde_json::json!(kept).to_string())?;
+    } else if had {
+        kv::delete(tx, &key)?;
+    }
+    Ok(remembered)
+}
+
+/// After a restart: whether any message was remembered ([`taken`]). The marks
+/// count the frames of the run before, and what it didn't handle comes again
+/// before this one is caught up, so that alone is waited for now.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn recover_taken(tx: &mut dyn Tx) -> Result<bool, StorageError> {
+    let done = tx.execute(
+        "UPDATE kv SET value = (SELECT json_group_array(json_array(0, j.value ->> 1)) \
+         FROM json_each(kv.value) j) \
+         WHERE substr(key, 1, length(?) + 1) = ? || '/' AND json_valid(value)",
+        &[t(ON_THE_WAY), t(ON_THE_WAY)],
+    )?;
+    Ok(done.changes > 0)
+}
+
+/// Every frame that a remembered message waited for is handled.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget_taken(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM kv WHERE substr(key, 1, length(?) + 1) = ? || '/'",
+        &[t(ON_THE_WAY), t(ON_THE_WAY)],
+    )
+    .map(drop)
+}
+
+/// Whether a person's `control.resume` waits in the group's lane behind row
+/// `seq`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn resume_behind(tx: &dyn Tx, group_id: &str, seq: i64) -> Result<bool, StorageError> {
+    Ok(queued_messages(tx, group_id, seq)?.iter().any(|row| {
+        let kind = row.payload.get("inner").and_then(|i| i.get("kind"));
+        kind == Some(&Json::String("control.resume".into()))
+    }))
+}
+
+/// Whether the row is the loop guard's own `control.pause`.
+#[must_use]
+pub fn guard_pause(row: &OutboxRow) -> bool {
+    let inner = row.payload.get("inner").map(serde_json::Value::from);
+    inner
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(crate::groups::is_guard_pause)
+}
+
+/// The group's queued messages behind row `after`, those that can be read.
+fn queued_messages(
+    tx: &dyn Tx,
+    group_id: &str,
+    after: i64,
+) -> Result<Vec<OutboxRow>, StorageError> {
+    let found = tx.query(
+        &format!("{ROW} WHERE state = 'queued' AND kind = 'app' AND group_id = ? AND seq > ?"),
+        &[t(group_id), SqlValue::Integer(after)],
+    )?;
+    Ok(found.iter().filter_map(|r| row(r).ok()).collect())
 }
 
 /// Every queued row's `seq`, in order, with its lane: the group it sends

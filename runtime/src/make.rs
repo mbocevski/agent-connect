@@ -81,8 +81,9 @@ pub trait Making {
     fn purpose(&self) -> String;
     /// The loop guard's limit for the group.
     fn max_turns(&self) -> u64;
-    /// The hop of a message dropped as malformed, for the loop guard.
-    fn dropped_hop(&self, inner: &Map<String, Value>) -> Option<u64>;
+    /// The hop of a message dropped as malformed, for the loop guard, which
+    /// remembers it.
+    fn dropped_hop(&self, msg_id: &str, inner: &Map<String, Value>) -> Option<u64>;
     /// The facts the rates depend on.
     ///
     /// # Errors
@@ -141,12 +142,23 @@ pub trait Making {
         instance: &str,
         inner: &Map<String, Value>,
     ) -> bool;
-    /// Remember the message's hop.
+    /// Whether the message, at `hop`, belongs to an episode that a person's
+    /// resume has ended (SPEC §10.3): past the limit, or the guard's pause.
+    fn late(&self, inner: &Map<String, Value>, hop: u64) -> bool;
+    /// Remember what a message that was dropped counts for
+    /// ([`crate::groups::remembered`]): the guard goes by what was received,
+    /// whether or not the policy accepted it.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn record_hop(&self, msg_id: &str, hop: u64) -> Result<(), Failure>;
+    fn record_dropped(&self, msg_id: &str, hop: i64) -> Result<(), Failure>;
+    /// Remember the message's hop, as for a dropped one.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn record_hop(&self, msg_id: &str, hop: i64) -> Result<(), Failure>;
     /// Remember a request addressed to this instance.
     ///
     /// # Errors
@@ -267,7 +279,7 @@ pub fn make<M: Making + ?Sized>(
     }
     .to_owned();
     if limits::inner_problem(&inner).is_some() {
-        let hop = m.dropped_hop(&inner);
+        let hop = m.dropped_hop(msg_id, &inner);
         return Ok(Made {
             delivery: None,
             decision: drop("malformed"),
@@ -297,8 +309,13 @@ pub fn make<M: Making + ?Sized>(
     };
     let requested = facts.granting.is_some();
     let name_card = crate::policy::is_name_card(&inner);
-    let guard_hop = (!name_card && inner.get("origin").and_then(Value::as_str) != Some("human"))
-        .then_some(facts.hop);
+    // SPEC §10.3: what an ended episode left behind doesn't pause the group
+    // again.
+    let late = m.late(&inner, facts.hop);
+    let known = crate::groups::remembered(&inner, facts.hop, late);
+    let counts =
+        !name_card && !late && inner.get("origin").and_then(Value::as_str) != Some("human");
+    let guard_hop = counts.then_some(facts.hop);
     let mut message = Inbound {
         group_id: m.group_id().to_owned(),
         sender: identity.to_owned(),
@@ -323,6 +340,7 @@ pub fn make<M: Making + ?Sized>(
     if let Some(refused) = m.ending(identity, instance).or_else(|| m.admit(&message)) {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %refused.reason, "message_dropped");
+        m.record_dropped(msg_id, known)?;
         return Ok(Made {
             delivery: None,
             decision: refused,
@@ -369,6 +387,9 @@ pub fn make<M: Making + ?Sized>(
     if decision.verdict == Verdict::Drop {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %decision.reason, "message_dropped");
+        if !name_card {
+            m.record_dropped(msg_id, known)?;
+        }
         if decision.reason == "card_pending"
             && let Some(hold_id) = &copy_of
         {
@@ -398,7 +419,7 @@ pub fn make<M: Making + ?Sized>(
         });
     }
     let hop = facts.hop;
-    m.record_hop(msg_id, hop)?;
+    m.record_hop(msg_id, known)?;
     if REQUEST_KINDS.contains(&raw_kind) && facts.addressed && identity != m.me() {
         m.record_asked(msg_id, request_task(raw_kind, body), identity)?;
     }
@@ -406,6 +427,7 @@ pub fn make<M: Making + ?Sized>(
         m.reset_loop_guard()?;
     }
     if raw_kind == "control.pause"
+        && !(late && crate::groups::is_guard_pause(&inner))
         && let Some(reason) = body.get("reason").and_then(Value::as_str)
     {
         let by = if identity == m.me() { "self" } else { identity };

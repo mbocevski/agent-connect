@@ -6,8 +6,9 @@
 //! succession's ([`crate::succession::check`]), the added instances that
 //! sent nothing ([`crate::silent`]), this instance's own key
 //! ([`super::renewal`]), own changes nobody is seen to follow
-//! ([`super::unseen`]) and a way back that waits for the owner's next change
-//! ([`super::resync_waits`]).
+//! ([`super::unseen`]), a way back that waits for the owner's next change
+//! ([`super::resync_waits`]) and a loop guard's trip that isn't told yet
+//! ([`super::guard`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -42,6 +43,15 @@ const CAP_SECS: f64 = 300.0;
 /// How long until what may only be told on a current view (a silent instance,
 /// own changes nobody followed) is looked at again while the view isn't.
 pub(super) const AGAIN_SECS: i64 = 60;
+
+/// A group's check that failed: the others' go on.
+fn timer_failed(group_id: &str, failure: &Failure) {
+    tracing::warn!(
+        group = %crate::log::hid_str(Some(group_id)),
+        reason = ?failure.kind,
+        "group_timer_failed"
+    );
+}
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the group timer once the transaction open on this thread
@@ -121,10 +131,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })?;
         times.extend(expiry.map(|at| at as f64));
         for group in self.stored(|tx| groups::all(tx))? {
-            if group.status != "active" || group.out_of_sync {
-                continue; // an out-of-sync view decides nothing
+            if group.status != "active" {
+                continue;
             }
             let gid = group.group_id.as_str();
+            let guard = self.transact(None, |t| t.tell_waiting_loop_guard(gid, group.out_of_sync));
+            match guard {
+                Ok(due) => times.extend(due.map(|at| at as f64)),
+                Err(failure) => timer_failed(gid, &failure),
+            }
+            if group.out_of_sync {
+                continue; // an out-of-sync view decides nothing else
+            }
             // `check_leaves`, the leave's timeout, then the succession's,
             // each in a transaction of its own, as the Python's store keeps
             // each write: what one did stays whatever a later one meets, and
@@ -154,11 +172,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
                 // One group's must not stop the others'.
-                Err(failure) => tracing::warn!(
-                    group = %crate::log::hid_str(Some(&group.group_id)),
-                    reason = ?failure.kind,
-                    "group_timer_failed"
-                ),
+                Err(failure) => timer_failed(gid, &failure),
             }
         }
         Ok(times.into_iter().reduce(f64::min))

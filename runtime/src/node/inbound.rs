@@ -1872,6 +1872,46 @@ mod tests {
         node.stop().await;
     }
 
+    /// What the link queued before its connection ended is handled and counted
+    /// all the same, so that what waits for it, or is remembered until then,
+    /// ends.
+    #[tokio::test]
+    async fn the_frames_a_lost_connection_leaves_queued_are_counted() {
+        use crate::node::outbox::tests::{Memory, say};
+        use crate::node::test_support::node_over;
+        use crate::platform::{MemoryKeyStore, MemoryTransport, TokioSpawn, TransportError};
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (_dir, node, _) = node_over(clock, timer, keys, Arc::new(transport));
+        let node: Arc<Memory> = Arc::new(node);
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let peer = signed_in(&node, &mut incoming).await;
+        let (before, _) = node.frames_counted();
+        for _ in 0..50 {
+            say(&peer, &json!({"t": "deliver", "env": {}}));
+        }
+        while node.frames_counted().0 == before {
+            tokio::task::yield_now().await;
+        }
+        drop(peer);
+        while node.link_drained() || node.link.connected() {
+            tokio::task::yield_now().await;
+        }
+        let (mark, _) = node.frames_counted();
+        let handled = async {
+            while node.frames_counted().1 < mark {
+                tokio::task::yield_now().await;
+            }
+        };
+        let handled = tokio::time::timeout(Duration::from_secs(20), handled).await;
+        assert!(handled.is_ok(), "{:?}", node.frames_counted());
+        node.stop().await;
+    }
+
     /// A panic always leaves the node not caught up, and asks for a
     /// reconnect only while the frame's handlings are counted and not used
     /// up: a frame without an id, a message already recorded, a count that

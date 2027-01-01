@@ -18,14 +18,17 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 30] = [
+pub const GROUP_KEYS: [&str; 33] = [
     "close_pending",
     "card_held",
     "trigger_msg",
     "trigger_hop",
     "trigger_from",
+    super::inbox::LOOP_HOP,
+    super::outbox::ON_THE_WAY,
     "loop_paused",
     "group_paused",
+    crate::groups::GUARD_NOTICE,
     "introductions/agent_sent",
     "leaving",
     "leaving_since",
@@ -376,7 +379,7 @@ pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 21] = [
+const GROUP_TABLES: [&str; 22] = [
     "members",
     "admissions",
     "agent_cards",
@@ -399,6 +402,8 @@ const GROUP_TABLES: [&str; 21] = [
     // Signed votes naming the voter and both owners.
     "succession_votes",
     "resyncs",
+    // What a message names after a rejoin is new to this member again.
+    "hops",
 ];
 
 /// What a return by re-sync drops of a group (ADR-014, "What a return
