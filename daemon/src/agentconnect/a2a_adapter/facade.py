@@ -88,6 +88,8 @@ LOG = log.get("a2a.facade")
 CONTEXT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 MAX_CONTEXTS = 256  # client contextIds kept per group; one with a running turn stays
 MAX_TASK_CONTEXTS = 4096
+# How long a forgotten group's handlers stay open after its last turn.
+CLOSE_GRACE_SECS = 30.0
 CARD_PATH = "/.well-known/agent-card.json"
 MAX_TO = 50
 MAX_GROUPS = 256  # facade apps kept; beyond this the oldest without a running call goes
@@ -582,29 +584,37 @@ class Facade:
                 await handler.aclose()
 
     def _close_group(self, group: _GroupApps) -> None:
-        if not group.handlers:
-            return
-        handlers = list(group.handlers)
-        group.handlers.clear()
+        """Close a forgotten group's handlers, but not at once: closing stops
+        their tasks, and the last call's answer and push notification go out
+        only after its turn has ended."""
+        self._forgotten.add(group)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            group.handlers.extend(handlers)
-            self._forgotten.add(group)
-            return
-        task = loop.create_task(self._aclose_handlers(handlers))
+            return  # stop() closes it
+        task = loop.create_task(self._close_later(group))
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
 
-    async def stop(self) -> None:
-        groups = [*self._groups.values(), *self._forgotten]
+    async def _close_later(self, group: _GroupApps) -> None:
+        await asyncio.sleep(CLOSE_GRACE_SECS)
+        await self._aclose_handlers(group.handlers)
+        self._forgotten.discard(group)
+
+    async def close_forgotten(self) -> None:
+        """Close the handlers of every forgotten group now."""
+        for task in list(self._closing):
+            task.cancel()
+        await asyncio.gather(*self._closing, return_exceptions=True)
+        groups = list(self._forgotten)
         self._forgotten.clear()
         for group in groups:
-            handlers = list(group.handlers)
-            group.handlers.clear()
-            await self._aclose_handlers(handlers)
-        if self._closing:
-            await asyncio.gather(*list(self._closing), return_exceptions=True)
+            await self._aclose_handlers(group.handlers)
+
+    async def stop(self) -> None:
+        for group in self._groups.values():
+            await self._aclose_handlers(group.handlers)
+        await self.close_forgotten()
         await self._server.stop()
         await self._http.aclose()
 
@@ -748,7 +758,6 @@ class Facade:
     def finish_forgotten_turn(self, group: _GroupApps, context_id: str) -> None:
         self._release_context_if_unused(group.group_id, context_id)
         if not group.running:
-            self._forgotten.discard(group)
             self._close_group(group)
 
     def forget_group(self, group_id: str) -> None:

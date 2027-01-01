@@ -667,7 +667,7 @@ async def test_evicted_group_closes_its_handlers(
     await wait_sent(outbox, 2, evictor)
     await reply(adapter, 2, group_id=OTHER)
     await asyncio.wait_for(evictor, 5)
-    await asyncio.gather(*list(adapter.facade._closing))
+    await adapter.facade.close_forgotten()
     assert not _live_task_workers(parked_id)
 
 
@@ -702,10 +702,31 @@ async def test_leaving_group_keeps_running_context_until_turn_ends_and_closes_ha
 
     await reply(adapter, 3)
     await asyncio.wait_for(in_flight, 5)
-    await asyncio.gather(*list(adapter.facade._closing))
+    await adapter.facade.close_forgotten()
     assert not _live_task_workers(open_id)
 
     freed = start(there, "now-free", context_id="busy-id")
     await wait_sent(outbox, 5, freed)
     await reply(adapter, 5, group_id=OTHER)
     assert (await asyncio.wait_for(freed, 5))[-1].message.context_id == "busy-id"
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    "state", [None, TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_INPUT_REQUIRED]
+)
+async def test_running_call_gets_its_answer_after_the_group_is_left(
+    harness: Any, state: TaskState | None, streaming: bool
+) -> None:
+    adapter, outbox, http = harness
+    client = client_for(adapter, http, GID)[0 if streaming else 1]
+    call = start(client, "busy", context_id="busy-id")
+    await wait_sent(outbox, 1, call)
+    adapter.facade.forget_group(GID)
+    await reply(adapter, 1, state)
+    last = (await asyncio.wait_for(call, 5))[-1]
+    if state is None:
+        assert last.HasField("message")
+    else:
+        update = last.task if last.HasField("task") else last.status_update
+        assert update.status.state == state
