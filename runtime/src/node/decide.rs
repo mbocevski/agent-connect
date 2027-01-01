@@ -729,6 +729,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         name_card: bool,
     ) -> Result<Option<Named>, Failure> {
         if sender.identity == self.me {
+            self.t.sibling_named(self.group_id_())?;
             return Ok(None);
         }
         self.t.stored(|tx| {

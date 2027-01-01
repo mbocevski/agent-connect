@@ -555,15 +555,6 @@ pub trait JoinTx {
         let _ = group_id;
         Ok(())
     }
-    /// Record a knock pair's own name as already known.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn knocked_name(&self, group_id: &str) -> Result<(), Failure> {
-        let _ = group_id;
-        Ok(())
-    }
 }
 
 /// What the joiner's side needs from the runtime.

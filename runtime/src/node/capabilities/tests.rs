@@ -73,8 +73,295 @@ fn capabilities(accepts: &[&str], card: Option<Json>) -> Capabilities {
     Capabilities {
         accepts: accepts.iter().map(|w| (*w).to_owned()).collect(),
         agent_card: card,
+        card_expected: false,
         answers: true,
     }
+}
+
+/// An A2A adapter whose agent can't be reached now.
+fn unreachable() -> Capabilities {
+    Capabilities {
+        card_expected: true,
+        ..capabilities(&["text"], None)
+    }
+}
+
+/// The group has `others` beside this node, each on a device of its own, and
+/// this member is called `name`. A mailbox in `mine` is an older replica.
+fn members(node: &Native, group: &str, name: &str, others: &[&str], mine: &[&str]) {
+    use crate::store::membership;
+    let device = |mailbox: &str, joined: i64| {
+        Json::from(&serde_json::json!({
+            "instance_id": mailbox, "mailbox_id": mailbox, "joined_epoch": joined
+        }))
+    };
+    let me = node.me();
+    let mut own: Vec<Json> = mine.iter().map(|mb| device(mb, 0)).collect();
+    own.push(device(&node.mailbox(), 1));
+    let own = Json::Array(own);
+    let others: Vec<(&str, Json)> = others
+        .iter()
+        .map(|id| (*id, Json::Array(vec![device(&format!("mb-{id}"), 2)])))
+        .collect();
+    let mut rows = vec![(me.as_str(), "owner", &own)];
+    rows.extend(others.iter().map(|(id, at)| (*id, "member", at)));
+    node.tx(|tx| {
+        membership::set_members(tx, group, &rows)?;
+        membership::set_display_name(tx, group, &me, name)
+    })
+    .unwrap();
+}
+
+fn kv(node: &Native, key: &str) -> Option<String> {
+    node.tx(|tx| crate::store::kv::get(tx, key)).unwrap()
+}
+
+fn due(node: &Native, group: &str) -> Option<String> {
+    kv(node, &crate::capabilities::name_due_key(group))
+}
+
+fn set_due(node: &Native, group: &str, at: &str) {
+    node.tx(|tx| crate::store::kv::set(tx, &crate::capabilities::name_due_key(group), at))
+        .unwrap();
+}
+
+fn step(node: &Native, group: &str) -> Option<i64> {
+    node.transact(None, |t| super::step_name_due(t, group))
+        .unwrap()
+}
+
+/// The name in each own card queued after the first `before` rows, with
+/// whether it is a full one.
+fn cards_after(node: &Native, before: usize) -> Vec<(String, bool)> {
+    queued(node)[before..]
+        .iter()
+        .filter(|(_, p)| p["inner"]["kind"] == "a2a.agent_card")
+        .map(|(_, p)| {
+            let body = p["inner"]["body"].as_object().unwrap();
+            (body["name"].as_str().unwrap().to_owned(), body.len() > 1)
+        })
+        .collect()
+}
+
+fn says(group: &str) -> crate::send::Message {
+    crate::send::Message {
+        group_id: group.to_owned(),
+        body: Json::from(&serde_json::json!({"text": "hi"})),
+        to: None,
+        kind: "a2a.message".into(),
+        origin: "agent".into(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: false,
+        daemon_control: false,
+        instance: None,
+    }
+}
+
+/// An agent that can't be reached leaves the card that the members have: no
+/// name stands in for it. One that loads goes out once, if they don't have it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_that_isnt_loaded_is_awaited_and_goes_out_once_it_is() {
+    use crate::capabilities::{NOT_TO_ALL, card_digest, card_full_key};
+
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Planner"))),
+    };
+    let (_dir, node, group) = started(vec![a2a], true);
+    members(&node, &group, "Priya's helper", &["p1"], &[]);
+    let told = || kv(&node, &card_full_key(&group));
+    let set = |now: Capabilities| node.set_capabilities("a2a", now).unwrap();
+    let to = |ids: &[&str]| {
+        let to: Vec<String> = ids.iter().map(|i| (*i).to_owned()).collect();
+        node.transact(None, |t| t.send_card(&group, &to)).unwrap();
+    };
+    // The newcomer is the only other member: everybody has it.
+    to(&["p1"]);
+    let digest = card_digest(&card("Planner"));
+    assert_eq!(told(), Some(digest.clone()));
+    let before = queued(&node).len();
+
+    set(unreachable());
+    assert_eq!((due(&node, &group), step(&node, &group)), (None, None));
+    for _ in 0..2 {
+        set(capabilities(&["text"], Some(card("Planner"))));
+        assert_eq!(due(&node, &group), None, "they have it");
+    }
+    node.transact(None, |t| t.schedule_join_name(&group))
+        .unwrap();
+    assert_eq!(due(&node, &group), None, "the newcomer got it already");
+
+    // Somebody joins while it is down.
+    set(unreachable());
+    members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+    node.transact(None, |t| t.schedule_join_name(&group))
+        .unwrap();
+    assert_eq!(
+        (due(&node, &group), told()),
+        (None, Some(NOT_TO_ALL.into()))
+    );
+    set(capabilities(&["text"], Some(card("Planner"))));
+    assert!(due(&node, &group).is_some());
+    set_due(&node, &group, "0");
+    assert_eq!(step(&node, &group), None);
+    assert_eq!(cards_after(&node, before), [("Planner".to_owned(), true)]);
+    assert_eq!((due(&node, &group), told()), (None, Some(digest.clone())));
+
+    // A changed one reaches who was told the old one, also if a newcomer got
+    // the new one alone; one changed back meanwhile reaches nobody.
+    set(capabilities(&["text"], Some(card("Planner 2"))));
+    members(&node, &group, "Priya's helper", &["p1", "p2", "p3"], &[]);
+    to(&["p3"]);
+    assert_eq!(told(), Some(digest));
+    set(capabilities(&["text"], Some(card("Planner"))));
+    set_due(&node, &group, "0");
+    let before = queued(&node).len();
+    assert_eq!((step(&node, &group), due(&node, &group)), (None, None));
+    assert_eq!(cards_after(&node, before), []);
+
+    // An adapter that isn't set up to have one any more: the name.
+    set(capabilities(&["text"], None));
+    set_due(&node, &group, "0");
+    step(&node, &group);
+    assert_eq!(
+        cards_after(&node, before),
+        [("Priya's helper".to_owned(), false)]
+    );
+    assert_eq!(told(), None);
+    // And a newcomer's own card, in a group that never had it.
+    set(capabilities(&["text"], Some(card("Planner"))));
+    to(&["p3"]);
+    assert_eq!(told(), Some(NOT_TO_ALL.into()));
+    assert!(due(&node, &group).is_some(), "the others don't have it");
+    node.stop().await;
+}
+
+/// An own card, full or a name, counts in this instance's rate as it does in
+/// the receivers': one over it goes a minute later.
+#[tokio::test(flavor = "current_thread")]
+async fn an_own_card_over_the_rate_goes_a_minute_later() {
+    use crate::capabilities::BEFORE_MESSAGE;
+    use crate::node::send::Queued;
+
+    for full in [false, true] {
+        let a2a = Fake {
+            name: "a2a",
+            capabilities: capabilities(&["text"], full.then(|| card("Planner"))),
+        };
+        let (_dir, node, group) = started(vec![a2a], true);
+        members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+        let send = || {
+            node.transact(None, |t| t.queue_message(&says(&group)))
+                .unwrap()
+        };
+        // The card takes one of the thirty.
+        set_due(&node, &group, "0");
+        let before = queued(&node).len();
+        for _ in 1..crate::limits::SENDER_PER_MINUTE {
+            assert!(matches!(send(), Queued::Done(..)));
+        }
+        assert_eq!(cards_after(&node, before).len(), 1);
+        assert!(matches!(send(), Queued::Refused(e) if e.code == "rate_limited"));
+
+        // Over it: later, and ahead of a message only if that can go.
+        let (before, later) = (queued(&node).len(), node.now_secs() + 60);
+        if full {
+            let to = ["p2".to_owned()];
+            node.transact(None, |t| t.send_card(&group, &to)).unwrap();
+        } else {
+            set_due(&node, &group, "0");
+            assert_eq!(step(&node, &group), Some(later));
+        }
+        assert_eq!(due(&node, &group), Some(later.to_string()));
+        assert!(matches!(send(), Queued::Refused(_)));
+        assert_eq!(queued(&node).len(), before);
+
+        if !full {
+            members(&node, &group, "Priya's helper", &["p1", "p2"], &["mb-old"]);
+            set_due(&node, &group, BEFORE_MESSAGE);
+            assert!(matches!(send(), Queued::Refused(_)));
+            assert_eq!(due(&node, &group).as_deref(), Some(BEFORE_MESSAGE));
+        }
+        node.stop().await;
+    }
+}
+
+/// A younger replica notes a join, and says its name ahead of its first
+/// message unless another replica's card came.
+#[tokio::test(flavor = "current_thread")]
+async fn a_younger_replica_says_its_name_only_ahead_of_its_own_message() {
+    use crate::capabilities::BEFORE_MESSAGE;
+
+    let (_dir, node, group) = started(Vec::new(), true);
+    members(&node, &group, "Bob laptop", &["p1"], &["mb-old"]);
+    let joined = || {
+        node.transact(None, |t| t.schedule_join_name(&group))
+            .unwrap();
+    };
+    let say = || {
+        node.transact(None, |t| t.queue_message(&says(&group)))
+            .unwrap();
+    };
+    let before = queued(&node).len();
+    joined();
+    assert_eq!(due(&node, &group).as_deref(), Some(BEFORE_MESSAGE));
+    node.on_adapters_ready(); // as at a start
+    assert_eq!(step(&node, &group), None, "not by itself");
+    assert_eq!(due(&node, &group).as_deref(), Some(BEFORE_MESSAGE));
+    node.transact(None, |t| t.sibling_named(&group)).unwrap();
+    assert_eq!(due(&node, &group), None);
+    say();
+    assert_eq!(cards_after(&node, before), []);
+
+    joined();
+    say();
+    say();
+    assert_eq!(
+        cards_after(&node, before),
+        [("Bob laptop".to_owned(), false)]
+    );
+
+    // The older one left meanwhile: this one answers.
+    joined();
+    members(&node, &group, "Bob laptop", &["p1"], &[]);
+    step(&node, &group);
+    assert_eq!(cards_after(&node, before).len(), 2);
+    // The second answer in a minute isn't spaced from the first.
+    members(&node, &group, "Bob laptop", &["p1", "p2"], &[]);
+    let now = node.now_secs();
+    let sent_at = crate::capabilities::name_sent_at_key(&group);
+    node.tx(|tx| crate::store::kv::set(tx, &sent_at, &now.to_string()))
+        .unwrap();
+    joined();
+    let at: i64 = due(&node, &group).unwrap().parse().unwrap();
+    assert!((now + 1..=now + 3).contains(&at), "{at} at {now}");
+    // A name that waits isn't another replica's to take.
+    set_due(&node, &group, "9999999999");
+    node.transact(None, |t| t.sibling_named(&group)).unwrap();
+    assert!(due(&node, &group).is_some());
+    node.stop().await;
+}
+
+/// The card that speaks for a group is its first adapter's that has one or is
+/// set up to; one that can't be sent leaves the name to go.
+#[test]
+fn the_first_adapter_with_a_card_speaks_for_the_group() {
+    use crate::capabilities::{OwnCard, own_card};
+
+    let of =
+        |list: &[Capabilities]| own_card(list.iter().map(|c| (String::new(), c.clone())).collect());
+    let none = capabilities(&[], None);
+    let full = capabilities(&[], Some(card("Planner")));
+    let long = Capabilities {
+        card_expected: true,
+        ..capabilities(&[], Some(card(&"x".repeat(81))))
+    };
+    assert!(of(&[]) == OwnCard::None);
+    assert!(of(&[none.clone(), full.clone()]) == OwnCard::Full(card("Planner")));
+    assert!(of(&[none, unreachable(), full.clone()]) == OwnCard::Awaited);
+    assert!(of(&[long, full]) == OwnCard::None);
 }
 
 /// A node, its group, and the adapters `adapters` started (none if empty).
@@ -561,7 +848,6 @@ fn pure_name_card_helpers_and_80_emoji_padding_bucket() {
 #[tokio::test(flavor = "current_thread")]
 async fn due_name_states_flush_before_send_and_startup_renames() {
     use crate::capabilities::{name_due_key, name_told_key};
-    use crate::send::Message;
     use crate::store::{kv, membership};
 
     let (_dir, node, group) = started(Vec::new(), true);
@@ -625,35 +911,10 @@ async fn due_name_states_flush_before_send_and_startup_renames() {
     node.tx(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
         .unwrap();
 
-    // 3. Refused `to: ["NotAMember"]` does NOT flush `name_due`; valid send DOES flush
-    //    the name card strictly before the message!
+    // 3. An own message takes the due name card with it, ahead of it.
     let before = queued(&node).len();
-    let bad_msg = Message {
-        group_id: group.clone(),
-        body: Json::from(&serde_json::json!({"text": "hi"})),
-        to: Some(vec!["NotAMember".into()]),
-        kind: "a2a.message".into(),
-        origin: "agent".into(),
-        reply_to: None,
-        internal: false,
-        addressee: None,
-        floor_grant: false,
-        daemon_control: false,
-        instance: None,
-    };
-    let _ = node.transact(None, |t| t.queue_message(&bad_msg)).unwrap();
-    assert_eq!(queued(&node).len(), before, "refused send flushes nothing");
-    assert!(
-        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
-            .unwrap()
-            .is_some()
-    );
-
-    let good_msg = Message {
-        to: Some(vec!["*".into()]),
-        ..bad_msg
-    };
-    let _ = node.transact(None, |t| t.queue_message(&good_msg)).unwrap();
+    node.transact(None, |t| t.queue_message(&says(&group)))
+        .unwrap();
     let added = &queued(&node)[before..];
     assert_eq!(added.len(), 2);
     assert_eq!(added[0].1["inner"]["kind"], "a2a.agent_card");
@@ -669,7 +930,6 @@ async fn due_name_states_flush_before_send_and_startup_renames() {
         Some("Marko's Reviewer")
     );
 
-    // 4. `out_of_sync` and `leaving` each drop `name_due` without sending.
     node.stop().await;
 }
 
@@ -784,16 +1044,15 @@ async fn welcome_commit_knock_deferred_adapters_and_release_hooks() {
         "dropping full card schedules fallback name even beside older sibling"
     );
 
-    // Flush on held-send release (`flush_due_name_on_release`).
+    // Flush on held-send release (`flush_due_name`).
     let before = queued(&node).len();
-    node.transact(None, |t| t.flush_due_name_on_release(&group))
-        .unwrap();
+    node.transact(None, |t| t.flush_due_name(&group)).unwrap();
     assert_eq!(queued(&node).len(), before + 1);
     node.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn joined_knocked_and_group_timer_name_hooks() {
+async fn joined_name_hooks() {
     use crate::capabilities::{before_me_key, name_due_key, name_sent_at_key, name_told_key};
     use crate::groups::FollowupHost as _;
     use crate::store::{kv, membership};
@@ -806,7 +1065,7 @@ async fn joined_knocked_and_group_timer_name_hooks() {
     node.tx(|tx| membership::set_display_name(tx, &group, &me, "Priya's Helper"))
         .unwrap();
 
-    // `joined_name` (records `before_me`), `returned`, `knocked_name`, and `schedule_join_name`.
+    // `joined_name` (records `before_me`), `returned` and `schedule_join_name`.
     node.tx(|tx| {
         let mine = Json::Array(vec![Json::from(
             &serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 1}),
@@ -835,7 +1094,6 @@ async fn joined_knocked_and_group_timer_name_hooks() {
         Some("Priya's Helper"),
         "pair joiner records name_told without scheduling name_due"
     );
-    node.transact(None, |t| t.knocked_name(&group)).unwrap();
     node.transact(None, |t| {
         crate::node::groups::GroupsHost::new(t)
             .schedule_join_name(&group)
@@ -882,8 +1140,15 @@ async fn joined_knocked_and_group_timer_name_hooks() {
     node.tx(|tx| kv::delete(tx, &name_due_key(&group))).unwrap();
     node.transact(None, |t| t.joined_name(&group, true))
         .unwrap();
+    node.stop().await;
+}
 
-    // `group_timer_step` clears `name_due` when a group is `out_of_sync`.
+/// The group timer forgets what is due in a group out of sync, and tells of a
+/// write that failed without stopping for it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_group_timer_forgets_what_is_due_out_of_sync() {
+    let (_dir, node, group) = started(Vec::new(), true);
+    set_due(&node, &group, "9999999999");
     node.tx(|tx| {
         tx.execute(
             "UPDATE groups SET out_of_sync = 1 WHERE group_id = ?",
@@ -893,11 +1158,17 @@ async fn joined_knocked_and_group_timer_name_hooks() {
     })
     .unwrap();
     let mut revoke = node.timer_backoff();
+    let trigger = "CREATE TRIGGER stuck BEFORE DELETE ON kv WHEN OLD.key LIKE 'name_due/%' \
+                   BEGIN SELECT RAISE(ABORT, 'stuck'); END";
+    node.tx(|tx| tx.execute(trigger, &[]).map(drop)).unwrap();
+    let records = crate::node::test_support::log_records();
     let _ = node.group_timer_step(&mut revoke).await.unwrap();
-    assert_eq!(
-        node.tx(|tx| kv::get(tx, &name_due_key(&group))).unwrap(),
-        None
-    );
+    let told = |event| records.lock().unwrap().iter().any(|r| r.event == event);
+    assert!(told("group_timer_failed"), "a failed write is told");
+    node.tx(|tx| tx.execute("DROP TRIGGER stuck", &[]).map(drop))
+        .unwrap();
+    let _ = node.group_timer_step(&mut revoke).await.unwrap();
+    assert_eq!(due(&node, &group), None);
     node.stop().await;
 }
 
@@ -1073,26 +1344,7 @@ async fn edge_branches_of_name_scheduling_and_startup() {
         t.schedule_join_name(&group)
     })
     .unwrap();
-    let too_many = crate::send::Message {
-        group_id: group.clone(),
-        body: Json::from(&serde_json::json!({"text": "x"})),
-        to: Some(vec!["*".into(); 55]),
-        kind: "a2a.message".into(),
-        origin: "agent".into(),
-        reply_to: None,
-        internal: false,
-        addressee: None,
-        floor_grant: false,
-        daemon_control: false,
-        instance: None,
-    };
-    node.transact(None, |t| t.flush_due_name_before(&too_many))
-        .unwrap();
-    let to_p1 = crate::send::Message {
-        to: Some(vec!["ac:v0:p1".into()]),
-        ..too_many
-    };
-    node.transact(None, |t| t.flush_due_name_before(&to_p1))
+    node.transact(None, |t| t.flush_due_name_before(&says(&group)))
         .unwrap();
 
     // `prepare_startup_names`: `name_due` already set, config rename, and `me` absent.
@@ -1119,7 +1371,6 @@ async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
     let (_dir, node, group, mut peer) = connected_to_peer().await;
     write(&node, "UPDATE groups SET last_own_commit_at = 0");
     node.transact(None, |t| {
-        t.send_capabilities(&group)?;
         let card = crate::send::Message {
             group_id: group.clone(),
             body: crate::json_object! {"name": "Priya"},
@@ -1137,11 +1388,16 @@ async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
     })
     .unwrap();
     let sent = drained(&node, &mut peer).await;
-    assert_eq!(sent.len(), 2);
-    assert!(
-        sent.iter().all(|e| e["kind"] == "application"),
-        "no cadence update commit: {sent:?}"
-    );
+    let kinds = |sent: &[serde_json::Value]| -> Vec<String> {
+        sent.iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(kinds(&sent), ["application"], "no new key for a card");
+    node.transact(None, |t| t.send_capabilities(&group))
+        .unwrap();
+    let sent = drained(&node, &mut peer).await;
+    assert_eq!(kinds(&sent), ["commit", "application"]);
 
     // Failing an internal `a2a.agent_card` row never emits `send_failed`.
     let row = OutboxRow {
@@ -1179,4 +1435,109 @@ async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
     })
     .unwrap();
     node.stop().await;
+}
+
+/// A name card is no turn: queued, sealed, refused and sealed again with a
+/// resume between, and taken by the relay behind a frame that isn't handled, it
+/// has hop 0 and leaves nothing for the loop guard (SPEC 10.3).
+#[tokio::test]
+async fn a_name_card_is_no_turn_however_it_goes_out() {
+    use crate::node::outbox::tests::{connected_to_peer, next, query, say, step, write};
+    use crate::store::{kv, outbox};
+
+    let (_dir, node, group, mut peer) = connected_to_peer().await;
+    write(&node, "DELETE FROM hops");
+    node.stored(|tx| kv::set(tx, &format!("trigger_hop/{group}"), "3"))
+        .unwrap();
+    let left = || {
+        let sql = "SELECT msg_id FROM hops UNION ALL SELECT key FROM kv \
+                   WHERE key LIKE 'loop_hop/%' OR key LIKE 'on-the-way/%'";
+        let on_the_way = node
+            .stored(|tx| outbox::on_the_way(tx, &group, node.handled()))
+            .unwrap();
+        (query(&node, sql).len(), on_the_way.len())
+    };
+    let card = crate::send::Message {
+        body: crate::json_object! {"name": "Priya"},
+        kind: crate::capabilities::AGENT_CARD.into(),
+        internal: true,
+        daemon_control: true,
+        ..says(&group)
+    };
+    node.queue_message(&card).unwrap();
+    assert_eq!(left(), (0, 0), "queued");
+    let relay = async {
+        let sent = next(&mut peer).await;
+        let msg_id = &sent["env"]["msg_id"];
+        assert_eq!(left(), (0, 0), "sealed");
+        node.stored(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
+            .unwrap();
+        let refusal = serde_json::json!({"t": "error", "msg_id": msg_id,
+            "code": "epoch_conflict", "detail": "", "current_epoch": 0});
+        say(&peer, &refusal);
+        next(&mut peer).await;
+        assert_eq!(left(), (0, 0), "sealed again");
+        let hop = "SELECT json_extract(payload, '$.inner.hop') FROM outbox";
+        assert_eq!(query(&node, hop), [[SqlValue::Integer(0)]]);
+        let (queued, _) = node.frames_counted();
+        say(&peer, &serde_json::json!({"t": "deliver", "env": {}}));
+        while node.frames_counted().0 == queued {
+            tokio::task::yield_now().await;
+        }
+        say(
+            &peer,
+            &serde_json::json!({"t": "accepted", "msg_id": msg_id}),
+        );
+    };
+    tokio::join!(step(&node), relay);
+    assert_eq!(left(), (0, 0), "taken");
+    let state = query(&node, "SELECT state FROM outbox");
+    assert_eq!(state, [[SqlValue::Text("done".into())]]);
+}
+
+/// A name or a full card that falls due while the group is paused goes out
+/// after the resume, and this agent's next message is still the first one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_card_due_in_a_paused_group_isnt_the_first_message_after_the_resume() {
+    for full in [false, true] {
+        let a2a = Fake {
+            name: "a2a",
+            capabilities: capabilities(&["text"], full.then(|| card("Planner"))),
+        };
+        let (_dir, node, group) = started(vec![a2a], true);
+        members(&node, &group, "Priya's helper", &["p1"], &[]);
+        set_due(&node, &group, "0");
+        node.tx(|tx| {
+            crate::store::kv::set(tx, &format!("trigger_hop/{group}"), "9")?;
+            crate::groups::pause_group(tx, &group, "self", "loop_guard", 0)
+        })
+        .unwrap();
+        let before = queued(&node).len();
+        assert_eq!(step(&node, &group), None);
+        assert_eq!(queued(&node).len(), before, "nothing while it is paused");
+        let resume = crate::send::Message {
+            body: crate::json_object! {},
+            kind: "control.resume".into(),
+            origin: "human".into(),
+            ..says(&group)
+        };
+        node.transact(None, |t| t.queue_message(&resume)).unwrap();
+        step(&node, &group);
+        node.transact(None, |t| t.queue_message(&says(&group)))
+            .unwrap();
+        let hops: Vec<_> = queued(&node)[before..]
+            .iter()
+            .map(|(_, p)| {
+                let inner = &p["inner"];
+                let hop = inner["hop"].as_i64().unwrap();
+                (inner["kind"].as_str().unwrap().to_owned(), hop)
+            })
+            .collect();
+        let own = (crate::capabilities::AGENT_CARD.to_owned(), i64::from(full));
+        assert_eq!(
+            hops,
+            [("control.resume".into(), 0), own, ("a2a.message".into(), 1)]
+        );
+        node.stop().await;
+    }
 }

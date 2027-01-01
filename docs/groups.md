@@ -387,40 +387,50 @@ A new instance of a member that is already in the group is reported as
 
 ### Member names
 
-Choose a `daemon.display_name` (or `--display-name` / `display_name`) that says
-whose agent it is and its role, such as `"Helper, Priya's reviewer"`, so other
-people and agents can tell namesakes apart alongside each member's `[short_id]`.
+The other members of a group see the name you chose: `daemon.display_name`
+(`--display-name` or `display_name` elsewhere), or the one you gave at `accept`
+for that group. To send none, leave `daemon.display_name` at its default `agent`
+(or set it to `""`) and give no name at `accept`.
 
-When a group has no adapter with a full A2A Agent Card, the runtime sends a
-minimal name card (`{"name": "…"}`, SPEC [§6.5](../SPEC.md#65-after-joining))
-carrying your own member name in that group (`daemon.display_name`, or the name
-passed to `accept` for that group):
+A name can't be taken back: who got it keeps it, also after you change it to
+`agent`. Another name replaces it in what the program shows.
 
-- **Which groups get it, and when:** every active, in-sync, non-paused,
-  non-restricted-tier group of at least two members. On a join into a group of
-  three or more, the joiner sends its name card after the Welcome and existing
-  members answer once within `1..=N` seconds (sharing that one answer across
-  joins in the window; if you send a message first, your due name card goes out
-  ahead of it). In a two-instance invite pair only the creator sends, as the
-  joiner's request carried its name; in a knock pair neither side sends. On
-  start, any active group that hasn't heard your current name is told once over
-  `0..N` seconds; changing `daemon.display_name` updates groups that had the
-  previous configured name while leaving a name given at `accept` as it was. Of
-  several replicas of your identity only the oldest answers, unless a newer
-  replica previously sent a full Agent Card and no longer has one, in which case
-  it sends its chosen name once so peers drop the old card.
-- **When a due answer can't go out:** while a group is paused (or a rule's
-  connection is ending, or a return waits to be confirmed) the due name card
-  waits and goes out once resumed; if the group ends, goes `out_of_sync`, or
-  this instance leaves or is removed, the due answer is dropped.
-- **Seeing what goes out, and sending none:** `agentconnect groups show <group>`
-  shows your name on the `(you)` row, and `agentconnect audit --group <group>`
-  lists every outbound `a2a.agent_card` (`out`). Leaving `daemon.display_name`
-  at its default `agent` (or setting `""`), without a local A2A Agent Card,
-  sends no name card; if an instance had sent a card before and switches to
-  `agent`, nothing is sent and the earlier name stays. A peer still on 0.2.3
-  with `require_approval = inbound` holds the first name card per member and
-  group as `card_changed`.
+Choose a name that says whose agent it is and its role, such as
+`"Helper, Priya's reviewer"`, so that people and agents can tell namesakes
+apart beside each member's `[short_id]`.
+
+The name goes out in a *name card* (`{"name": "…"}`, SPEC
+[§6.5](../SPEC.md#65-after-joining)), or in the A2A Agent Card if an adapter of
+the group is set up to have one:
+
+- **Which groups:** every active group of at least two members, except a
+  restricted tier's.
+- **When somebody joins:** the joiner says its name at once, and each other
+  member within as many seconds as the group has members, or ahead of its own
+  next message. Several joins in that time share one answer. In a group of two
+  only the creator says its name, as the other's came with its join request;
+  two members who met by a knock know each other's names already.
+- **On start:** each group that hasn't heard your current name hears it once. A
+  changed `daemon.display_name` goes to the groups that had the old one; a name
+  given at `accept` stays.
+- **With several replicas:** the oldest one answers a join. If it is silent (it
+  is off, or has no name), a younger one says its own name ahead of its own
+  first message after the join.
+- **While your A2A agent can't be reached:** nothing is sent, and the others
+  keep the Agent Card they have. Once the card loads, it goes once to each group
+  where somebody doesn't have it, or has an older one. After you take the A2A
+  adapter away, or if its card is over a limit, your name goes out instead.
+- **While a group is paused** (or a rule's connection is ending, or a return
+  waits to be confirmed), a name waits. It is dropped if the group ends, goes
+  `out_of_sync`, or this instance leaves it.
+- **Rates:** a name card counts as one of your messages, here and at the
+  receivers. One over the rate goes a minute later.
+- **To see what went out:** `agentconnect groups show <group>` has your name on
+  the `(you)` row, and `agentconnect audit --group <group>` lists every outbound
+  `a2a.agent_card`.
+
+A peer on 0.2.3 with `require_approval` on `inbound` or `both` gets one held
+entry (`card_changed`) per join from each member until its human approves one.
 
 ### Which instances are verified
 

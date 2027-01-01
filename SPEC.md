@@ -169,9 +169,9 @@ what it does not protect against.
   post-compromise security. If the stored time of its last own commit lies in
   the future, the 24 hours count as passed: its clock was ahead. With 64 to 255
   leaf keys (above) it does this once 7 days have passed instead, however many
-  messages there were, and with 256 not at all. A ceremony message (§11.2), a
-  capability message (§7.3) or an Agent Card (§6.5) is not a send that
-  triggers it. While the instance takes part in a SAS run it defers a due
+  messages there were, and with 256 not at all. A ceremony message (§11.2) or an
+  Agent Card (§6.5) is not a send that triggers it: every member answers a join
+  with a card, and each due Update would add a commit to that one join. While the instance takes part in a SAS run it defers a due
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
   triggers none.
@@ -842,10 +842,16 @@ newcomer or to the group (`"*"`), spread over up to `N` seconds in a group of
 `N` members so resends share joins and leave rate budget for messages. In a
 two-instance invite pair the joiner sends no name card (its join request
 carried the name), and in a knock pair or restricted tier neither side sends
-one. Of several instances of one identity only the oldest answers, except that
-an instance that had sent a full Agent Card and sends none any more sends its
-chosen name once even beside an older sibling; with the unchosen name `agent`
-it sends nothing, and the earlier name stays. Agent Cards are never
+one. Of several instances of one identity only the oldest answers. A younger one
+sends its name ahead of its own first message after the join, if no card of a
+sibling came since. An instance that had sent a full Agent Card and is no longer
+set up to have one sends its chosen name once, even beside an older sibling;
+with the unchosen name `agent` it sends nothing, and the earlier name stays. An
+instance whose full Agent Card can't be loaded for now SHOULD NOT send a name card
+in its place, which would make the others forget the card (§10.5); once loaded,
+it SHOULD send the card to the group, once, if not every member has it or it
+changed. A card counts in the sender's rate as in the receivers' (§10.2). Agent
+Cards are never
 published to the relay. A received card is as trustworthy as the member that
 sent it (§10.5).
 
@@ -3524,7 +3530,8 @@ and no more: its name, description and skills are untrusted content
 - An `a2a.agent_card` whose `body` contains only `name` is a **name card**.
   After size and rate checks (§10.2), an endpoint records the cleaned `name`
   and finishes the message without storing a card, recording a hop, counting
-  a turn or delivering an `a2a.agent_card` message to adapters. A card with
+  a turn or delivering an `a2a.agent_card` message to adapters. Its sender
+  gives it hop 0 and records none either. A card with
   any other field in `body` is a full Agent Card: its cleaned `name` is
   recorded on receipt, or on delivery if local policy held the card (§10.6).
   §6.5 says which recorded name is the member's.

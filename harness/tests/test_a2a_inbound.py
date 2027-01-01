@@ -180,8 +180,9 @@ async def test_a_long_stream_is_not_cut_off_but_a_flood_is(
     except ApiError as e:
         code = e.code
     assert code == "rate_limited"
-    # a's own messages so far this minute: the request, then the flood.
-    assert sent == SENDER_PER_MINUTE - 1
+    # a's own messages so far this minute: its name card, the request, then
+    # the flood.
+    assert sent == SENDER_PER_MINUTE - 2
 
 
 @pytest.mark.parametrize("streaming", [True, False])

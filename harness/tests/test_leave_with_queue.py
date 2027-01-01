@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import Cluster, Node, names_sent
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -24,9 +24,7 @@ async def queue_and_leave(
     behind an earlier one, whose ``accepted`` the relay holds back until the
     leave is there. No time passes, so no other member commits the leave."""
     nodes, gid = await group(n)
-    await cluster.advance(5)
-    for member in nodes:
-        await member.idle()
+    await names_sent(cluster, gid)
     first, leaver = nodes[0], nodes[-1]
     await first.idle()
     held: list[Frame] = []
@@ -87,6 +85,7 @@ async def test_another_members_commit_ends_the_wait(
     """The member that waits isn't the one to commit the leave: its message
     goes as soon as the other's commit arrives, with no time passing."""
     (a, b, c), gid = await group(3)
+    await names_sent(cluster, gid)
     held: list[Frame] = []
 
     def hold(frame: Frame) -> list[Frame]:
@@ -101,7 +100,7 @@ async def test_another_members_commit_ends_the_wait(
     await b.send(gid, {"text": "one"})
     await b.send(gid, {"text": "two"})
     await cluster.until_passing(lambda: bool(held))
-    assert b.outbox_queued >= len(["one", "two"])
+    assert b.outbox_queued == len(["one", "two"])
     assert a.adapter.texts(gid) == []
     await malicious_relay(a).inject(held[0])
     assert await a.wait_texts(gid, 2) == ["one", "two"]

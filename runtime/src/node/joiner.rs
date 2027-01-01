@@ -328,9 +328,6 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
     fn joined_name(&self, group_id: &str) -> Result<(), Failure> {
         self.t.joined_name(group_id, false)
     }
-    fn knocked_name(&self, group_id: &str) -> Result<(), Failure> {
-        self.t.knocked_name(group_id)
-    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {

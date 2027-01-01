@@ -4,9 +4,9 @@
 use super::tx::InTx;
 use super::{Node, lock};
 use crate::capabilities::{
-    self, AGENT_CARD, CONFIGURED_NAME_KEY, CardHost, UNCHOSEN_NAME, before_me_key, card_full_key,
-    chosen_own_name, is_knock_origin, name_due_key, name_sent_at_key, name_told_key,
-    older_replica_in_group,
+    self, AGENT_CARD, BEFORE_MESSAGE, CONFIGURED_NAME_KEY, CardHost, NOT_TO_ALL, OwnCard,
+    UNCHOSEN_NAME, before_me_key, card_digest, card_full_key, chosen_own_name, is_knock_origin,
+    name_due_key, name_sent_at_key, name_told_key, older_replica_in_group,
 };
 use crate::delivery::Capabilities;
 use crate::inbound::Failure;
@@ -15,6 +15,9 @@ use crate::pyjson::{self, Json};
 use crate::recipients;
 use crate::send::Message;
 use crate::store::{GroupRow, MemberRow, groups, kv, leaves, members, membership, trust};
+
+/// How long a card over this instance's own rate waits: the rate's window.
+const RATE_WAIT_SECS: i64 = 60;
 
 /// Why the host's news of an adapter's capabilities was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -31,9 +34,9 @@ pub enum CapabilitiesError {
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The host's news that the adapter registered as `name` now has
     /// `capabilities` (the A2A adapter's card loaded, say): its snapshot is
-    /// replaced whole. Nothing is sent for it unless an adapter dropped its
-    /// full card after adapters started, in which case active groups hear this
-    /// instance's fallback name once.
+    /// replaced whole. If its card is another one than before, it falls due,
+    /// once, in each active group that doesn't have it; if it has none any
+    /// more and isn't set up to, this instance's name does.
     ///
     /// # Errors
     ///
@@ -53,22 +56,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .get(name)
             .ok_or(CapabilitiesError::Unknown)?;
         let has_card = capabilities.agent_card.is_some();
-        let was_full = lock(&entry.capabilities).agent_card.is_some();
-        *lock(&entry.capabilities) = capabilities;
+        let before = std::mem::replace(&mut *lock(&entry.capabilities), capabilities.clone());
         tracing::info!(adapter = %name, has_card, "adapter_capabilities_set");
-        if was_full && !has_card && self.are_adapters_ready() {
+        if (before.agent_card, before.card_expected)
+            != (capabilities.agent_card, capabilities.card_expected)
+        {
             self.on_adapters_ready();
         }
         Ok(())
     }
 
-    /// Uniform random delay in `0..n` seconds (`0` for `n <= 1` or if the RNG
-    /// refuses).
+    /// A random delay of `0..n` seconds (0 if the RNG refuses).
     pub(super) fn draw_name_delay(&self, n: usize) -> i64 {
-        if n <= 1 {
-            return 0;
-        }
-        let bound = u64::try_from(n).unwrap_or(1);
+        let bound = u64::try_from(n.max(1)).unwrap_or(1);
         let step = self
             .name_rng
             .array::<8>()
@@ -76,22 +76,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         i64::try_from(step).unwrap_or(0)
     }
 
-    /// Uniform random join-answer delay in `1..=n` seconds (`n >= 2`), so
-    /// back-to-back joins in the same second share one answer while every
-    /// newcomer hears within `n` seconds.
-    pub(super) fn draw_join_delay(&self, n: usize) -> i64 {
-        let bound = u64::try_from(n.max(1)).unwrap_or(1);
-        let step = self
-            .name_rng
-            .array::<8>()
-            .map_or(0, |b| u64::from_be_bytes(b) % bound);
-        i64::try_from(step.saturating_add(1)).unwrap_or(1)
-    }
-
     /// Sync `daemon.display_name` with active groups whose own name matched the
-    /// last configured one, and schedule one name card (`0..N` seconds) in each
-    /// active group that hasn't been told the current name (or where this
-    /// instance dropped its full Agent Card).
+    /// last configured one, and schedule one card (`0..N` seconds) in each
+    /// active group that doesn't have this instance's full Agent Card, or,
+    /// without one, its current name.
     pub(super) fn on_adapters_ready(&self) {
         if !self.are_adapters_ready() {
             return;
@@ -175,12 +163,33 @@ impl<T: Transport + 'static, M: Timer + 'static> CardHost for Cards<'_, '_, T, M
         log_own_card_refused("bad_request", Some(over));
     }
 
-    fn full_card_queued(&self, group_id: &str) -> Result<(), Failure> {
+    fn full_card_queued(&self, group_id: &str, card: &Json, to: &[String]) -> Result<(), Failure> {
+        let (me, digest) = (self.0.node.me(), card_digest(card));
         self.0.stored(|tx| {
-            kv::set(tx, &card_full_key(group_id), "1")?;
-            kv::delete(tx, &name_due_key(group_id))?;
+            let key = card_full_key(group_id);
+            let told = kv::get(tx, &key)?;
+            let everybody = to.iter().any(|t| t == recipients::EVERYONE)
+                || members::of(tx, group_id)?
+                    .iter()
+                    .all(|m| m.identity == me || to.contains(&m.identity));
+            if everybody || told.as_ref() == Some(&digest) {
+                kv::set(tx, &key, &digest)?;
+                kv::delete(tx, &name_due_key(group_id))?;
+            } else if told.is_none() {
+                kv::set(tx, &key, NOT_TO_ALL)?;
+            }
             kv::delete(tx, &name_told_key(group_id))
         })
+    }
+
+    fn card_later(&self, group_id: &str) -> Result<(), Failure> {
+        let due = self.0.now_secs().saturating_add(RATE_WAIT_SECS);
+        self.0.stored(|tx| {
+            kv::set(tx, &card_full_key(group_id), NOT_TO_ALL)?;
+            kv::set(tx, &name_due_key(group_id), &due.to_string())
+        })?;
+        self.0.node.wake_groups();
+        Ok(())
     }
 }
 
@@ -216,11 +225,39 @@ fn is_knock_pair(group: &GroupRow, rows: &[MemberRow]) -> bool {
     is_knock_origin(group.origin.as_ref()) && is_pair(rows)
 }
 
+/// What this instance tells a group about itself.
+enum Own {
+    /// Its full card, by its digest.
+    Full(String),
+    /// Its name.
+    Name {
+        name: String,
+        /// The group has a full card of it, which the name takes back.
+        had_full: bool,
+        /// An older replica is the one to say a name.
+        behind: bool,
+    },
+}
+
 struct Eligible {
     group: GroupRow,
     rows: Vec<MemberRow>,
-    own_name: String,
-    had_full: bool,
+    own: Own,
+}
+
+impl Eligible {
+    /// Whether not every member was told it.
+    fn untold(&self, tx: &dyn Tx) -> Result<bool, StorageError> {
+        let gid = &self.group.group_id;
+        Ok(match &self.own {
+            Own::Full(digest) => kv::get(tx, &card_full_key(gid))?.as_ref() != Some(digest),
+            Own::Name {
+                name,
+                had_full,
+                behind,
+            } => !behind && (*had_full || kv::get(tx, &name_told_key(gid))?.as_ref() != Some(name)),
+        })
+    }
 }
 
 fn eligible<T: Transport + 'static, M: Timer + 'static>(
@@ -231,12 +268,7 @@ fn eligible<T: Transport + 'static, M: Timer + 'static>(
     let Some(group) = groups::get(tx, gid)? else {
         return Ok(None);
     };
-    if group.status != "active"
-        || group.out_of_sync
-        || group.tier
-        || leaves::agent_is_out(tx, gid)?
-        || t.has_full_card(tx, gid)?
-    {
+    if group.status != "active" || group.out_of_sync || leaves::agent_is_out(tx, gid)? {
         return Ok(None);
     }
     let rows = members::of(tx, gid)?;
@@ -248,22 +280,28 @@ fn eligible<T: Transport + 'static, M: Timer + 'static>(
         .instances
         .iter()
         .any(|i| i.get("mailbox_id").and_then(serde_json::Value::as_str) == Some(&my_mb));
-    if !in_group || rows.len() < 2 || is_knock_pair(&group, &rows) {
+    if !in_group || rows.len() < 2 {
         return Ok(None);
     }
-    let Some(own_name) = chosen_own_name(me_row.display_name.as_deref()) else {
-        return Ok(None);
+    let own = match t.own_card(tx, gid)? {
+        OwnCard::Full(card) => Own::Full(card_digest(&card)),
+        OwnCard::Awaited => return Ok(None),
+        OwnCard::None => {
+            let name = chosen_own_name(me_row.display_name.as_deref());
+            let Some(name) = name.filter(|_| !group.tier && !is_knock_pair(&group, &rows)) else {
+                return Ok(None);
+            };
+            let had_full = kv::get(tx, &card_full_key(gid))?.is_some();
+            let behind = !had_full
+                && older_replica_in_group(me_row, &my_inst, &my_mb, &read_before_me(tx, gid)?);
+            Own::Name {
+                name,
+                had_full,
+                behind,
+            }
+        }
     };
-    let had_full = kv::get(tx, &card_full_key(gid))?.is_some();
-    if !had_full && older_replica_in_group(me_row, &my_inst, &my_mb, &read_before_me(tx, gid)?) {
-        return Ok(None);
-    }
-    Ok(Some(Eligible {
-        group,
-        rows,
-        own_name,
-        had_full,
-    }))
+    Ok(Some(Eligible { group, rows, own }))
 }
 
 fn prepare_startup_names<T: Transport + 'static, M: Timer + 'static>(
@@ -314,7 +352,7 @@ fn prepare_startup_names<T: Transport + 'static, M: Timer + 'static>(
                 any_due = true;
                 continue;
             }
-            if el.had_full || kv::get(tx, &name_told_key(gid))?.as_deref() != Some(&el.own_name) {
+            if el.untold(tx)? {
                 let delay = t.node.draw_name_delay(el.rows.len());
                 kv::set(
                     tx,
@@ -363,15 +401,33 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         capabilities::card_after_hold(&Cards(self), group_id)
     }
 
-    fn has_full_card(&self, tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    fn own_card(&self, tx: &dyn Tx, group_id: &str) -> Result<OwnCard, StorageError> {
         let Some(running) = self.node.adapters.running.get() else {
-            return Ok(false);
+            return Ok(OwnCard::None);
         };
-        Ok(running
-            .registry
-            .capabilities_of(tx, group_id)?
-            .into_iter()
-            .any(|(_, c)| c.agent_card.is_some()))
+        let adapters = running.registry.capabilities_of(tx, group_id)?;
+        Ok(capabilities::own_card(adapters))
+    }
+
+    /// Somebody joined, or this instance came back, while its full card isn't
+    /// loaded: once it is, it goes to everybody.
+    fn note_awaited(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+        let key = card_full_key(group_id);
+        if self.own_card(tx, group_id)? == OwnCard::Awaited && kv::get(tx, &key)?.is_some() {
+            kv::set(tx, &key, NOT_TO_ALL)?;
+        }
+        Ok(())
+    }
+
+    /// Another replica's card came: nothing to say ahead of a message.
+    pub(super) fn sibling_named(&self, group_id: &str) -> Result<(), Failure> {
+        let key = name_due_key(group_id);
+        self.stored(|tx| {
+            if kv::get(tx, &key)?.as_deref() == Some(BEFORE_MESSAGE) {
+                kv::delete(tx, &key)?;
+            }
+            Ok(())
+        })
     }
 
     fn my_ids(&self) -> (String, String, String) {
@@ -411,11 +467,20 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
                     )?;
                 }
             }
+            self.note_awaited(tx, group_id)?;
             let Some(el) = eligible(self, tx, group_id)? else {
                 return Ok(());
             };
+            let Own::Name {
+                name,
+                behind: false,
+                ..
+            } = &el.own
+            else {
+                return Ok(()); // the full card went already
+            };
             if !returned && is_pair(&el.rows) {
-                return kv::set(tx, &name_told_key(group_id), &el.own_name);
+                return kv::set(tx, &name_told_key(group_id), name);
             }
             let delay = if returned && el.rows.len() >= 3 {
                 self.node.draw_name_delay(el.rows.len())
@@ -436,37 +501,28 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         Ok(())
     }
 
-    /// A knock Welcome joined a pair: mark the name told and send no name card.
-    pub(super) fn knocked_name(&self, group_id: &str) -> Result<(), Failure> {
-        let me = self.node.me();
-        self.stored(|tx| {
-            if !self.has_full_card(tx, group_id)?
-                && let Some(me_row) = members::of(tx, group_id)?
-                    .into_iter()
-                    .find(|m| m.identity == me)
-                && let Some(own_name) = chosen_own_name(me_row.display_name.as_deref())
-            {
-                kv::set(tx, &name_told_key(group_id), &own_name)?;
-            }
-            Ok(())
-        })
-    }
-
     /// Schedule a delayed name card (`0` in a pair, `1..=N` in larger groups,
-    /// coalesced across joins) after a commit added another identity's leaf.
+    /// coalesced across joins) after a commit added another identity's leaf. A
+    /// younger replica only notes that its name may be missing.
     pub(super) fn schedule_join_name(&self, group_id: &str) -> Result<(), Failure> {
         let now = self.now_secs();
         self.stored(|tx| {
+            self.note_awaited(tx, group_id)?;
             let Some(el) = eligible(self, tx, group_id)? else {
                 return Ok(());
+            };
+            let Own::Name { name, behind, .. } = &el.own else {
+                return Ok(()); // the full card went already
             };
             if kv::get(tx, &name_due_key(group_id))?.is_some() {
                 return Ok(());
             }
+            if *behind {
+                return kv::set(tx, &name_due_key(group_id), BEFORE_MESSAGE);
+            }
             let recent = kv::get(tx, &name_sent_at_key(group_id))?;
             let (prev_at, last_at) = parse_sent_times(recent.as_deref());
-            let same_name =
-                kv::get(tx, &name_told_key(group_id))?.as_deref() == Some(el.own_name.as_str());
+            let same_name = kv::get(tx, &name_told_key(group_id))?.as_ref() == Some(name);
             let due = if is_pair(&el.rows) {
                 match last_at.filter(|_| same_name) {
                     Some(last) => now.max(last.saturating_add(2)),
@@ -481,69 +537,37 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
                     Some(last) => now.max(last.saturating_add(n_i64)),
                     None => now,
                 };
-                base.saturating_add(self.node.draw_join_delay(n))
+                base.saturating_add(self.node.draw_name_delay(n).saturating_add(1))
             };
             kv::set(tx, &name_due_key(group_id), &due.to_string())
         })
     }
 
-    /// Flush a pending `name_due` in `m.group_id` right before queueing an own
-    /// outbound message (`!m.internal`), unless `m`'s `to` wouldn't resolve.
+    /// Send the own card that is due in `m.group_id` ahead of `m`, if `m` is
+    /// what the agent or the human says.
     pub(super) fn flush_due_name_before(&self, m: &Message) -> Result<(), Failure> {
         if m.internal
             || m.daemon_control
             || m.floor_grant
             || m.kind == "control.pause"
             || m.kind == "control.resume"
-            || !self.node.are_adapters_ready()
         {
             return Ok(());
         }
-        let gid = m.group_id.as_str();
-        let ready = self.stored(|tx| {
-            if kv::get(tx, &name_due_key(gid))?.is_none() {
-                return Ok(false);
-            }
-            let to = m.to.as_deref().unwrap_or_default();
-            if to.len() > crate::limits::MAX_RECIPIENTS {
-                return Ok(false);
-            }
-            if to.len() > 1 || !to.iter().all(|s| s == recipients::EVERYONE) {
-                let members: Vec<String> = members::of(tx, gid)?
-                    .into_iter()
-                    .map(|r| r.identity)
-                    .collect();
-                let fp = |id: &str| crate::trust::identity_fingerprint(id).ok();
-                if recipients::resolve(to, &members, fp).is_err() {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })?;
-        if ready {
-            let _ = step_name_due_in(self, gid, true)?;
-        }
-        Ok(())
+        self.flush_due_name(&m.group_id)
     }
 
-    /// Flush a pending `name_due` in `group_id` before releasing an approved
-    /// held outbound message.
-    pub(super) fn flush_due_name_on_release(&self, group_id: &str) -> Result<(), Failure> {
-        if self.node.are_adapters_ready()
-            && self
-                .stored(|tx| kv::get(tx, &name_due_key(group_id)))?
-                .is_some()
-        {
-            let _ = step_name_due_in(self, group_id, true)?;
-        }
-        Ok(())
+    /// Send the own card that is due in `group_id` now.
+    pub(super) fn flush_due_name(&self, group_id: &str) -> Result<(), Failure> {
+        step_name_due_in(self, group_id, true).map(drop)
     }
 }
 
 enum DueAction {
     None,
     SleepUntil(i64),
-    Send(String),
+    /// The own card, which was due as the text says.
+    Send(Own, String),
 }
 
 fn decide_due_name<T: Transport + 'static, M: Timer + 'static>(
@@ -553,33 +577,41 @@ fn decide_due_name<T: Transport + 'static, M: Timer + 'static>(
     now: i64,
     force_now: bool,
 ) -> Result<DueAction, StorageError> {
-    let Some(raw_due) = kv::get(tx, &name_due_key(gid))? else {
+    let key = name_due_key(gid);
+    let Some(raw) = kv::get(tx, &key)? else {
         return Ok(DueAction::None);
     };
-    let Ok(due) = raw_due.parse::<i64>() else {
-        kv::delete(tx, &name_due_key(gid))?;
+    let due = if raw == BEFORE_MESSAGE {
+        Some(now)
+    } else {
+        raw.parse::<i64>().ok()
+    };
+    let (Some(due), Some(el)) = (due, eligible(t, tx, gid)?) else {
+        kv::delete(tx, &key)?;
         return Ok(DueAction::None);
     };
-    let Some(el) = eligible(t, tx, gid)? else {
-        kv::delete(tx, &name_due_key(gid))?;
+    if matches!(el.own, Own::Full(_)) && !el.untold(tx)? {
+        kv::delete(tx, &key)?;
         return Ok(DueAction::None);
-    };
+    }
     if el.group.hidden
         || crate::groups::paused(tx, gid)?.is_some()
         || !trust::ending(tx, gid)?.is_empty()
         || membership::is_unconfirmed(tx, gid)?
+        || (!force_now && matches!(el.own, Own::Name { behind: true, .. }))
     {
         return Ok(DueAction::None);
     }
     if !force_now && now < due {
         return Ok(DueAction::SleepUntil(due));
     }
-    Ok(DueAction::Send(el.own_name))
+    kv::delete(tx, &key)?;
+    Ok(DueAction::Send(el.own, raw))
 }
 
-/// Group-timer step for `gid`: send a due name card, return `Some(due)` while
-/// waiting for its deadline, `None` while temporarily held back, and delete
-/// `name_due` if the group is no longer eligible.
+/// Group-timer step for `gid`: send the own card that is due, return
+/// `Some(due)` while waiting for its deadline, `None` while temporarily held
+/// back, and forget it if the group is no longer eligible.
 pub(super) fn step_name_due<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     gid: &str,
@@ -596,17 +628,23 @@ fn step_name_due_in<T: Transport + 'static, M: Timer + 'static>(
         return Ok(None);
     }
     let now = t.now_secs();
-    let own_name = match t.stored(|tx| decide_due_name(t, tx, gid, now, force_now))? {
+    let everyone = vec![recipients::EVERYONE.to_owned()];
+    let (name, raw) = match t.stored(|tx| decide_due_name(t, tx, gid, now, force_now))? {
         DueAction::None => return Ok(None),
         DueAction::SleepUntil(due) => return Ok(Some(due)),
-        DueAction::Send(name) => name,
+        DueAction::Send(Own::Full(_), _) => {
+            t.send_card(gid, &everyone)?;
+            // Due again if it is over the rate.
+            let due = t.stored(|tx| kv::get(tx, &name_due_key(gid)))?;
+            return Ok(due.and_then(|due| due.parse().ok()));
+        }
+        DueAction::Send(Own::Name { name, .. }, raw) => (name, raw),
     };
 
-    let body = Json::Object(vec![("name".into(), Json::String(own_name.clone()))]);
     let message = Message {
         group_id: gid.to_owned(),
-        body,
-        to: Some(vec![recipients::EVERYONE.to_owned()]),
+        body: Json::Object(vec![("name".into(), Json::String(name.clone()))]),
+        to: Some(everyone),
         kind: AGENT_CARD.to_owned(),
         origin: "agent".into(),
         reply_to: None,
@@ -616,21 +654,31 @@ fn step_name_due_in<T: Transport + 'static, M: Timer + 'static>(
         daemon_control: true,
         instance: None,
     };
-    if matches!(t.queue_message(&message)?, super::send::Queued::Done(..)) {
-        t.stored(|tx| {
+    match t.queue_message(&message)? {
+        super::send::Queued::Done(..) => t.stored(|tx| {
             let prev = kv::get(tx, &name_sent_at_key(gid))?;
             let (_, last) = parse_sent_times(prev.as_deref());
             let stamped = match last {
                 Some(last) => format!("{last},{now}"),
                 None => now.to_string(),
             };
-            kv::delete(tx, &name_due_key(gid))?;
             kv::delete(tx, &card_full_key(gid))?;
-            kv::set(tx, &name_told_key(gid), &own_name)?;
-            kv::set(tx, &name_sent_at_key(gid), &stamped)
-        })?;
+            kv::set(tx, &name_told_key(gid), &name)?;
+            kv::set(tx, &name_sent_at_key(gid), &stamped)?;
+            Ok(None)
+        }),
+        // Over the rate: nothing else refuses a name here.
+        super::send::Queued::Refused(_) => {
+            let due = now.saturating_add(RATE_WAIT_SECS);
+            let again = if raw == BEFORE_MESSAGE {
+                raw
+            } else {
+                due.to_string()
+            };
+            t.stored(|tx| kv::set(tx, &name_due_key(gid), &again))?;
+            Ok(again.parse().ok())
+        }
     }
-    Ok(None)
 }
 
 #[cfg(test)]

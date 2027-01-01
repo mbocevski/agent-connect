@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import Cluster, Node, names_sent
 from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
 
@@ -23,6 +23,7 @@ async def test_a_relabelled_application_message_is_refused_and_the_real_one_deli
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     (a, b, c), gid = await cluster.group(3)
+    await names_sent(cluster, gid)
     relabelled: list[str] = []
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -34,15 +35,14 @@ async def test_a_relabelled_application_message_is_refused_and_the_real_one_deli
         return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(c).server_filters.append(relabel)
-    sent = await a.send(gid, {"text": "from a"})
+    await a.send(gid, {"text": "from a"})
     await c.adapter.wait_for(lambda: c.adapter.texts(gid) == ["from a"])
     await c.idle()
     (alert,) = c.adapter.of_type("relay_misbehaviour")
     assert alert.data["reason"] == "sender_mismatch"
-    assert sent in relabelled
-    for msg_id in relabelled:
-        assert c.inbox_state(b.mailbox, msg_id) is None
-        assert c.inbox_state(a.mailbox, msg_id) is not None
+    (msg_id,) = relabelled
+    assert c.inbox_state(b.mailbox, msg_id) is None
+    assert c.inbox_state(a.mailbox, msg_id) is not None
     assert c.adapter.texts(gid) == ["from a"]
 
 
@@ -106,6 +106,7 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
     a Welcome, a join request or a knock), then B's real message. Nothing
     is recorded under the member's key, so the real message is delivered."""
     (a, b), gid = await cluster.group(2)
+    await names_sent(cluster, gid)
     planted: list[str] = []
 
     def plant(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -131,6 +132,7 @@ async def test_an_envelope_whose_id_is_no_id_is_dropped_and_acked(
     malformed: it is acked like any handled one, so a relay can't use it to
     make the receiver wait or reconnect, and its text is told to no one."""
     (a, b), gid = await cluster.group(2)
+    await names_sent(cluster, gid)
     odd = ["x", "esc\x1b[2J", "c1\x85", "bidi\u202e", "A" * 21 + "B", "A" * 64]
     acks: list[str] = []
     logins: list[str] = []
@@ -177,6 +179,7 @@ async def test_a_message_relabelled_as_the_receivers_own_is_refused(
     """Under the receiver's own mailbox, another member's message would look
     like the fan-out copy of one it sent: refused, and the real one delivered."""
     (a, b), gid = await cluster.group(2)
+    await names_sent(cluster, gid)
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
         env = frame.get("env") or {}
@@ -199,6 +202,7 @@ async def test_a_flood_of_relabelled_copies_raises_one_alert(
     comes from the group and epoch, never from the relay's labels (SPEC
     7.1), so the flood raises one alert, and the real message still comes."""
     (a, b, c), gid = await cluster.group(3)
+    await names_sent(cluster, gid)
     forged = [b.mailbox, c.mailbox, "x" * 22, "y" * 22]
 
     def flood(frame: dict[str, Any]) -> list[dict[str, Any]]:

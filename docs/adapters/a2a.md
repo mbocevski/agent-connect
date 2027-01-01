@@ -257,6 +257,12 @@ canceled, and no message kind says so.
 
 ### Agent Cards and signatures
 
+Your agent's card goes to the group when you or somebody else joins. If your
+agent can't be reached then, or when the daemon starts, nothing is sent and the
+others keep the card they have. Once the adapter loads it, the card goes once to
+each group where somebody doesn't have it, or has an older one
+([groups.md](../groups.md#member-names)).
+
 A card's signatures (`AgentCard.signatures`, JWS over the RFC 8785 form) are
 checked against the keys in `card_keys_file`. The adapter never fetches a
 key from a URL a card names (`jku`); for a peer's card that URL is under the

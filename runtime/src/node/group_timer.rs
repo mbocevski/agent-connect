@@ -133,7 +133,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         for group in self.stored(|tx| groups::all(tx))? {
             if group.status != "active" || group.out_of_sync {
                 let due_key = crate::capabilities::name_due_key(&group.group_id);
-                let _ = self.stored(|tx| kv::delete(tx, &due_key));
+                let forgotten = self.stored(|tx| {
+                    if kv::get(tx, &due_key)?.is_some() {
+                        kv::delete(tx, &due_key)?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = forgotten {
+                    tracing::warn!(error = kind(&e), "group_timer_failed");
+                }
             }
             if group.status != "active" {
                 continue;

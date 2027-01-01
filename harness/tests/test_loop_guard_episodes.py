@@ -735,3 +735,37 @@ async def test_a_message_the_relay_refused_counts_from_the_resume(
     assert [hop(a, first), hop(a, then)] == [1, 2]
     await trio.settled(a, b, c)
     assert trio.paused() == [None, None, None]
+
+
+async def test_names_that_waited_for_the_resume_are_no_turns(cluster: Cluster, trio: Group) -> None:
+    """Somebody joins while the group is paused, and everybody's name is due:
+    the names go out after the resume, and the agents still have all their
+    turns."""
+    a, b, c = trio.nodes
+    await trio.talk(a, b, LIMIT + 1)
+    await trio.paused_everywhere()
+    await trio.settled(*trio.nodes)
+    d = await cluster.node("d")
+    await cluster.invite(a, d, trio.gid)
+    trio.nodes.append(d)
+    await cluster.advance(10)
+    await converged(trio.nodes, trio.gid)
+
+    def names() -> dict[str, str | None]:
+        return {m["identity"]: m["display_name"] for m in members(d, trio.gid)}
+
+    others = (a, b, c)
+    assert all(names()[n.me] != n.name for n in others), "they wait"
+    await trio.resume(a, b, c)
+    await d.wait(lambda: all(names()[n.me] == n.name for n in others))
+    await trio.settled(*trio.nodes)
+    before = [told(n) for n in trio.nodes]
+    sent = await trio.talk(a, b, LIMIT)
+    await trio.settled(*trio.nodes)
+    assert trio.paused() == [None] * 4
+    heard_by = (b, a) * 2
+    assert [hop(n, m) for n, m in zip(heard_by, sent, strict=True)] == [1, 2, 3, 4]
+    assert [told(n) for n in trio.nodes] == before
+    past = await a.post(trio.gid, text="one too many", to=[b.me], reply_to=[sent[-1]])
+    await trio.heard(past, b)
+    await trio.paused_everywhere()

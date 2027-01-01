@@ -351,6 +351,7 @@ class A2AAdapter:
             accepts=["text", "data"],
             originates=True,
             agent_card=self._card_json,
+            card_expected=self.options.local_agent_url is not None,
             # The facade alone answers nothing: it is triggered only by
             # replies to its own requests.
             answers=self.options.local_agent_url is not None,

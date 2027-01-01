@@ -1057,8 +1057,7 @@ impl<H: KnockSender> Knocks<H> {
             })?;
             t.emit(Some(group_id), "joined", &obj(data))?;
             t.send_capabilities(group_id)?;
-            t.send_card(group_id, &["*"])?;
-            t.knocked_name(group_id)
+            t.send_card(group_id, &["*"])
         })?;
         // The knock's KeyPackage goes once the join committed.
         if let Some(knock) = forget.and_then(|secret| Knock::from_json(&secret).ok()) {

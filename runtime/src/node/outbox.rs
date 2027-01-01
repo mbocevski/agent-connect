@@ -1159,8 +1159,12 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     /// then: the last trigger's does, as for a new message. With this person's
     /// own resume behind it in the lane it goes out before it, and keeps its
     /// hop, as does the guard's pause, which tells of the old episode. A
-    /// person's message (or daemon control) has hop 0 and keeps it.
+    /// person's message (or daemon control) has hop 0 and keeps it. A name card
+    /// does too, and isn't remembered.
     fn hop_seal(&mut self, group_id: &str, inner: &mut Json, row: &OutboxRow) -> Result<(), Stop> {
+        if outbox::name_card(row) {
+            return Ok(());
+        }
         let msg_id = &row
             .payload
             .get("msg_id")

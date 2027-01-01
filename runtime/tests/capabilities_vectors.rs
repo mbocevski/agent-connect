@@ -65,6 +65,7 @@ impl CardHost for Host<'_> {
                     Capabilities {
                         accepts,
                         agent_card: card,
+                        card_expected: false,
                         answers: true,
                     },
                 )
@@ -153,6 +154,24 @@ fn the_capabilities_and_the_card_go_as_the_python_sends_them() {
             "{case}"
         );
     }
+}
+
+/// A card over this instance's rate is logged with its code; a runtime that
+/// keeps no due cards does nothing more.
+#[test]
+fn a_card_over_the_rate_is_logged() {
+    let case = json!({
+        "adapters": [{"name": "a2a", "accepts": ["text"], "card": {"name": "Planner"}}],
+        "refused": "rate_limited",
+    });
+    let host = Host::new(&case);
+    capabilities::queue_card(&host, "g-1", &["*".to_owned()]).unwrap();
+    assert_eq!(host.sent.borrow().len(), 1);
+    assert!(host.kv.borrow().is_empty());
+    assert_eq!(
+        Value::from(host.logs.into_inner()),
+        json!([{"level": "warning", "event": "own_card_refused", "code": "rate_limited"}])
+    );
 }
 
 /// A card the A2A form doesn't read never leaves: nothing is queued, and

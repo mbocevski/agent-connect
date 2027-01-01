@@ -409,6 +409,29 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     await nodes[0].wait(same)
 
 
+async def names_sent(cluster: Cluster, group_id: str) -> None:
+    """Let every name card that the joins made due go out, and every node
+    process all that the others sent: a filter put into a proxy after this
+    sees only what the test sends. For nodes behind an honest relay."""
+    nodes = [n for n in cluster.nodes if n.has_group(group_id)]
+    await converged(nodes, group_id)
+    names = {n.me: n.tables["daemon"]["display_name"] for n in nodes}
+
+    def known(node: Node) -> bool:
+        members = (node.group_info(group_id) or {}).get("members", [])
+        shown = {m["identity"]: m["display_name"] for m in members}
+        return all(shown.get(i) == name for i, name in names.items())
+
+    await cluster.advance(len(nodes))
+    for n in nodes:
+        await n.wait(lambda n=n: known(n))
+    await converged(nodes, group_id)
+    for n in nodes:
+        # The last of each only: one from before this node joined never comes.
+        others = [m for o in nodes if o is not n for m in o.proxy.sent_application[-1:]]
+        await n.wait(lambda n=n, others=others: n.proxy.acked.issuperset(others))
+
+
 def share_identity(original: Node, data_dir: Path) -> None:
     """Give the node of ``data_dir`` the identity of ``original``, before its
     first start: it becomes another instance of it."""

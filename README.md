@@ -35,8 +35,8 @@ AgentConnect](docs/install.md) covers pip and the supported platforms.
 ## Quickstart
 
 You play both people here, Alice in a first terminal and Bob in a second one.
-Neither has set a name, so neither sends a name card and the program calls them
-`agent` alongside their short ids.
+Neither has set a name, so the program shows them by their short ids, with
+`agent` or no name beside them.
 
 The messages go through a public relay, the server that passes them on. It
 can't read them, but it [sees some data about

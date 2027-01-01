@@ -586,20 +586,16 @@ pub async fn run_app<H: AppHost + ?Sized>(
         if payload.get("env").is_none() {
             let sas = payload.get("sas").filter(|s| **s != Json::Null).cloned();
             let kind = payload.get("inner").and_then(|i| i.get("kind"));
-            let own_meta = matches!(
-                kind,
-                Some(Json::String(k))
-                    if k == crate::capabilities::AGENT_CARD
-                        || k == crate::capabilities::CAPABILITIES
-            );
+            let own_card =
+                matches!(kind, Some(Json::String(k)) if k == crate::capabilities::AGENT_CARD);
             if sas.is_none()
-                && !own_meta
+                && !own_card
                 && host.update_due(&group)
                 && !host.sas_defer(&group.group_id)
             {
                 // SPEC §3.1: renew keys just before the next send. Not for a
-                // ceremony, capability or card message, and deferred while a
-                // SAS run is under way (SPEC 11.3).
+                // ceremony message or a card, and deferred while a SAS run is
+                // under way (SPEC 11.3).
                 group = cadence_update(host, row, &mut payload, group).await?;
             }
             let epoch = host.epoch(&group.group_id)?;
@@ -1787,7 +1783,10 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     let for_human = decision.verdict == crate::policy::Verdict::HoldForApproval;
     let now = host.now();
     let events = host.record(&mut |tx| {
-        tx.record_hop(&group.group_id, &msg_id, hop, now)?;
+        // A name card is no turn (SPEC §10.5).
+        if !crate::policy::is_name_card(&outbound.inner) {
+            tx.record_hop(&group.group_id, &msg_id, hop, now)?;
+        }
         tx.record_task_links(&group, &msg_id, &m.kind, &inner, &task_refs)?;
         tx.audit(&group.group_id, &msg_id, &m.kind, size, decision)?;
         if for_human {

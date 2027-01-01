@@ -147,7 +147,12 @@ class NodeAdapter:
         """The adapter's capabilities, as the node reads them."""
         caps = self._adapter.capabilities()
         return json.dumps(
-            {"accepts": list(caps.accepts), "agent_card": caps.agent_card, "answers": caps.answers}
+            {
+                "accepts": list(caps.accepts),
+                "agent_card": caps.agent_card,
+                "card_expected": caps.card_expected,
+                "answers": caps.answers,
+            }
         )
 
     async def deliver_json(self, view: str, delivery: str) -> str:

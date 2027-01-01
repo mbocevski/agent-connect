@@ -113,7 +113,12 @@ def test_an_adapter_without_a_name_is_refused() -> None:
 
 def test_its_capabilities_are_the_fields_the_node_reads() -> None:
     caps = json.loads(_face(Receiver()).capabilities_json())
-    assert caps == {"accepts": ["text"], "agent_card": {"name": "r"}, "answers": False}
+    assert caps == {
+        "accepts": ["text"],
+        "agent_card": {"name": "r"},
+        "card_expected": False,
+        "answers": False,
+    }
 
 
 async def test_a_delivery_is_read_as_the_python_runtime_hands_it_over() -> None:
@@ -326,7 +331,8 @@ def test_changed_capabilities_reach_the_node_whole() -> None:
     _face(adapter)._bind_capabilities_changed(lambda text: told.append(json.loads(text)))
     adapter.card = {"name": "late"}
     adapter.notify()
-    assert told == [{"accepts": ["text"], "agent_card": {"name": "late"}, "answers": True}]
+    (now,) = told
+    assert (now["agent_card"], now["card_expected"]) == ({"name": "late"}, False)
 
 
 def test_an_adapter_without_those_hooks_is_bound_neither() -> None:

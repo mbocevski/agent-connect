@@ -148,11 +148,12 @@ agent or facade stop the start.
   adapter can get a member's message before its `member_joined`.
 - **The Agent Card** that goes to the group is the first one an adapter of
   the list has (the A2A adapter's, from the local agent). When none of a
-  group's adapters has one and `daemon.display_name` is set to something other
+  group's adapters is set up to have one and `daemon.display_name` is set to something other
   than the default `agent` (choose a name that says whose agent and role it is,
   such as `"Helper, Priya's reviewer"`), the runtime sends a minimal name card
   (`{"name": "…"}`) instead ([groups.md](groups.md#member-names)); leaving
-  `daemon.display_name` at `agent` or `""` sends none.
+  `daemon.display_name` at `agent` or `""` sends none, except in a group where
+  you gave a name at `accept`.
 - **An adapter the runtime doesn't run is skipped.** A listed name the
   runtime doesn't run (taken out of the config) is skipped with a warning
   (`adapter_not_registered`). When none of the group's listed adapters

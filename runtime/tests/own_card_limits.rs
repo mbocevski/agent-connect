@@ -44,6 +44,7 @@ impl Adapter for CardAdapter {
         Capabilities {
             accepts: vec!["text".into(), "data".into()],
             agent_card: Some(self.card.clone()),
+            card_expected: false,
             answers: true,
         }
     }
@@ -268,6 +269,7 @@ fn card_limit_reports_limit_value_and_max_and_own_card_refused_logs_no_card_text
                 Capabilities {
                     accepts: vec!["text".into()],
                     agent_card: Some(self.card.clone()),
+                    card_expected: false,
                     answers: true,
                 },
             )])

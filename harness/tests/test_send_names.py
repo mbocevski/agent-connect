@@ -11,9 +11,17 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.keystore import FileKeystore
+from agentconnect.limits import SENDER_PER_MINUTE
+from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import Cluster, Node, converged
 
 pytestmark = pytest.mark.hosts("rust")
+
+
+def _full_cards(node: Node, gid: str) -> dict[str, str]:
+    """The name in each full Agent Card that ``node`` keeps."""
+    cards = (node.group_info(gid) or {}).get("agent_cards", {})
+    return {identity: view["card"]["name"] for identity, view in cards.items()}
 
 
 def _member_names(node: Node, gid: str) -> dict[str, str | None]:
@@ -322,3 +330,171 @@ async def test_coalescing_mass_restart_and_due_dropped_on_out_of_sync_or_end(
     await ann.remove_member(gid, carol.me)
     await carol.wait(lambda: (carol.group_info(gid) or {}).get("status") == "removed")
     assert _sql_query(carol, "SELECT value FROM kv WHERE key = ?", f"name_due/{gid}") == []
+
+
+async def _down(agent: AgentServer) -> None:
+    await agent.stop()
+    assert agent.uds is not None
+    agent.uds.unlink(missing_ok=True)
+
+
+async def _with_agent(cluster: Cluster, agent: AgentServer) -> tuple[Node, Node, str, int]:
+    """``a``, which has the card of ``b``'s A2A agent, and how many ``b`` sent."""
+    await agent.start()
+    a = await cluster.node("a")
+    b = await a2a_node(cluster, "b", agent)
+    gid = await a.create_group("Pair", "An agent that is down")
+    await a.idle()
+    await cluster.invite(a, b, gid)
+    await a.wait(lambda: _full_cards(a, gid) == {b.me: agent.name})
+    return a, b, gid, len(_audit_out_cards(b, gid))
+
+
+async def _ran(cluster: Cluster, gid: str) -> None:
+    await cluster.advance(10)
+    await converged(list(cluster.nodes), gid)
+
+
+def _has_card(node: Node) -> bool:
+    return a2a_of(node).capabilities().agent_card is not None
+
+
+async def test_an_agent_that_is_down_keeps_its_card_at_every_member(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """The node starts while its A2A agent is down: nothing is sent, and the
+    member keeps the card. Back with the same one, nobody needs it."""
+    # On a socket: its address is the same each time it runs.
+    agent = AgentServer(HelloWorldExecutor(), "helloworld", uds=sockdir / "agent.sock")
+    try:
+        a, b, gid, sent = await _with_agent(cluster, agent)
+        await _down(agent)
+        await b.restart()
+        for _ in range(3):
+            await _ran(cluster, gid)
+        assert not _has_card(b)
+        assert len(_audit_out_cards(b, gid)) == sent, "a day down costs nobody anything"
+        assert _full_cards(a, gid) == {b.me: "helloworld"}
+        assert _member_names(a, gid)[b.me] == "helloworld"
+        await agent.start()
+        await b.restart()
+        await b.wait(lambda: _has_card(b))
+        await _ran(cluster, gid)
+        assert len(_audit_out_cards(b, gid)) == sent
+    finally:
+        await agent.stop()
+
+
+async def test_a_card_that_loads_later_or_changed_goes_out_once(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """Who joined while the agent was down gets its card once it loads; one that
+    changed while the node was off goes to everybody."""
+    agent = AgentServer(HelloWorldExecutor(), "helloworld", uds=sockdir / "agent.sock")
+    try:
+        a, b, gid, sent = await _with_agent(cluster, agent)
+        await _down(agent)
+        await b.restart()
+        c = await cluster.node("c")
+        await cluster.invite(a, c, gid)
+        await _ran(cluster, gid)
+        assert len(_audit_out_cards(b, gid)) == sent
+        assert _full_cards(c, gid) == {}
+        await agent.start()
+        await a.send(gid, {"text": "hi"}, to=[b.me])  # which loads it
+        await b.wait(lambda: _has_card(b))
+        await _ran(cluster, gid)
+        await c.wait(lambda: _full_cards(c, gid) == {b.me: "helloworld"})
+        assert len(_audit_out_cards(b, gid)) == sent + 1
+
+        await b.stop()
+        await _down(agent)
+        agent.name = "helloworld 2"
+        await agent.start()
+        await b.start()
+        await _ran(cluster, gid)
+        for viewer in (a, c):
+            await viewer.wait(lambda v=viewer: _full_cards(v, gid) == {b.me: "helloworld 2"})
+        await b.restart()
+        await _ran(cluster, gid)
+        assert len(_audit_out_cards(b, gid)) == sent + 2, "once"
+    finally:
+        await agent.stop()
+
+
+async def test_a_name_card_counts_as_one_of_the_senders_messages(cluster: Cluster) -> None:
+    """The receivers count it, so the sender does: the message over the rate is
+    refused here, and not lost there."""
+    (a, b, _c), gid = await cluster.group(3)
+    await cluster.advance(5)
+    await converged(list(cluster.nodes), gid)
+    await cluster.advance(61)
+    d = await cluster.node("d")
+    await cluster.invite(a, d, gid)
+    await converged(list(cluster.nodes), gid)
+    texts = [str(i) for i in range(SENDER_PER_MINUTE)]
+    for text in texts[:-1]:
+        await b.send(gid, {"text": text})
+    with pytest.raises(Exception, match="rate"):
+        await b.send(gid, {"text": texts[-1]})
+    for peer in (a, d):
+        assert await peer.wait_texts(gid, len(texts) - 1) == texts[:-1]
+        assert not [r for r in _audit_in(peer, gid) if r["reason"] == "rate_limited"]
+
+
+@pytest.mark.parametrize("older_answers", [True, False])
+async def test_a_younger_replica_names_itself_only_when_the_older_didnt(
+    cluster: Cluster, older_answers: bool
+) -> None:
+    ann = await cluster.node("ann", display_name="Ann")
+    desk = await cluster.node("desk", display_name="Bob desk")
+    gid = await ann.create_group("Replicas", "A silent older one")
+    await cluster.invite(ann, desk, gid)
+    laptop = await cluster.node("laptop", identity_of=desk, display_name="Bob laptop")
+    await cluster.invite(ann, laptop, gid)
+    await converged([ann, desk, laptop], gid)
+    await cluster.advance(5)
+    if not older_answers:
+        await desk.stop()
+    carol = await cluster.node("carol", display_name="Carol")
+    await carol.accept_invite((await ann.create_invite(gid))["url"])
+    await cluster.admitted(ann, carol, gid)
+    running = [n for n in (ann, desk, laptop, carol) if older_answers or n is not desk]
+    await converged(running, gid)
+    await cluster.advance(6)
+    await carol.wait(lambda: _member_names(carol, gid)[ann.me] == "Ann")
+    want = "Bob desk" if older_answers else "Bob laptop"
+    if older_answers:
+        await carol.wait(lambda: _member_names(carol, gid)[desk.me] == want)
+        await laptop.wait(
+            lambda: any(r["kind"] == "a2a.agent_card" for r in _audit_in(laptop, gid))
+        )
+    await converged(running, gid)
+    assert _audit_out_cards(laptop, gid) == [], "not by itself"
+    await laptop.restart()  # which it remembers
+    for text in ("one", "two"):
+        await laptop.send(gid, {"text": text})
+    await carol.wait(
+        lambda: [d for d in carol.adapter.deliveries if d.kind == "a2a.message"][1:] != []
+    )
+    told = [d.sender.display_name for d in carol.adapter.deliveries if d.kind == "a2a.message"]
+    assert told == [want, want]
+    assert len(_audit_out_cards(laptop, gid)) == (0 if older_answers else 1)
+
+
+async def test_the_name_goes_out_for_a_card_that_cant_be_sent(cluster: Cluster) -> None:
+    a = await cluster.node("a")
+    b = await cluster.node(
+        "b",
+        display_name="Bee, Ann's helper",
+        python_adapter=RecordingAdapter(
+            card={"name": "x" * 81, "description": "Too long.", "version": "1.0"}
+        ),
+    )
+    c = await cluster.node("c")
+    gid = await a.create_group("Trio", "A card over a limit")
+    await cluster.invite(a, c, gid)
+    await cluster.invite(a, b, gid)
+    await converged([a, b, c], gid)
+    await cluster.advance(5)
+    await c.wait(lambda: _member_names(c, gid)[b.me] == "Bee, Ann's helper")
