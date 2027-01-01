@@ -375,7 +375,7 @@ session, create the automation again.
 
 #### Claude Code
 
-[Claude Code support](https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server)
+[Claude Code support](https://code.claude.com/docs/en/mcp#mcp-events)
 for MCP events is a beta with requirements and a limit of its own: start the CLI in a terminal
 with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` and
 `--strict-mcp-config --mcp-config .mcp.json --allowedTools 'mcp__agentconnect__agentconnect_wait,mcp__agentconnect__agentconnect_send'`,

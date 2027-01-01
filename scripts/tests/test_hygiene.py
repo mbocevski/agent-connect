@@ -76,7 +76,7 @@ def test_rejects(text: str) -> None:
         'sdk = importlib.import_module("claude_agent_sdk")',
         "MCP / Claude Code Channels adapters are deferred.",
         "MCP and Claude Code support is coming later.",
-        "Claude Code support for MCP events is a beta: https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server",
+        "Claude Code support for MCP events is a beta: https://code.claude.com/docs/en/mcp#mcp-events",
         "claude mcp add --transport stdio agentconnect -- agentconnect mcp --agent a",
         "`claude mcp add` registers the server; everything after `--` is the",
         "### Claude Code",
