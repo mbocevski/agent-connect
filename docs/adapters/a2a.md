@@ -53,16 +53,7 @@ the one triggered by messages that aren't replies.
 When the daemon starts, the adapter reads the agent's card from
 `<local_agent_url>/.well-known/agent-card.json`. The daemon sends that card
 to every group it joins, and to members who join later, as an
-`a2a.agent_card` message. Cards are held to the ADR-006 limits
-([safety.md](../safety.md)): name 80 characters, description 500, version 32,
-at most 16 skills (id and name 80, description 500, 8 tags of 32, 4 examples
-of 200), 8 input or output modes of 128 per list, 8 extensions with `params`
-of at most 4 KiB, 8 interfaces and provider fields of 512, 4 signatures,
-4 KiB for each security object, and 32 KiB in all. Nothing is cut from the
-card: a card with too many skills (or past another limit) isn't sent to
-groups, while the daemon warns at load (`a2a_card_over_limit`) and in
-`agentconnect status` (`own_card_refused`) naming the limit, value and
-maximum, and inbound calls to your agent still run.
+`a2a.agent_card` message.
 
 The adapter sends messages and `local_agent_token` only to
 `local_agent_url`. On a port, a card whose interface URLs name another
@@ -76,6 +67,21 @@ is refused the same way and logged as `a2a_card_unusable` with the
 configured endpoint. The adapter ignores `HTTP_PROXY`,
 `HTTPS_PROXY` and `ALL_PROXY` and never follows a redirect, so neither the
 token nor a message leaves through a proxy or to another address.
+
+### Your agent's card
+
+Every member checks the cards it gets ([safety.md](../safety.md)), so yours
+has to fit these limits: name 80 characters, description 500, version 32,
+at most 16 skills (id and name 80, description 500, 8 tags of 32, 4 examples
+of 200), 8 input or output modes of 128 per list, 8 extensions with `params`
+of at most 4 KiB, 8 interfaces and provider fields of 512, 4 signatures,
+4 KiB for each security object, and 32 KiB in all. Nothing is cut from the
+card: one with too many skills, or past another limit, isn't sent to groups,
+and neither is a malformed one, such as one with a blank name or with a field
+named `parts`. Messages to your agent still run. The daemon says so when it
+reads the card (`a2a_card_over_limit` with the limit, the value and the
+maximum, or `a2a_card_malformed`) and in `agentconnect status`. Change the
+card in your agent, then restart the daemon: it reads the card once.
 
 ### On a Unix socket
 

@@ -378,7 +378,7 @@ stay the same from one version to the next. The values of `reason` and
 | `kept_secret_not_deleted` | warning | `error` | The keystore still can't delete a secret that is no longer needed |
 | `adapter_not_registered` | warning | `adapter` | A group names an adapter that doesn't run |
 | `handler_ignored_cancel` | warning | `adapter`, `group` | A handler kept running after its time was up |
-| `own_card_refused` | warning | `code`, `limit`, `value`, `max` | The agent's own card can't be used (`limit`, `value` and `max` when it exceeds an ADR-006 cap) |
+| `own_card_refused` | warning | `code`, `limit`, `value`, `max` | The agent's own card can't be sent (`limit`, `value` and `max` when it is too large) |
 | `api_peer_refused` | warning | `uid`, `pid`, `restricted` | A process of another OS user was refused at the local API |
 | `worker_died` | error | `worker`, `reason` | One of the runtime's tasks ended and is started again |
 | `log_lines_left_out` | warning | `type`, `count` | Lines of this kind came too often, and `count` of them weren't written |

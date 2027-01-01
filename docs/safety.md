@@ -376,16 +376,16 @@ What the policy checks, in order:
    a card the A2A types can't parse is `malformed` (dropped, a violation),
    so a signature is never skipped because it couldn't be read. A card
    over the limits below (at most 4 signatures) is refused before any of
-   its signatures is verified (`own_card_refused` names the exceeded limit,
-   value and maximum for your own card), so the work spent on one card is
-   bounded.
+   its signatures is verified, so the work spent on one card is bounded
+   (when it is your own card, `agentconnect status` says so too:
+   [adapters/a2a.md](adapters/a2a.md#your-agents-card)).
    Its signature is then verified, on the card as received, against the
    keys pinned in `a2a.card_keys_file`, and a card that fails is dropped
    (`bad_signature`, a violation). Every known A2A v1.0 field is then kept
    exactly as sent, newlines in descriptions included, so a signature
    still verifies wherever the card goes, while unknown fields (which no
-   signature covers) are left out at every level. A card over a listing
-   limit of ADR-006 is refused (`malformed`), not cut: name 80 characters,
+   signature covers) are left out at every level. A card over one of these
+   limits is refused (`malformed`), not cut: name 80 characters,
    description 500, version 32, at most 16 skills (name 80, description
    500, 8 tags of 32, 4 examples of 200), 8 media types per list, 8
    extensions with `params` of at most 4 KiB, 8 interfaces, 4 signatures,

@@ -193,18 +193,19 @@ impl<M: Timer + 'static> Adapters<M> {
         self.entries.iter().map(|e| e.handlers.name())
     }
 
-    /// The first card-limit refusal among the registered adapters visible to
-    /// the caller (`include_restricted` includes restricted-tier adapters).
-    pub(super) fn own_card_limit(
+    /// The first own card that can't be sent among the registered adapters
+    /// visible to the caller (`include_restricted` includes restricted-tier
+    /// adapters).
+    pub(super) fn own_card_refusal(
         &self,
         include_restricted: bool,
-    ) -> Option<crate::schemas::CardLimit> {
+    ) -> Option<crate::capabilities::CardRefusal> {
         self.entries
             .iter()
             .filter(|e| include_restricted || !e.restricted)
             .find_map(|e| {
                 let card = lock(&e.capabilities).agent_card.clone()?;
-                crate::schemas::card_limit(&card)
+                crate::capabilities::card_refusal(&card)
             })
     }
 }

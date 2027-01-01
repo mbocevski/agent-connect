@@ -165,13 +165,21 @@ pub struct CardLimit {
     pub value: usize,
     /// The maximum allowed.
     pub max: usize,
+    /// What `value` and `max` are in: `characters`, `bytes`, or empty for a
+    /// count of the limit's own items.
+    pub unit: &'static str,
 }
 
 impl CardLimit {
-    /// Short summary (`skills: 30, at most 16`).
+    /// Short summary (`skills: 30, at most 16`, or with the unit,
+    /// `name: 81 characters, at most 80`).
     #[must_use]
     pub fn summary(self) -> String {
-        format!("{}: {}, at most {}", self.limit, self.value, self.max)
+        let space = if self.unit.is_empty() { "" } else { " " };
+        format!(
+            "{}: {}{space}{}, at most {}",
+            self.limit, self.value, self.unit, self.max
+        )
     }
 }
 
@@ -397,6 +405,7 @@ fn capped(value: Option<&Value>, longest: usize, limit: &'static str) -> Shaped<
                     limit,
                     value: len,
                     max: longest,
+                    unit: "characters",
                 }));
             }
             Ok(Value::String(s.clone()))
@@ -420,6 +429,7 @@ fn capped_list(
             limit: list_limit,
             value: list.len(),
             max: most,
+            unit: "",
         }));
     }
     Ok(Value::Array(
@@ -436,6 +446,7 @@ fn small_card(value: Value, most: usize, limit: &'static str) -> Shaped<Value> {
             limit,
             value: len,
             max: most,
+            unit: "bytes",
         }));
     }
     Ok(value)
@@ -478,6 +489,7 @@ fn list_of(
             limit,
             value: list.len(),
             max: most,
+            unit: "",
         }));
     }
     Ok(Value::Array(list.iter().map(each).collect::<Shaped<_>>()?))
@@ -661,6 +673,7 @@ fn card(body: &Object) -> Shaped<Object> {
             limit: "card",
             value: total,
             max: MAX_CARD_BYTES,
+            unit: "bytes",
         }));
     }
     Ok(out)

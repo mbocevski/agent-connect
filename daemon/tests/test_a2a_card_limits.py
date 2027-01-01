@@ -14,6 +14,15 @@ from agentconnect import cli
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 
+TOO_LARGE = (
+    "own Agent Card won't be sent (skills: 30, at most 16); "
+    "shorten it in your agent, then restart AgentConnect"
+)
+MALFORMED = (
+    "own Agent Card won't be sent: it is malformed (for example a blank name, or a field named "
+    "`parts`); correct it in your agent, then restart AgentConnect"
+)
+
 
 async def test_a2a_card_loaded_warns_when_card_exceeds_runtime_limits(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -35,12 +44,33 @@ async def test_a2a_card_loaded_warns_when_card_exceeds_runtime_limits(
             assert len(warned) == 1
             assert warned[0]["level"] == "warning"
             assert (warned[0]["limit"], warned[0]["value"], warned[0]["max"]) == ("skills", 30, 16)
-            assert warned[0]["warning"] == "skills: 30, at most 16"
+            assert warned[0]["warning"] == TOO_LARGE
             assert "thirty-skills" not in err
             # Nothing is cut from the card silently.
             card_json = adapter.capabilities().agent_card
             assert card_json is not None
             assert len(card_json["skills"]) == 30
+        finally:
+            await adapter.aclose()
+    finally:
+        await server.stop()
+
+
+async def test_a2a_card_loaded_warns_when_the_card_is_malformed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = AgentServer(HelloWorldExecutor(), "  ", skills=["private-skill"])
+    await server.start()
+    try:
+        adapter = A2AAdapter(A2AOptions(local_agent_url=server.url, data_dir=tmp_path))
+        try:
+            capsys.readouterr()
+            await adapter.start()
+            err = capsys.readouterr().err
+            lines = [json.loads(line) for line in err.splitlines() if line.strip()]
+            (warned,) = [entry for entry in lines if entry.get("event") == "a2a_card_malformed"]
+            assert (warned["level"], warned["warning"]) == ("warning", MALFORMED)
+            assert "private-skill" not in err
         finally:
             await adapter.aclose()
     finally:
@@ -67,7 +97,7 @@ def test_status_cli_shows_own_card_refused_warning(monkeypatch: pytest.MonkeyPat
             "limit": "skills",
             "value": 30,
             "max": 16,
-            "warning": "own Agent Card won't be sent (skills: 30, at most 16)",
+            "warning": TOO_LARGE,
         },
     }
     fake_api = MagicMock()
@@ -77,7 +107,7 @@ def test_status_cli_shows_own_card_refused_warning(monkeypatch: pytest.MonkeyPat
 
     plain = runner.invoke(cli.app, ["status"])
     assert plain.exit_code == 0, plain.output
-    assert "warning      own Agent Card won't be sent (skills: 30, at most 16)" in plain.output
+    assert f"warning      {TOO_LARGE}" in plain.output
 
     as_json = runner.invoke(cli.app, ["status", "--json"])
     assert as_json.exit_code == 0, as_json.output
@@ -86,5 +116,5 @@ def test_status_cli_shows_own_card_refused_warning(monkeypatch: pytest.MonkeyPat
         "limit": "skills",
         "value": 30,
         "max": 16,
-        "warning": "own Agent Card won't be sent (skills: 30, at most 16)",
+        "warning": TOO_LARGE,
     }

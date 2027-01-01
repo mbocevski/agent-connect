@@ -246,8 +246,8 @@ def status(
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
-    deliver, warns when an own Agent Card exceeds an ADR-006 limit and won't be
-    sent, warns when the relay lacks something that this version uses, and
+    deliver, warns when your agent's card can't be sent, for example because it has too
+    many skills, warns when the relay lacks something that this version uses, and
     warns of a database that can't be used: which file it is and what helps."""
     with guard(as_json):
         try:

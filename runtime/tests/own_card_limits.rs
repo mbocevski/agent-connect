@@ -95,7 +95,7 @@ fn thirty_skill_card() -> Json {
 }
 
 #[test]
-fn every_adr_006_card_cap_names_its_limit_value_and_max() {
+fn every_card_cap_names_its_limit_value_max_and_unit() {
     let base = json!({
         "name": "Agent",
         "description": "Plans",
@@ -191,16 +191,57 @@ fn every_adr_006_card_cap_names_its_limit_value_and_max() {
     for (limit, value, max, mutate) in cases {
         let mut copy = base.clone();
         mutate(&mut copy);
+        // The lists are at most 16 long, and every text may be longer.
+        let unit = if *max <= 16 { "" } else { "characters" };
         assert_eq!(
             card_limit(&as_json(&copy)),
             Some(CardLimit {
                 limit,
                 value: *value,
                 max: *max,
+                unit,
             }),
             "{limit}"
         );
     }
+
+    type SizeCase = (&'static str, usize, fn(&mut Value, Value));
+    let sizes: &[SizeCase] = &[
+        ("extension.params", 4096, |c, big| {
+            c["capabilities"]["extensions"][0]["params"] = big;
+        }),
+        ("signature", 4096, |c, big| {
+            c["signatures"][0]["header"] = big;
+        }),
+        ("securitySchemes", 4096, |c, big| c["securitySchemes"] = big),
+        ("securityRequirements", 4096, |c, big| {
+            c["securityRequirements"] = json!([big]);
+        }),
+        ("skill.securityRequirements", 4096, |c, big| {
+            c["skills"][0]["securityRequirements"] = json!([big]);
+        }),
+    ];
+    for (limit, max, mutate) in sizes {
+        let mut copy = base.clone();
+        mutate(&mut copy, json!({"k": "x".repeat(5000)}));
+        let over = card_limit(&as_json(&copy)).unwrap();
+        assert_eq!((over.limit, over.max, over.unit), (*limit, *max, "bytes"));
+        assert!((5000..5100).contains(&over.value), "{over:?}");
+    }
+    let mut copy = base.clone();
+    copy["skills"] = json!(vec![
+        json!({"id": "s", "description": "é".repeat(500), "examples": vec!["é".repeat(200); 4]});
+        16
+    ]);
+    let over = card_limit(&as_json(&copy)).unwrap();
+    assert_eq!(
+        (over.limit, over.max, over.unit),
+        ("card", 32 * 1024, "bytes")
+    );
+    assert_eq!(
+        over.summary(),
+        format!("card: {} bytes, at most 32768", over.value)
+    );
 }
 
 #[test]
@@ -212,6 +253,7 @@ fn card_limit_reports_limit_value_and_max_and_own_card_refused_logs_no_card_text
             limit: "skills",
             value: 30,
             max: 16,
+            unit: "",
         })
     );
 
@@ -299,8 +341,8 @@ fn write_private(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-#[tokio::test]
-async fn node_status_reports_own_card_refused_limit() {
+/// `own_card_refused` of the status of a node whose adapter has `card`.
+async fn refused_in_status(card: Json) -> Value {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
@@ -353,9 +395,7 @@ async fn node_status_reports_own_card_refused_limit() {
         cancel_grace: Duration::from_secs(5),
     };
     node.start_adapters(
-        vec![Arc::new(CardAdapter {
-            card: thirty_skill_card(),
-        })],
+        vec![Arc::new(CardAdapter { card })],
         settings,
         vec!["a2a".into()],
         &spawn,
@@ -363,14 +403,62 @@ async fn node_status_reports_own_card_refused_limit() {
     .unwrap();
 
     let status = Value::from(&node.status(&Caller::Agent).unwrap());
+    assert!(!status.to_string().contains("s3cr3t"));
+    status["own_card_refused"].clone()
+}
+
+#[tokio::test]
+async fn node_status_reports_own_card_refused_limit() {
     assert_eq!(
-        status["own_card_refused"],
+        refused_in_status(thirty_skill_card()).await,
         json!({
             "limit": "skills",
             "value": 30,
             "max": 16,
-            "warning": "own Agent Card won't be sent (skills: 30, at most 16)",
+            "warning": "own Agent Card won't be sent (skills: 30, at most 16); \
+                        shorten it in your agent, then restart AgentConnect",
         })
     );
-    assert!(!status.to_string().contains("s3cr3t"));
+
+    let mut long = Value::from(&thirty_skill_card());
+    long["skills"] = json!([]);
+    long["capabilities"] = json!({"extensions": [
+        {"uri": "https://example.org/ext", "params": {"s3cr3t": "x".repeat(5000)}}
+    ]});
+    let refused = refused_in_status(as_json(&long)).await;
+    let size = refused["value"].as_u64().unwrap();
+    assert!(size > 5000, "{refused}");
+    assert_eq!(
+        refused["warning"],
+        format!(
+            "own Agent Card won't be sent (extension.params: {size} bytes, at most 4096); \
+             shorten it in your agent, then restart AgentConnect"
+        )
+    );
+}
+
+#[tokio::test]
+async fn node_status_reports_an_own_card_refused_for_another_reason() {
+    let mut card = Value::from(&thirty_skill_card());
+    card["skills"] = json!([]);
+    assert_eq!(refused_in_status(as_json(&card)).await, Value::Null);
+
+    let malformed = json!({
+        "warning": "own Agent Card won't be sent: it is malformed (for example a blank name, \
+                    or a field named `parts`); correct it in your agent, then restart AgentConnect",
+    });
+    let broken: [fn(&mut Value); 3] = [
+        |c| c["name"] = json!("  "),
+        |c| {
+            c["capabilities"] = json!({"extensions": [
+                {"uri": "https://example.org/ext", "params": {"parts": ["s3cr3t"]}}
+            ]});
+        },
+        |c| c["skills"] = json!("s3cr3t"),
+    ];
+    for mutate in broken {
+        let mut copy = card.clone();
+        mutate(&mut copy);
+        assert_eq!(refused_in_status(as_json(&copy)).await, malformed);
+    }
 }

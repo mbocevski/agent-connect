@@ -44,16 +44,17 @@ use serde_json::Value;
 
 use crate::pyjson::Json;
 
-fn own_card_refused_view(over: crate::schemas::CardLimit) -> Json {
-    Json::Object(vec![
-        ("limit".into(), Json::String(over.limit.into())),
-        ("value".into(), Json::Number(over.value.into())),
-        ("max".into(), Json::Number(over.max.into())),
-        (
-            "warning".into(),
-            Json::String(format!("own Agent Card won't be sent ({})", over.summary())),
-        ),
-    ])
+fn own_card_refused_view(refusal: crate::capabilities::CardRefusal) -> Json {
+    let mut fields = Vec::new();
+    if let crate::capabilities::CardRefusal::Limit(over) = refusal {
+        fields.extend([
+            ("limit".into(), Json::String(over.limit.into())),
+            ("value".into(), Json::Number(over.value.into())),
+            ("max".into(), Json::Number(over.max.into())),
+        ]);
+    }
+    fields.push(("warning".into(), Json::String(refusal.warning())));
+    Json::Object(fields)
 }
 
 use crate::errors::ApiError;
@@ -613,11 +614,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if let (Some(running), crate::pyjson::Json::Object(fields)) =
             (self.adapters.running.get(), &mut status)
-            && let Some(over) = running
+            && let Some(refusal) = running
                 .registry
-                .own_card_limit(matches!(caller, Caller::Human(_)))
+                .own_card_refusal(matches!(caller, Caller::Human(_)))
         {
-            fields.push(("own_card_refused".into(), own_card_refused_view(over)));
+            fields.push(("own_card_refused".into(), own_card_refused_view(refusal)));
         }
         Ok(status)
     }
