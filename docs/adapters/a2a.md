@@ -413,7 +413,8 @@ and rate limits apply to them.
   differs from its task's is refused. A new id in a full group takes the
   place of the oldest one without an open task, or else of the oldest whose
   tasks all wait for the client (`input-required`, `auth-required`); such a
-  task can still be answered by its `taskId`. An id with a running call is
+  task can still be answered by its `taskId`, even if another group has taken
+  that `contextId` meanwhile. An id with a running call is
   never dropped: if all 256 have one, the new id is refused until one ends,
   and a call without a `contextId` still works.
 - `GetTask`, `CancelTask`, `SubscribeToTask` and the

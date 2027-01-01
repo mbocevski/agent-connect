@@ -125,7 +125,7 @@ class _GroupContext(SimpleRequestContextBuilder):
         context_id: str | None = None,
         task: Task | None = None,
     ) -> RequestContext:
-        chosen = self._facade.claim_context(self._group_id, context_id)
+        chosen = self._facade.claim_context(self._group_id, context_id, task_id=task_id)
         if params is not None:
             params.message.context_id = chosen
         return await super().build(context, params, task_id, chosen, task)
@@ -387,10 +387,11 @@ class BridgeExecutor(AgentExecutor):
 
 
 class _GroupTasks(InMemoryTaskStore):
-    """Task store tracking which client contexts hold a non-terminal task."""
+    """Task store tracking each task's context and which contexts stay open."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.by_task: dict[str, str] = {}
         self.open_by_task: dict[str, str] = {}
         # context -> its open tasks, and whether each waits for the client
         self.open_by_context: dict[str, dict[str, bool]] = {}
@@ -407,6 +408,8 @@ class _GroupTasks(InMemoryTaskStore):
     @override
     async def save(self, task: Task, context: ServerCallContext) -> None:
         await super().save(task, context)
+        if task.context_id:
+            self.by_task[task.id] = task.context_id
         self._drop(task.id)
         if task.status.state not in convert.TERMINAL and task.context_id:
             self.open_by_task[task.id] = task.context_id
@@ -416,6 +419,7 @@ class _GroupTasks(InMemoryTaskStore):
     @override
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         await super().delete(task_id, context)
+        self.by_task.pop(task_id, None)
         self._drop(task_id)
 
 
@@ -423,7 +427,9 @@ class _GroupApps:
     """One group's task store and push-config store, shared by the group's
     path and its member paths."""
 
-    def __init__(self, http: httpx.AsyncClient) -> None:
+    def __init__(self, facade: Facade, group_id: str, http: httpx.AsyncClient) -> None:
+        self._facade = facade
+        self.group_id = group_id
         self.tasks = _GroupTasks()
         self.push = InMemoryPushNotificationConfigStore()
         self.sender = _PushSender(http, self.push, push_url_validator=loopback_push_url)
@@ -431,6 +437,7 @@ class _GroupApps:
         self.handlers: list[DefaultRequestHandler] = []
         self.contexts: OrderedDict[str, None] = OrderedDict()
         self.running: Counter[str] = Counter()
+        self.forgotten = False
 
     def spare_context(self) -> str | None:
         """The context to drop from a full table: the oldest without open
@@ -451,6 +458,8 @@ class _GroupApps:
         left = self.running.get(context_id, 0) - 1
         if left <= 0:
             self.running.pop(context_id, None)
+            if self.forgotten:
+                self._facade.finish_forgotten_turn(self, context_id)
         else:
             self.running[context_id] = left
 
@@ -527,6 +536,8 @@ class Facade:
             LoopbackServer(self, port) if path is None else UnixServer(self, path, self._admit, gid)
         )
         self._groups: dict[str, _GroupApps] = {}
+        self._forgotten: set[_GroupApps] = set()
+        self._closing: set[asyncio.Task[None]] = set()
         self.context_groups: dict[str, str] = {}
         self.task_contexts: OrderedDict[str, str] = OrderedDict()
         # Push notifications go to the push URL itself: never through an
@@ -564,11 +575,36 @@ class Facade:
     async def start(self) -> None:
         await self._server.start()
 
+    @staticmethod
+    async def _aclose_handlers(handlers: list[DefaultRequestHandler]) -> None:
+        for handler in handlers:
+            with contextlib.suppress(Exception):
+                await handler.aclose()
+
+    def _close_group(self, group: _GroupApps) -> None:
+        if not group.handlers:
+            return
+        handlers = list(group.handlers)
+        group.handlers.clear()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            group.handlers.extend(handlers)
+            self._forgotten.add(group)
+            return
+        task = loop.create_task(self._aclose_handlers(handlers))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
     async def stop(self) -> None:
-        for group in self._groups.values():
-            for handler in group.handlers:
-                with contextlib.suppress(Exception):
-                    await handler.aclose()
+        groups = [*self._groups.values(), *self._forgotten]
+        self._forgotten.clear()
+        for group in groups:
+            handlers = list(group.handlers)
+            group.handlers.clear()
+            await self._aclose_handlers(handlers)
+        if self._closing:
+            await asyncio.gather(*list(self._closing), return_exceptions=True)
         await self._server.stop()
         await self._http.aclose()
 
@@ -690,18 +726,82 @@ class Facade:
                 if oldest is None:
                     break
                 self.forget_group(oldest)
-            group = self._groups[group_id] = _GroupApps(self._http)
+            group = self._groups[group_id] = _GroupApps(self, group_id, self._http)
         return group
+
+    def _running_in_forgotten(self, group_id: str, context_id: str) -> bool:
+        return any(
+            g.group_id == group_id and g.running.get(context_id, 0) > 0 for g in self._forgotten
+        )
+
+    def _release_context_if_unused(self, group_id: str, context_id: str) -> None:
+        if self.context_groups.get(context_id) != group_id:
+            return
+        current = self._groups.get(group_id)
+        if current is not None and (
+            context_id in current.contexts or current.running.get(context_id, 0) > 0
+        ):
+            return
+        if not self._running_in_forgotten(group_id, context_id):
+            del self.context_groups[context_id]
+
+    def finish_forgotten_turn(self, group: _GroupApps, context_id: str) -> None:
+        self._release_context_if_unused(group.group_id, context_id)
+        if not group.running:
+            self._forgotten.discard(group)
+            self._close_group(group)
 
     def forget_group(self, group_id: str) -> None:
         group = self._groups.pop(group_id, None)
         if group is None:
             return
+        group.forgotten = True
         for cid in group.contexts:
-            if self.context_groups.get(cid) == group_id:
-                del self.context_groups[cid]
+            if group.running.get(cid, 0) <= 0:
+                self._release_context_if_unused(group_id, cid)
+        if group.running:
+            self._forgotten.add(group)
+        else:
+            self._close_group(group)
 
-    def claim_context(self, group_id: str, context_id: str | None) -> str:
+    def _taken_elsewhere(self, group_id: str, context_id: str) -> bool:
+        owner = self.context_groups.get(context_id)
+        return (owner is not None and owner != group_id) or (
+            context_id != group_id
+            and (context_id in self._groups or self.adapter.has_group(context_id))
+        )
+
+    def _put_context(
+        self, group_id: str, group: _GroupApps, context_id: str, *, required: bool
+    ) -> None:
+        while len(group.contexts) >= MAX_CONTEXTS:
+            spare = group.spare_context()
+            if spare is None:
+                if not required:
+                    return
+                raise InvalidParamsError(
+                    message=f"{MAX_CONTEXTS} conversations of this group are still being "
+                    "answered: wait for one to end, cancel one, or send without a contextId"
+                )
+            del group.contexts[spare]
+            self._release_context_if_unused(group_id, spare)
+        group.contexts[context_id] = None
+        self.context_groups[context_id] = group_id
+
+    def claim_context(
+        self, group_id: str, context_id: str | None, *, task_id: str | None = None
+    ) -> str:
+        existing = self._groups.get(group_id)
+        if task_id is not None and existing is not None:
+            task_ctx = existing.tasks.by_task.get(task_id)
+            if task_ctx is not None and context_id in (None, "", task_ctx):
+                if task_ctx == group_id:
+                    return group_id
+                if task_ctx in existing.contexts:
+                    existing.contexts.move_to_end(task_ctx)
+                elif not self._taken_elsewhere(group_id, task_ctx):
+                    self._put_context(group_id, existing, task_ctx, required=False)
+                return task_ctx
         if context_id is None or context_id in ("", group_id):
             return group_id
         if not CONTEXT_ID.fullmatch(context_id):
@@ -709,28 +809,13 @@ class Facade:
                 message="invalid contextId: use 1 to 128 characters, only ASCII letters, "
                 "digits and . _ : -"
             )
-        owner = self.context_groups.get(context_id)
-        if (owner is not None and owner != group_id) or (
-            context_id != group_id
-            and (context_id in self._groups or self.adapter.has_group(context_id))
-        ):
+        if self._taken_elsewhere(group_id, context_id):
             raise InvalidParamsError(message="contextId belongs to another group")
         group = self._group_apps(group_id)
         if context_id in group.contexts:
             group.contexts.move_to_end(context_id)
             return context_id
-        while len(group.contexts) >= MAX_CONTEXTS:
-            spare = group.spare_context()
-            if spare is None:
-                raise InvalidParamsError(
-                    message=f"{MAX_CONTEXTS} conversations of this group are still being "
-                    "answered: wait for one to end, cancel one, or send without a contextId"
-                )
-            del group.contexts[spare]
-            if self.context_groups.get(spare) == group_id:
-                del self.context_groups[spare]
-        group.contexts[context_id] = None
-        self.context_groups[context_id] = group_id
+        self._put_context(group_id, group, context_id, required=True)
         return context_id
 
     def begin_turn(self, group_id: str, task_id: str, context_id: str) -> _GroupApps:

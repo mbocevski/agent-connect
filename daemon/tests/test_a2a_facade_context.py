@@ -597,3 +597,115 @@ async def test_an_old_calls_end_leaves_the_rejoined_groups_count_alone(harness: 
     await reply(adapter, 2)
     await asyncio.wait_for(new, 5)
     assert not adapter.facade._groups[GID].running
+
+
+async def test_evicted_task_follow_up_succeeds_after_another_group_claims_context(
+    harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, outbox, http = harness
+    _, here = client_for(adapter, http, GID)
+    _, there = client_for(adapter, http, OTHER)
+    monkeypatch.setattr(facade_module, "MAX_CONTEXTS", 2)
+
+    first = start(here, "ask", context_id="shared-q")
+    await wait_sent(outbox, 1, first)
+    await reply(adapter, 1, TaskState.TASK_STATE_INPUT_REQUIRED)
+    task_id = (await asyncio.wait_for(first, 5))[-1].task.id
+
+    fill_1 = start(here, "f1", context_id="fill-1")
+    await wait_sent(outbox, 2, fill_1)
+    fill_2 = start(here, "f2", context_id="fill-2")
+    await wait_sent(outbox, 3, fill_2)
+
+    claimed = start(there, "theirs", context_id="shared-q")
+    await wait_sent(outbox, 4, claimed)
+    await reply(adapter, 4, TaskState.TASK_STATE_INPUT_REQUIRED, group_id=OTHER)
+    other_task = (await asyncio.wait_for(claimed, 5))[-1].task.id
+
+    with pytest.raises(A2AError, match="belongs to another group"):
+        await collect(here.send_message(send_req("new", context_id="shared-q")))
+    with pytest.raises(A2AError):
+        await collect(there.send_message(send_req("cross", task_id=task_id)))
+
+    answer = start(here, "answer", task_id=task_id)
+    await wait_sent(outbox, 5, answer)
+    await reply(adapter, 5, TaskState.TASK_STATE_COMPLETED)
+    done = (await asyncio.wait_for(answer, 5))[-1].task
+    assert (done.id, done.context_id) == (task_id, "shared-q")
+    assert done.status.state == TaskState.TASK_STATE_COMPLETED
+    assert adapter.facade.context_groups["shared-q"] == OTHER
+
+    other_done = start(there, "finish", task_id=other_task)
+    await wait_sent(outbox, 6, other_done)
+    await reply(adapter, 6, TaskState.TASK_STATE_COMPLETED, group_id=OTHER)
+    assert (await asyncio.wait_for(other_done, 5))[-1].task.context_id == "shared-q"
+
+    for n, call in ((2, fill_1), (3, fill_2)):
+        await reply(adapter, n)
+        await asyncio.wait_for(call, 5)
+
+
+def _live_task_workers(task_id: str) -> list[asyncio.Task[Any]]:
+    return [t for t in asyncio.all_tasks() if t.get_name().endswith(task_id) and not t.done()]
+
+
+async def test_evicted_group_closes_its_handlers(
+    harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, outbox, http = harness
+    _, here = client_for(adapter, http, GID)
+    _, there = client_for(adapter, http, OTHER)
+    monkeypatch.setattr(facade_module, "MAX_GROUPS", 1)
+
+    parked = start(here, "wait", context_id="parked")
+    await wait_sent(outbox, 1, parked)
+    await reply(adapter, 1, TaskState.TASK_STATE_INPUT_REQUIRED)
+    parked_id = (await asyncio.wait_for(parked, 5))[-1].task.id
+    assert _live_task_workers(parked_id)
+
+    evictor = start(there, "push", context_id="other-ctx")
+    await wait_sent(outbox, 2, evictor)
+    await reply(adapter, 2, group_id=OTHER)
+    await asyncio.wait_for(evictor, 5)
+    await asyncio.gather(*list(adapter.facade._closing))
+    assert not _live_task_workers(parked_id)
+
+
+async def test_leaving_group_keeps_running_context_until_turn_ends_and_closes_handlers(
+    harness: Any,
+) -> None:
+    adapter, outbox, http = harness
+    _, here = client_for(adapter, http, GID)
+    _, there = client_for(adapter, http, OTHER)
+
+    idle = start(here, "idle", context_id="idle-id")
+    await wait_sent(outbox, 1, idle)
+    await reply(adapter, 1)
+    await asyncio.wait_for(idle, 5)
+
+    parked = start(here, "open", context_id="open-id")
+    await wait_sent(outbox, 2, parked)
+    await reply(adapter, 2, TaskState.TASK_STATE_INPUT_REQUIRED)
+    open_id = (await asyncio.wait_for(parked, 5))[-1].task.id
+
+    in_flight = start(here, "busy", context_id="busy-id")
+    await wait_sent(outbox, 3, in_flight)
+
+    adapter.facade.forget_group(GID)
+
+    with pytest.raises(A2AError, match="belongs to another group"):
+        await collect(there.send_message(send_req("steal", context_id="busy-id")))
+    reused = start(there, "ok", context_id="idle-id")
+    await wait_sent(outbox, 4, reused)
+    await reply(adapter, 4, group_id=OTHER)
+    assert (await asyncio.wait_for(reused, 5))[-1].message.context_id == "idle-id"
+
+    await reply(adapter, 3)
+    await asyncio.wait_for(in_flight, 5)
+    await asyncio.gather(*list(adapter.facade._closing))
+    assert not _live_task_workers(open_id)
+
+    freed = start(there, "now-free", context_id="busy-id")
+    await wait_sent(outbox, 5, freed)
+    await reply(adapter, 5, group_id=OTHER)
+    assert (await asyncio.wait_for(freed, 5))[-1].message.context_id == "busy-id"
