@@ -122,6 +122,10 @@ impl MemRow {
                     ("trust", s("unverified")),
                     ("anchor", Json::Null),
                     ("new_since_verified", Json::Bool(false)),
+                    (
+                        "short_id",
+                        s(&crate::names::identity_short_id(&self.sender).unwrap_or_default()),
+                    ),
                 ]),
             ),
             ("to", Json::Array(Vec::new())),

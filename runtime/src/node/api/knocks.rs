@@ -80,7 +80,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let search = routes::search(body)?;
         let port = self.knocker_port()?;
         let found = port.search(&search).await.map_err(looked_up)?;
-        Ok(Json::from(&found))
+        Ok(crate::names::with_short_ids(&found, "results"))
     }
 
     /// `POST /v0/knocks/inspect` (`_knock_inspect`): a listing, checked as
@@ -95,7 +95,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let inspect = routes::inspect(body)?;
         let port = self.knocker_port()?;
         let shown = port.inspect(&inspect).await.map_err(looked_up)?;
-        Ok(Json::from(&shown))
+        Ok(crate::names::with_short_ids(&shown, "listing"))
     }
 
     /// `POST /v0/knocks` (`_knock`): knock on a listing, with either

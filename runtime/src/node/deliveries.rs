@@ -58,6 +58,29 @@ pub fn deliverable_in(
     Ok(!decide::ending(tx, group_id, identity, instance)?)
 }
 
+/// The device `sender` as a member of `group_id`, `None` if its identity isn't
+/// one: the one reading for the deliveries and for what the human sees of a
+/// held message.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn known_sender(
+    tx: &dyn Tx,
+    group_id: &str,
+    sender: &Instance,
+) -> Result<Option<Member>, StorageError> {
+    let known = admissions::load(tx, group_id)?;
+    Ok(members::of(tx, group_id)?
+        .into_iter()
+        .find(|m| m.identity == sender.identity)
+        .map(|m| Member {
+            verified: known.confirmed(sender),
+            new_since_verified: known.unconfirmed_beside(sender),
+            display_name: m.display_name,
+        }))
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// [`deliverable_in`] on the node, for a host adapter that waits before
     /// it hands a delivery to its agent (`bind_deliverable`): tracked, so
@@ -478,17 +501,7 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
     }
 
     fn member(&self, group: &str, sender: &Instance) -> Result<Option<Member>, Failure> {
-        self.tx(|tx| {
-            let known = admissions::load(tx, group)?;
-            Ok(members::of(tx, group)?
-                .into_iter()
-                .find(|m| m.identity == sender.identity)
-                .map(|m| Member {
-                    verified: known.confirmed(sender),
-                    new_since_verified: known.unconfirmed_beside(sender),
-                    display_name: m.display_name,
-                }))
-        })
+        self.tx(|tx| known_sender(tx, group, sender))
     }
 
     fn trust_of(

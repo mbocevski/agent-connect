@@ -41,6 +41,15 @@ import typer
 import agentconnect_core
 from agentconnect import __version__, cli_support, coredump, entry, log, provision, rule_kinds
 from agentconnect import daemon as daemon_host
+from agentconnect.adapter import (
+    clean_name,
+    identity_short_id,
+    looks_like_id,
+    sender_state,
+    short_id_from_fingerprint,
+    without_double_quotes,
+)
+from agentconnect.adapter import member_label as adapter_member_label
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.base64url import b64, unb64
 from agentconnect.cli_support import (
@@ -864,7 +873,9 @@ def group_succession_vote(  # noqa: PLR0913, PLR0917
             )
         )
         _require_yes(as_json, yes, "cast a succession vote")
-        _say(f"Vote to make {_member_label(chosen)} the owner? {VOTE_NOTICE}", as_json=as_json)
+        who = _member_label(chosen)
+        _say(_wrapped(f"Vote to make {who} the owner?", who), as_json=as_json)
+        _say(VOTE_NOTICE, as_json=as_json)
         if not _confirm("Cast the vote?", yes=yes, as_json=as_json):
             raise CliError("declined", "no vote cast", EXIT_REFUSED)
         body = {"new_owner": new_id} | ({} if old_id is None else {"old_owner": old_id})
@@ -968,7 +979,8 @@ def group_transfer(  # noqa: PLR0913, PLR0917
         chosen = _pick_member(info["members"], member)
         identity = str(chosen["identity"])
         _require_yes(as_json, yes, "transfer ownership")
-        _say(f"Hand {clean(info['name'])} over to {_member_label(chosen)}?", as_json=as_json)
+        who = _member_label(chosen)
+        _say(_wrapped(f"Hand {clean(info['name'])} over to {who}?", who), as_json=as_json)
         _say(
             "The new owner decides roles and the policy from then on; only it can hand the "
             "group back.",
@@ -1392,27 +1404,28 @@ NEW_DEVICE = (
     "NEW DEVICE: you verified another device of this identity, not this one. Whoever holds the",
     "identity's key can add one. The mark limits nothing it may read or do in the group.",
     "  It is theirs: `agentconnect verify <group> <member> --instance <instance>`",
-    "  It isn't, or they don't know it: `agentconnect remove <group> <identity> "
-    "--instance <instance>`",
+    "  It isn't, or they don't know it:",
+    "    `agentconnect remove <group> <identity> --instance <instance>`",
 )
 
 
-def _echo_instance(i: dict[str, Any]) -> None:
+def _echo_instance(i: dict[str, Any], members: Mapping[str, Mapping[str, Any]]) -> None:
     """A member's instance: whether it is the human's own or confirmed, and
     who let it in."""
-    notes = "  (this one)" if i["self"] else ""
+    notes = ["(this one)"] if i["self"] else []
     if i["new_since_verified"]:
-        notes += "  verified identity, NEW DEVICE: not verified"
+        notes.append("verified identity, NEW DEVICE: not verified")
     elif i["new_since_verified"] is None:
-        notes += "  new since you verified? unknown: verify again"
+        notes.append("new since you verified? unknown: verify again")
     elif i["verified"] and not i["self"]:
-        notes += "  verified"
+        notes.append("verified")
+    where = f"leaf {i['leaf_index']}  since epoch {i['joined_epoch']}"
+    for line in _member_lines("    instance ", f"{i['instance_id']}  {where}", *notes):
+        typer.echo(line)
     if by := i["added_by"]:
-        notes += f"  let in by {by['identity']} instance {by['instance_id']}"
-    typer.echo(
-        f"    instance {i['instance_id']}  leaf {i['leaf_index']}  "
-        f"since epoch {i['joined_epoch']}{notes}"
-    )
+        who = _label_as(members.get(by["identity"]) or _unlisted(by["identity"]), None)
+        for line in _member_lines("      let in by ", who, f"instance {by['instance_id']}"):
+            typer.echo(line)
 
 
 @groups_app.command("show", cls=IdArgsCommand)
@@ -1459,10 +1472,8 @@ def groups_show(
         pinned = ", pinned" if floor["pinned"] else ""
         typer.echo(f"Floor     {floor['mode']}{pinned}, moderator {moderator}")
         if floor["mode"] == "moderated":
-            typer.echo(
-                f"  triggered: the moderator {floor['effective_moderator'] or 'none'} "
-                f"and the holder {floor['holder'] or 'none'}"
-            )
+            moderating = f"  triggered: the moderator {floor['effective_moderator'] or 'none'}"
+            typer.echo(_wrapped(f"{moderating} and the holder {floor['holder'] or 'none'}"))
         _echo_paused(view)
         _echo_own_leave(view)
         _echo_own_key(view["own_key"])
@@ -1471,17 +1482,16 @@ def groups_show(
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
         _echo_unsealed_succession(view)
-        typer.echo("Members (names are claimed by each member, not verified):")
+        typer.echo('Members (each chose its own name; "verified" means you compared codes):')
+        by_id = {str(m["identity"]): m for m in view["members"]}
         for m in view["members"]:
-            mark = "you" if m["self"] else ("verified" if m["verified"] else "not verified")
-            if m["trust"] == "auto":
-                mark = f"auto ({m['anchor']}), not verified"
-            typer.echo(
-                f"  {clean(m['display_name'] or '?')}  {m['role']}  "
-                f"{len(m['instances'])} instance(s)  {mark}  {m['fingerprint']}"
-            )
+            detail = f"{m['role']}  {len(m['instances'])} instance(s)"
+            for line in _member_lines("  ", _member_label(m), detail):
+                typer.echo(line)
+            typer.echo(f"    fingerprint  {m['fingerprint']}")
+            typer.echo(f"    identity     {m['identity']}")
             for i in m["instances"]:
-                _echo_instance(i)
+                _echo_instance(i, by_id)
         if any(i["new_since_verified"] for m in view["members"] for i in m["instances"]):
             for line in NEW_DEVICE:
                 typer.echo(line.replace("<group>", view["group_id"]))
@@ -1491,6 +1501,13 @@ def groups_show(
 
 
 def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
+    raw_name = a.get("display_name")
+    cleaned_name = (clean_name(raw_name) or "") if isinstance(raw_name, str) else ""
+    short = (
+        a.get("short_id")
+        or short_id_from_fingerprint(str(a.get("fingerprint") or ""))
+        or identity_short_id(str(a["identity"]))
+    )
     if a.get("kind") == "knock":
         # A knock has no group yet: approving creates one (SPEC 6.6.4).
         return {
@@ -1498,10 +1515,11 @@ def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
             "request_id": a["request_id"],
             "group_id": None,
             "group_name": None,
-            "display_name": a["display_name"],
+            "display_name": cleaned_name,
             "display_name_verified": a["display_name_verified"],
             "identity": a["identity"],
             "fingerprint": a["fingerprint"],
+            "short_id": short,
             "received_at": a["received_at"],
             "listing": a["listing"],
             "note": a["note"],
@@ -1516,10 +1534,11 @@ def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
         "request_id": a["request_id"],
         "group_id": a["group_id"],
         "group_name": info["name"],
-        "display_name": a["display_name"],
+        "display_name": cleaned_name,
         "display_name_verified": a["display_name_verified"],
         "identity": a["identity"],
         "fingerprint": a["fingerprint"],
+        "short_id": short,
         "received_at": a["received_at"],
         "identity_requests": int(a.get("identity_requests", 1)),
         "instance_id": a.get("instance_id"),
@@ -1550,10 +1569,8 @@ def _print_knock_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
         f"Knock {v['request_id']} on {clean(listing['name'])} ({clean(listing['directory'])})",
         as_json=as_json,
     )
-    _say(
-        f'  who          "{clean(v["display_name"])}" (a claimed name, not verified)',
-        as_json=as_json,
-    )
+    for line in _member_lines("  who          ", _member_label({**v, "verified": False})):
+        _say(line, as_json=as_json)
     if v["note"] is not None:
         _say(
             f'  note         "{clean(v["note"])}" (written by the knocker, not verified)',
@@ -1572,9 +1589,8 @@ def _print_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
         _print_knock_approval(v, as_json=as_json)
         return
     _say(f"Request {v['request_id']}", as_json=as_json)
-    _say(
-        f"  who          {clean(v['display_name'])} (a claimed name, not verified)", as_json=as_json
-    )
+    for line in _member_lines("  who          ", _member_label({**v, "verified": False})):
+        _say(line, as_json=as_json)
     if "warning" in v:
         _say(f"  WARNING      {clean(v['warning'])}", as_json=as_json)
     _say(f"  fingerprint  {v['fingerprint']}", as_json=as_json)
@@ -1607,13 +1623,30 @@ def approvals_default(
         approvals_list(config, as_json)
 
 
+def _held_sender(m: Mapping[str, Any]) -> tuple[str, bool]:
+    """The label of a held message's sender, and whether the device that sent
+    it is gone from the group, both as the daemon says: only it can tell that
+    device from another with the same instance id. Without its word the sender
+    isn't verified."""
+    known = {k: m.get(k) for k in ("short_id", "display_name")}
+    member = _unlisted(str(m.get("sender") or "")) | known
+    if m.get("direction") == "out":
+        return _label_as(member, "you"), False
+    gone = bool(m.get("device_gone") or m.get("reason") == "device_gone")
+    state = "device gone, not verified" if gone else _member_state({**m, "self": False})
+    return _label_as(member, f"your identity; {state}" if m.get("self") else state), gone
+
+
 def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
+    sender_label, gone = _held_sender(m)
     way = "from" if m["direction"] == "in" else "by your agent, to the group; sender"
     _say(
         f"Held message {clean(m['hold_id'])} ({clean(m['kind'])}, {m['size']} bytes)",
         as_json=as_json,
     )
-    _say(f"  {way}  {clean(m['sender'])}", as_json=as_json)
+    for line in _member_lines(f"  {way}  ", sender_label):
+        _say(line, as_json=as_json)
+    _say(f"  identity     {clean(m['sender'])}", as_json=as_json)
     _say(f"  group        {clean(m['group_id'])}", as_json=as_json)
     _say(f"  held         {_when(int(m['created_at']))}", as_json=as_json)
     _say(f"  expires      {_when(int(m['expires_at']))}", as_json=as_json)
@@ -1624,7 +1657,7 @@ def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
             "If you do nothing, it is dropped when it expires.",
             as_json=as_json,
         )
-    elif m.get("reason") == "device_gone":
+    elif gone:
         _say(
             "  why          the instance that sent it is gone from the group, so you can't "
             "compare codes with it any more. If you approve it, your agent gets it with the "
@@ -1932,6 +1965,7 @@ _ID_KEY_BYTES = 32
 _GROUP_ID_B64_LEN = len(b64(bytes(_GROUP_ID_BYTES)))
 _ID_B64_LEN = len(b64(bytes(_ID_KEY_BYTES)))
 _MIN_REVOKE_PREFIX_LEN = 8
+_MAX_MEMBER_COLUMNS = 100
 
 
 def _is_hex(text: str, length: int) -> bool:
@@ -1940,28 +1974,6 @@ def _is_hex(text: str, length: int) -> bool:
 
 def _is_b64url_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "-_")
-
-
-def looks_like_id(raw: str) -> bool:
-    """Whether `raw` has the form of an identity, fingerprint or short id:
-    NFKC, lower-case, keep letters and digits; `acv0…` or 16 or 32 hex digits,
-    an embedded `ac:v0:`, or 43 base64url characters without the prefix."""
-    nfkc = unicodedata.normalize("NFKC", raw)
-    lower = nfkc.lower()
-    if "ac:v0:" in lower:
-        return True
-    alnum = "".join(c for c in lower if c.isalnum())
-    if alnum.startswith("acv0"):
-        return True
-    if len(alnum) in (_SHORT_HEX_LEN, _FP_HEX_LEN) and all(c in _HEX_CHARS for c in alnum):
-        return True
-    start, end = 0, len(nfkc)
-    while start < end and not _is_b64url_char(nfkc[start]):
-        start += 1
-    while end > start and not _is_b64url_char(nfkc[end - 1]):
-        end -= 1
-    bare = nfkc[start:end]
-    return len(bare) == _ID_B64_LEN and all(_is_b64url_char(c) for c in bare)
 
 
 def _fingerprint_hex(member: Mapping[str, Any]) -> str:
@@ -1973,35 +1985,125 @@ def _fingerprint_hex(member: Mapping[str, Any]) -> str:
 
 
 def _short_id(member: Mapping[str, Any]) -> str:
-    fp = _fingerprint_hex(member)
-    if fp:
-        h = fp[:16]
-        return f"{h[:4]}-{h[4:8]}-{h[8:12]}-{h[12:16]}"
+    raw_short = member.get("short_id")
+    if isinstance(raw_short, str) and (found := short_id_from_fingerprint(raw_short)):
+        return found
+    raw_fp = member.get("fingerprint")
+    if isinstance(raw_fp, str) and (found := short_id_from_fingerprint(raw_fp)):
+        return found
+    raw_id = member.get("identity")
+    if isinstance(raw_id, str) and (found := identity_short_id(raw_id)):
+        return found
     return clean(member.get("fingerprint") or member.get("identity") or "?")
 
 
 def _quote_name(raw: Any) -> str:
-    text = clean(raw).replace('"', "'")
-    return f'"{text}"'
+    cleaned = clean_name(raw) if isinstance(raw, str) else None
+    return f'"{without_double_quotes(cleaned if cleaned is not None else clean(raw))}"'
 
 
 def _peer_name(member: Mapping[str, Any]) -> str:
-    if member.get("display_name") and clean(member["display_name"]):
-        return _quote_name(member["display_name"])
-    return clean(member["identity"])
-
-
-def _member_label(member: Mapping[str, Any]) -> str:
-    short = _short_id(member)
-    if member.get("display_name") and clean(member["display_name"]):
-        return f"{_quote_name(member['display_name'])} [{short}]"
-    return f"[{short}]"
+    raw_name = member.get("display_name")
+    if isinstance(raw_name, str) and clean_name(raw_name) is not None:
+        return _quote_name(raw_name)
+    return f"[{_short_id(member)}]"
 
 
 def _member_state(member: Mapping[str, Any]) -> str:
     if member.get("self"):
         return "you"
-    return "verified" if member.get("verified") else "not verified"
+    return sender_state(
+        bool(member.get("verified")),
+        member.get("new_since_verified"),
+        str(member.get("trust") or "unverified"),
+        member.get("anchor"),
+    )
+
+
+def _label_as(member: Mapping[str, Any], state: str | None) -> str:
+    """The member's label with `state`, or, with `None`, its name and short id
+    only: where the member's state now says nothing of what is shown."""
+    raw_name = member.get("display_name")
+    name = raw_name if isinstance(raw_name, str) else None
+    return adapter_member_label(name, _short_id(member), state)
+
+
+def _member_label(member: Mapping[str, Any]) -> str:
+    return _label_as(member, _member_state(member))
+
+
+def _unlisted(identity: str) -> dict[str, Any]:
+    """An identity that the group's list of members doesn't have."""
+    return {
+        "identity": identity,
+        "fingerprint": _identity_fp(identity),
+        "display_name": None,
+        "verified": False,
+    }
+
+
+def _columns(text: str) -> int:
+    """How many columns of a terminal `text` takes: two for a wide character
+    and none for a mark on the one before. An emoji that U+FE0F makes of a
+    narrow character counts as two."""
+    return sum(
+        1
+        if c == "\ufe0f"
+        else 0
+        if unicodedata.category(c) in ("Mn", "Me", "Cf")
+        else 2
+        if unicodedata.east_asian_width(c) in "WF"
+        else 1
+        for c in text
+    )
+
+
+def _fits(line: str) -> bool:
+    return _columns(line) <= _MAX_MEMBER_COLUMNS
+
+
+def _member_lines(lead: str, label: str, *details: str) -> list[str]:
+    """`lead`, a member's `label` and `details` on one line, or, if that is too
+    wide, on several: the details below the label, the label below the lead,
+    and its name above the rest of it."""
+    line = "  ".join([lead + label, *details])
+    if _fits(line):
+        return [line]
+    indent = lead[: len(lead) - len(lead.lstrip())]
+    lines: list[str] = []
+    if lead.strip() and not _fits(lead + label):
+        lines, lead = [lead.rstrip()], f"{indent}  "
+    name, quote, rest = label.partition('" [')
+    if quote and not _fits(lead + label):
+        lines += [f'{lead}{name}"', f"{lead}  [{rest}"]
+    else:
+        lines.append(lead + label)
+    below = f"{indent}  " + "  ".join(details)
+    if _fits(below):
+        return [*lines, below] if details else lines
+    return [*lines, *(f"{indent}  {d}" for d in details)]
+
+
+def _wrapped(text: str, *labels: str) -> str:
+    """`text`, broken where it gets too wide, never inside the quoted name of
+    one of the `labels` in it."""
+    if _fits(text):
+        return text
+    for label in labels:
+        # With its closing quote: one name can begin with another.
+        name, quote, _ = label.partition('" [')
+        name += quote[:1]
+        text = text.replace(name, name.replace(" ", "\0"))
+    indent = text[: len(text) - len(text.lstrip())]
+    first, *words = text.lstrip().split(" ")
+    lines = [indent + first]
+    for word in words:
+        longer = f"{lines[-1]} {word}"
+        if _fits(longer):
+            lines[-1] = longer
+        else:
+            lines.append(f"{indent}  {word}")
+    return "\n".join(lines).replace("\0", " ")
 
 
 def _id_hex(ref: str) -> str | None:
@@ -2033,7 +2135,7 @@ def _named_members(members: Sequence[Mapping[str, Any]], ref: str) -> list[dict[
 def _refuse_name(ref: str, members: Sequence[Mapping[str, Any]]) -> CliError:
     found = _named_members(members, ref)
     if found:
-        listed = ", ".join(f"{_member_label(m)} ({_member_state(m)})" for m in found)
+        listed = ", ".join(_member_label(m) for m in found)
         detail = f"members with that name: {listed}"
     else:
         detail = "no member of this group has that name"
@@ -2061,7 +2163,8 @@ def _pick_member(
         raise CliError("needs_member", msg, EXIT_USAGE)
     if not ref.strip():
         raise CliError("bad_args", "member cannot be empty", EXIT_USAGE)
-    if looks_like_id(ref):
+    is_id = looks_like_id(ref)
+    if is_id:
         found = _match_ids(members, ref)
     elif names:
         found = _named_members(members, ref)
@@ -2073,9 +2176,12 @@ def _pick_member(
         what = "another member of this group" if other_only else "a member of this group"
         raise CliError("not_found", f"{ref!r} is not {what}", EXIT_FAILED)
     shown = ", ".join(_member_label(m) for m in found)
-    msg = (
-        f"{ref!r} matches {len(found)} members ({shown}); use the short id, fingerprint or identity"
+    how = (
+        "use the fingerprint or identity: `agentconnect groups show <group>` prints both"
+        if is_id
+        else "use the short id, fingerprint or identity"
     )
+    msg = f"{ref!r} matches {len(found)} members ({shown}); {how}"
     raise CliError("ambiguous", msg, EXIT_USAGE)
 
 
@@ -2096,6 +2202,20 @@ def _resolve_member(  # noqa: PLR0913
     if other_only:
         members = [m for m in members if not m["self"]]
     return str(_pick_member(members, ref, other_only=other_only, names=names)["identity"])
+
+
+def _recipients(api: ApiClient, gid: str, refs: Sequence[str]) -> tuple[list[str], list[str]]:
+    """`--to` as the identities to send to, and the labels of those members.
+    The daemon takes any text as a recipient and triggers only an identity of
+    the group, so whoever isn't a member is refused here."""
+    if all(r == "*" for r in refs):
+        return list(refs), []
+    info = api.request("GET", f"/v0/groups/{gid}")
+    if info["status"] != "active":
+        return list(refs), []  # the daemon refuses the message
+    found = {r: _pick_member(info["members"], r) for r in refs if r != "*"}
+    to = [str(found[r]["identity"]) if r in found else r for r in refs]
+    return list(dict.fromkeys(to)), list(dict.fromkeys(map(_member_label, found.values())))
 
 
 def _start_run(
@@ -2209,8 +2329,9 @@ def verify(
         peer = _pick_member(others, member, other_only=True, names=True)
         name = _peer_name(peer)
         run = _start_run(api, gid, peer, instance, as_json)
+        who = _member_label(peer)
         _say(
-            f"Comparing short codes with {_member_label(peer)} in {clean(info['name'])}.",
+            _wrapped(f"Comparing short codes with {who} in {clean(info['name'])}.", who),
             as_json=as_json,
         )
         if peer.get("anchor") is not None:
@@ -2576,9 +2697,10 @@ def _running(seconds: int) -> str:
 
 
 def _pause_reporter(view: dict[str, Any], by: str) -> str:
-    """The member that reported a pause, or its identity if it isn't in the list."""
+    """The member that reported a pause, without a state: nobody knows any more
+    which of its devices did, or whether the member has left since."""
     member = next((m for m in view["members"] if m["identity"] == by), None)
-    return clean(by) if member is None else _member_label(member)
+    return _label_as(member or _unlisted(by), None)
 
 
 def _echo_paused(view: dict[str, Any]) -> None:
@@ -2601,12 +2723,11 @@ def _echo_paused(view: dict[str, Any]) -> None:
     else:
         detail = "other"
     if by == "self":
-        head = detail
+        typer.echo(f"Paused    {detail}{at}")
     else:
-        head = f"reported by {_pause_reporter(view, by)}" + (
-            "" if detail == "other" else f" ({detail})"
-        )
-    typer.echo(f"Paused    {head}{at}")
+        who = _pause_reporter(view, by)
+        why = "" if detail == "other" else f" ({detail})"
+        typer.echo(_wrapped(f"Paused    reported by {who}{why}{at}", who))
     if by == "self":
         typer.echo("  A new conversation whose turn count is within the limit still works.")
     elif any(not m["self"] and m["identity"] != by for m in view["members"]):
@@ -2913,21 +3034,40 @@ def removals(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> 
     with guard(as_json):
         api = connect(config, human=True)
         gid = resolve_group(api, group)
-        noted = api.request("GET", f"/v0/groups/{gid}/removals")["removals"]
+        noted = [
+            {
+                **r,
+                "short_id": r.get("short_id") or identity_short_id(str(r.get("identity") or "")),
+            }
+            for r in api.request("GET", f"/v0/groups/{gid}/removals")["removals"]
+        ]
         if as_json:
             emit_json({"group_id": gid, "removals": noted})
             return
         if not noted:
             typer.echo("No removal is noted.")
+            return
+        by_id: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(ApiClientError):
+            info = api.request("GET", f"/v0/groups/{gid}")
+            by_id = {str(m["identity"]): dict(m) for m in info.get("members", [])}
         for r in noted:
-            who = f"{clean(r['display_name'] or '?')} ({clean(r['identity'])})"
+            identity = str(r["identity"])
+            named = {
+                **(by_id.get(identity) or _unlisted(identity)),
+                "display_name": r.get("display_name"),
+            }
             if r["mailbox_id"] is None:
-                typer.echo(f"{who}  every device")
+                who, detail = _member_label(named), "every device"
             else:
-                typer.echo(
-                    f"{who}  device {clean(r['instance_id'] or '?')}, "
-                    f"mailbox {clean(r['mailbox_id'])}"
+                # The state is the member's, and may not be this device's.
+                who = _label_as(named, None)
+                detail = (
+                    f"device {clean(r['instance_id'] or '?')}, mailbox {clean(r['mailbox_id'])}"
                 )
+            for line in _member_lines("", who, detail):
+                typer.echo(line)
+            typer.echo(f"  identity  {identity}")
 
 
 @app.command(
@@ -2960,7 +3100,7 @@ def withdraw_removal(  # noqa: PLR0913, PLR0917
             identity = member.strip()
             who = clean(identity)
         _require_yes(as_json, yes, "take the removal back")
-        if not _confirm(f"Keep {who} in the group?", yes=yes, as_json=as_json):
+        if not _confirm(_wrapped(f"Keep {who} in the group?", who), yes=yes, as_json=as_json):
             raise CliError("declined", "the removal goes on", EXIT_REFUSED)
         body = {"identity": identity} | ({} if mailbox is None else {"mailbox_id": mailbox})
         out = api.request("POST", f"/v0/groups/{gid}/removals/withdraw", body)
@@ -3084,7 +3224,12 @@ def send(  # noqa: PLR0913, PLR0917
     group: str,
     text: str,
     to: Annotated[
-        list[str] | None, typer.Option("--to", help="Recipient identity (repeatable; default all).")
+        list[str] | None,
+        typer.Option(
+            "--to",
+            help="Recipient: identity, fingerprint or short id, or * for all (repeatable; "
+            "default all; a display name is refused).",
+        ),
     ] = None,
     instance: Annotated[
         str | None,
@@ -3125,7 +3270,8 @@ def send(  # noqa: PLR0913, PLR0917
             raise CliError("bad_args", "--context-id goes with --task-id", EXIT_USAGE)
         api = connect(config, human=as_human)
         gid = resolve_group(api, group)
-        message: dict[str, Any] = {"to": to or ["*"]}
+        recipients, named = _recipients(api, gid, to or ["*"])
+        message: dict[str, Any] = {"to": recipients}
         if task_id is None:
             message["text"] = text
         else:
@@ -3148,7 +3294,8 @@ def send(  # noqa: PLR0913, PLR0917
         if as_json:
             emit_json({"msg_id": sent["msg_id"], "group_id": gid, "hint": hint})
         else:
-            typer.echo(f"Sent {sent['msg_id']}.")
+            sent_to = f" to {', '.join(named)}" if named else ""
+            typer.echo(_wrapped(f"Sent {sent['msg_id']}{sent_to}.", *named))
             if hint is not None:
                 typer.echo(f"Note: {hint}")
 
@@ -3320,10 +3467,11 @@ def remove(  # noqa: PLR0913, PLR0917
         who = _member_label(chosen)
         if instance is None:
             question = "Remove every instance of this member?"
-            _say(f"Remove {who}", as_json=as_json)
+            _say(_wrapped(f"Remove {who}", who), as_json=as_json)
         else:
             question = f"Remove {len(instance)} instance(s) of this member?"
-            _say(f"Remove instance(s) {', '.join(instance)} of {who}", as_json=as_json)
+            named = ", ".join(instance)
+            _say(_wrapped(f"Remove instance(s) {named} of {who}", who), as_json=as_json)
         _say(f"from {clean(info['name'])}?", as_json=as_json)
         if not _confirm(question, yes=yes, as_json=as_json):
             raise CliError("declined", "not removed", EXIT_REFUSED)
@@ -3381,6 +3529,13 @@ def audit(
             )
 
 
+#: Above a transcript, whose entries name a sender and no device.
+TRANSCRIPT_NAMES = (
+    "Names are today's. The transcript doesn't record which device sent a message or",
+    "whether it was verified then.",
+)
+
+
 @app.command(
     cls=IdArgsCommand, help=f"Print a group's transcript (when it is on). {HUMAN_ONLY_HELP}"
 )
@@ -3399,14 +3554,23 @@ def transcript(
             return
         if not rows:
             typer.echo("No transcript entries. Turn it on with `agentconnect safety set`.")
+            return
+        by_id: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(ApiClientError):
+            info = api.request("GET", f"/v0/groups/{gid}")
+            by_id = {str(m["identity"]): dict(m) for m in info.get("members", [])}
+        for line in TRANSCRIPT_NAMES:
+            typer.echo(line)
         for r in rows:
             body = r["inner"].get("body") if isinstance(r["inner"], dict) else None
             parts = body.get("parts") if isinstance(body, dict) else None
             texts = [str(p["text"]) for p in parts or [] if isinstance(p, dict) and "text" in p]
             text = " ".join(texts) if texts else r["kind"]
-            typer.echo(
-                f"{r['seq']}  {_when(r['at'])}  {clean(r['direction']):<3} {clean(r['sender'])}"
-            )
+            sender = str(r["sender"])
+            who = _label_as(by_id.get(sender) or _unlisted(sender), None)
+            head = f"{r['seq']}  {_when(r['at'])}  {clean(r['direction']):<3} "
+            for line in _member_lines(head, who):
+                typer.echo(line)
             typer.echo(f"    {clean(text)[:MAX_PREVIEW]}")
 
 
@@ -4096,10 +4260,12 @@ def _connection_entry(
         or (str(member["fingerprint"]) if member is not None and _fingerprint_hex(member) else "")
         or str(conn.get("fingerprint") or "")
     )
-    entry: dict[str, Any] = {"identity": identity, "fingerprint": fp}
-    if member is not None and member.get("display_name"):
-        entry["display_name"] = member["display_name"]
-    return entry
+    # Who isn't in the group's list has the rule that connected them, no more.
+    known: Mapping[str, Any] = {"trust": "auto", "anchor": conn.get("anchor")}
+    if member is not None:
+        known = member
+    shown = ("display_name", "verified", "trust", "anchor")
+    return {"identity": identity, "fingerprint": fp} | {k: known.get(k) for k in shown}
 
 
 def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:
@@ -4280,7 +4446,7 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
         _require_yes(as_json, yes, "revoke a connection")
         _warn_revoke(all_instances=all_instances, abandon=abandon, as_json=as_json)
         question = (
-            f"End the connection with {who} in {group_label}?"
+            _wrapped(f"End the connection with {who} in {group_label}?", who, group_label)
             if who is not None
             else f"End this connection in {group_label}?"
         )
@@ -4345,6 +4511,38 @@ def _warn_revoke(*, all_instances: bool, abandon: bool, as_json: bool) -> None:
         )
 
 
+def _connection_view(c: Mapping[str, Any]) -> dict[str, Any]:
+    raw_name = c.get("display_name")
+    cleaned = (clean_name(raw_name) or "") if isinstance(raw_name, str) else ""
+    short = (
+        c.get("short_id")
+        or short_id_from_fingerprint(str(c.get("fingerprint") or ""))
+        or identity_short_id(str(c.get("identity") or ""))
+    )
+    return {**c, "short_id": short, "display_name": cleaned}
+
+
+def _connection_label(c: Mapping[str, Any]) -> str:
+    view = _connection_view(c)
+    if view["state"] not in ("auto", "verified"):
+        return _label_as(view, None)  # being ended: what it was isn't known
+    return _member_label({**view, "verified": view["state"] == "verified", "trust": "auto"})
+
+
+def _rule_and_basis(c: Mapping[str, Any]) -> str:
+    """The rule that made a connection and what it rested on, without what the
+    label before it says already: the anchor, while the rule still counts. The
+    rule for pins is named as its anchor is."""
+    rule, anchor, detail = (clean(c.get(k) or "") for k in ("rule", "anchor", "detail"))
+    if c["state"] == "auto":
+        detail = detail.removeprefix("owner domain ")
+        if rule == anchor:
+            return detail
+        return f"rule {rule} ({detail})" if detail else f"rule {rule}"
+    shown = f"rule {rule}" if anchor == rule and not detail else f"rule {rule} ({detail or anchor})"
+    return shown if c["state"] == "verified" else f"{c['state']}  {shown}"
+
+
 def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_json: bool) -> None:
     """Show the live connections ``introducer``'s introductions made, ask,
     and end exactly those (ADR-007 Decision 5)."""
@@ -4371,8 +4569,8 @@ def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_js
     noun = "connection" if len(live) == 1 else "connections"
     _say(f"{len(live)} {noun} that peer introduced:", as_json=as_json)
     for c in live:
-        name = clean(c["display_name"] or "?")
-        _say(f"  {name}  {c['fingerprint']}  group {c['group_id']}", as_json=as_json)
+        for line in _member_lines("  ", _connection_label(c), f"group {c['group_id']}"):
+            _say(line, as_json=as_json)
     if not _confirm("End them?", yes=yes, as_json=as_json):
         raise CliError("declined", "nothing changed", EXIT_REFUSED)
     body = {"introducer": introducer, "expect": [c["group_id"] for c in live]}
@@ -4390,21 +4588,20 @@ def _revoke_introduced(config: Path | None, introducer: str, *, yes: bool, as_js
 )
 def trust_connections(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     with guard(as_json):
-        out = connect(config, human=True).request("GET", "/v0/trust/connections")
+        raw = connect(config, human=True).request("GET", "/v0/trust/connections")
+        conns = [_connection_view(c) for c in raw["connections"]]
+        out = {**raw, "connections": conns}
         if as_json:
             emit_json(out)
             return
-        if not out["connections"]:
+        if not conns:
             typer.echo("No connections made by a rule.")
-        for c in out["connections"]:
+        for c in conns:
             ends = "no lifetime" if c["expires_at"] is None else f"ends {_when(c['expires_at'])}"
-            name = clean(c["display_name"] or "?")
-            typer.echo(
-                f"{name}  {c['fingerprint']}  {c['state']}  "
-                f"rule {clean(c['rule'])} ({clean(c.get('detail') or c['anchor'])})  "
-                f"since {_when(c['approved_at'])}, {ends}"
-            )
-            typer.echo(f"  group {c['group_id']}")
+            basis = [text for text in [_rule_and_basis(c)] if text]
+            for line in _member_lines("", _connection_label(c), *basis):
+                typer.echo(line)
+            typer.echo(f"  group {c['group_id']}  since {_when(c['approved_at'])}, {ends}")
 
 
 PINNED_RULE = "pinned"

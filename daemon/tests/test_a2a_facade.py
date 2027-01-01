@@ -48,7 +48,8 @@ from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
 from agentconnect.a2a_adapter import facade as facade_module
 from agentconnect.a2a_adapter import serve as serve_module
 from agentconnect.a2a_adapter.serve import LoopbackServer
-from agentconnect.adapter import Delivery, Event, GroupView, Sender
+from agentconnect.adapter import Delivery, Event, GroupView, Sender, identity_short_id
+from agentconnect.base64url import b64
 from agentconnect.isolation import PeerCred
 from agentconnect.runtime.errors import ApiError
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
@@ -202,6 +203,15 @@ async def test_task_events_and_a_closing_message(setup: Any) -> None:
     assert final.status.state == TaskState.TASK_STATE_COMPLETED
     assert final.status.message.parts[0].text == "done"
     assert final.metadata["sender"] == PEER
+
+
+async def test_an_event_says_who_answered(rng: random.Random) -> None:
+    sender = "ac:v0:" + b64(rng.randbytes(32))
+    event = Message()
+    facade_module.Facade.tag(event, reply("q", "a2a.message", {}, sender=sender), "")
+    short = identity_short_id(sender)
+    assert (event.metadata["sender"], event.metadata["short_id"]) == (sender, short)
+    assert event.metadata["sender_label"] == f'"peer" [{short}] (verified)'
 
 
 async def test_a_member_addressed_request_takes_only_that_members_reply(setup: Any) -> None:

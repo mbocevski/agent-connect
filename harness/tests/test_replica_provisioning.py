@@ -202,11 +202,15 @@ def jcs(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def take_the_id_of(victim: Node, data_dir: Path) -> str:
+def take_the_id_of(victim: Node, data_dir: Path, identity: bytes | None = None) -> str:
     """Give the node of ``data_dir``, before its first start, an instance of
     ``victim``'s identity with ``victim``'s instance id and a signing key of
-    its own, as anyone with a copy of the identity key can. Its device key."""
-    ik = FileKeystore(victim.data_dir / "keys").get("identity")
+    its own, as anyone with a copy of the identity key can. Its device key.
+    With the key ``identity``, an instance of that one: an id is unique only
+    within an identity."""
+    ik = identity or FileKeystore(victim.data_dir / "keys").get("identity")
+    if identity is not None:
+        FileKeystore(data_dir / "keys").put("identity", identity)
     assert ik is not None
     own = json.loads(ac.Identity.from_secret_bytes(ik).create_instance().to_secret_bytes())
     cert = json.loads(own["cert"]) | {"instance_id": victim.instance_id}

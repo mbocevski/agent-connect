@@ -417,6 +417,10 @@ pub fn make<M: Making + ?Sized>(
                     "new_since_verified".into(),
                     m.new_since_verified(&sender).map_or(Json::Null, Json::Bool),
                 ),
+                (
+                    "short_id".into(),
+                    s(&crate::names::identity_short_id(identity).unwrap_or_default()),
+                ),
             ]),
         ),
         ("to".into(), Json::Array(to)),

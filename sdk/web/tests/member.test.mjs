@@ -426,8 +426,8 @@ const INFO = {
   policy: { require_verified: true },
   trust_state: { self: "unverified", members: 2 },
   members: [
-    { identity: ME, fingerprint: "1234", role: "owner", self: true, verified: false, display_name: "Ada" },
-    { identity: "ac:v0:other", fingerprint: "5678", role: "new", self: false, verified: true, display_name: null },
+    { identity: ME, fingerprint: "1234", short_id: "1234-0000-0000-0000", role: "owner", self: true, verified: false, display_name: "Ada" },
+    { identity: "ac:v0:other", fingerprint: "5678", short_id: "5678-0000-0000-0000", role: "new", self: false, verified: true, display_name: null },
   ],
 };
 
@@ -454,6 +454,7 @@ test("groups say what others wrote under untrusted only", async () => {
   assert.deepEqual(info.people[1], {
     identity: "ac:v0:other",
     fingerprint: "5678",
+    shortId: "5678-0000-0000-0000",
     role: "member",
     self: false,
     verified: true,

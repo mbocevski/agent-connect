@@ -395,9 +395,10 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
                     }
                     let mut leaves = Vec::new();
                     for want in &wanted {
+                        // An id is unique only within its identity.
                         let found: Vec<u32> = members
                             .iter()
-                            .filter(|m| m.instance_id_hex() == *want)
+                            .filter(|m| m.identity == identity && m.instance_id_hex() == *want)
                             .map(|m| m.leaf_index)
                             .collect();
                         if found.is_empty() {

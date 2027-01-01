@@ -25,7 +25,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentconnect import log
-from agentconnect.adapter import new_since_verified
+from agentconnect.adapter import (
+    enrich_event_data,
+    identity_short_id,
+    new_since_verified,
+    safe_handle,
+    short_id_from_fingerprint,
+)
 from agentconnect.adapter import notice as adapter_notice
 from agentconnect.mcp.backend import ToolError
 from agentconnect.mcp.session import Session
@@ -216,23 +222,38 @@ def message_view(payload: dict[str, Any]) -> dict[str, Any]:
     body = _obj(payload, "a2a")
     text, data, task = _content(event, body)
     group, sender = _obj(payload, "group"), _obj(payload, "sender")
-    notice = str(payload.get("notice") or "") or adapter_notice(
-        str(sender.get("display_name") or sender.get("identity") or ""),
-        str(payload.get("scope") or ""),
+    identity = sender.get("identity")
+    identity_str = identity if isinstance(identity, str) else ""
+    raw_short = sender.get("short_id")
+    short_id = (
+        raw_short if isinstance(raw_short, str) and raw_short else identity_short_id(identity_str)
     )
+    display_name = sender.get("display_name")
+    verified = sender.get("verified") is True
     new = new_since_verified(sender)
+    trust, anchor = sender.get("trust", "unverified"), sender.get("anchor")
+    notice = str(payload.get("notice") or "") or adapter_notice(
+        display_name if isinstance(display_name, str) else None,
+        str(payload.get("scope") or ""),
+        short_id=short_id or safe_handle(identity_str),
+        verified=verified,
+        new_since_verified=new,
+        trust=str(trust),
+        anchor=anchor if isinstance(anchor, str) else None,
+    )
     view: dict[str, Any] = {
         "group": group.get("id"),
         "msg_id": payload.get("msg_id"),
         "kind": event,
         "sender": {
-            "identity": sender.get("identity"),
+            "identity": identity,
             "instance_id": sender.get("instance_id"),
-            "display_name": sender.get("display_name"),
-            "verified": sender.get("verified") is True,
-            "trust": sender.get("trust", "unverified"),
-            "anchor": sender.get("anchor"),
+            "display_name": display_name,
+            "verified": verified,
+            "trust": trust,
+            "anchor": anchor,
             "new_since_verified": new,
+            "short_id": short_id,
         },
         "addressed_to_me": payload.get("addressed_to_me") is True,
         "scope": payload.get("scope"),
@@ -310,6 +331,18 @@ async def _groups(b: Session, a: Args) -> dict[str, Any]:
     if a.get("group") is None:
         return untrusted(await b.groups())
     info = dict(await b.group_info(str(a["group"])))
+    if isinstance(info.get("members"), list):
+        info["members"] = [
+            {
+                **m,
+                "short_id": m.get("short_id")
+                or short_id_from_fingerprint(str(m.get("fingerprint") or ""))
+                or identity_short_id(str(m.get("identity") or "")),
+            }
+            if isinstance(m, dict)
+            else m
+            for m in info["members"]
+        ]
     return untrusted({**info, "short_code": "ask your human to run `agentconnect verify`"})
 
 
@@ -317,8 +350,15 @@ async def _leave(b: Session, a: Args) -> dict[str, Any]:
     return await b.leave(str(a["group"]))
 
 
+def _mcp_event_row(row: dict[str, Any]) -> dict[str, Any]:
+    data = enrich_event_data(row.get("data"))
+    if isinstance(data, dict) and isinstance(data.get("identity"), str) and "short_id" not in data:
+        data = {**data, "short_id": identity_short_id(data["identity"])}
+    return {**row, "data": data}
+
+
 async def _events(b: Session, a: Args) -> dict[str, Any]:
-    rows = (await b.events(int(a["after"]), a.get("group")))["events"]
+    rows = [_mcp_event_row(e) for e in (await b.events(int(a["after"]), a.get("group")))["events"]]
     after = max([int(e["seq"]) for e in rows], default=int(a["after"]))
     return untrusted({"events": rows, "next_after": after})
 

@@ -87,8 +87,9 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
     /// The human's list or view of held messages, `shown`, with
     /// `group_ended: true` on each of a group that this instance is no longer
     /// in, and `clock_unsure: true` on each that can't be approved for now
-    /// ([`held_times::unsure`]).
+    /// ([`held_times::unsure`]), and with who sent it ([`Self::with_senders`]).
     pub(super) fn marked(&self, shown: &mut [Json]) -> Result<(), Failure> {
+        self.with_senders(shown)?;
         for item in shown {
             let Json::Object(fields) = item else { continue };
             if let Some((_, Json::String(group))) = fields.iter().find(|(k, _)| k == "group_id")
@@ -106,6 +107,96 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
             }
         }
         Ok(())
+    }
+
+    /// The held messages `shown`, each with who sent it and in which state that
+    /// device is.
+    pub(super) fn with_senders(&self, shown: &mut [Json]) -> Result<(), Failure> {
+        for item in shown {
+            let Json::Object(fields) = item else { continue };
+            let from = self.sent_from(fields)?;
+            fields.extend(from);
+        }
+        Ok(())
+    }
+
+    /// Who sent the held item with these `fields`, as its delivery says it
+    /// ([`super::deliveries::known_sender`]), and whether the device that sent
+    /// it is gone from the group. The device goes by its mailbox too: whoever
+    /// holds the identity's key can choose the `instance` that an item names.
+    /// One whose mailbox isn't known, as of an item set aside, isn't verified.
+    /// Nothing for an item whose sender couldn't be read.
+    fn sent_from(&self, fields: &[(String, Json)]) -> Result<Vec<(String, Json)>, Failure> {
+        let text = |key: &str| text_of(fields.iter().find(|(k, _)| k == key).map(|(_, v)| v));
+        let (id, group, identity) = (text("hold_id"), text("group_id"), text("sender"));
+        if identity.is_empty() {
+            return Ok(Vec::new());
+        }
+        let me = self.t.node.me();
+        let active = HeldRoutes::group_active(self, group)?;
+        self.stored(|tx| {
+            let row = match table::held_status(tx, id)?.as_deref() {
+                Some("pending") => table::held(tx, id)?.and_then(|row| row.inbox_seq),
+                _ => None,
+            };
+            let row = match row.map_or(Ok(None), |seq| inbox::get(tx, seq)) {
+                // One damaged row hides no other held message.
+                Err(StorageError::Corrupt(_)) => None,
+                row => row?,
+            };
+            let (mailbox, delivery) = match row {
+                Some(row) => (Some(row.sender), row.delivery),
+                None => (None, None),
+            };
+            // An own send names no instance: it is this one's.
+            let own = text("direction") == "out";
+            let from = Instance {
+                identity: identity.to_owned(),
+                instance_id: if own {
+                    self.t.node.instance().cert().instance_id_hex()
+                } else {
+                    text("instance").to_owned()
+                },
+                mailbox_id: if own {
+                    self.t.node.mailbox()
+                } else {
+                    mailbox.clone().unwrap_or_default()
+                },
+            };
+            let known = super::deliveries::known_sender(tx, group, &from)?;
+            let verified = known.as_ref().is_some_and(|m| m.verified);
+            let new = known.as_ref().map_or(Some(false), |m| m.new_since_verified);
+            let name = match known {
+                Some(known) => known.display_name,
+                None => match delivery
+                    .as_ref()
+                    .and_then(|d| d.get("sender")?.get("display_name"))
+                {
+                    Some(Json::String(name)) => Some(name.clone()),
+                    _ => None,
+                },
+            };
+            let gone = held::is_gone(id)
+                || (active
+                    && !own
+                    && mailbox.is_some()
+                    && !store::admissions::load(tx, group)?.in_group(&from));
+            let (trust, anchor) = super::decide::trust_of(tx, group, identity, verified)?;
+            let name = name.as_deref().and_then(crate::names::clean);
+            let short_id = crate::names::identity_short_id(identity).unwrap_or_default();
+            Ok([
+                ("display_name", name.map_or(Json::Null, Json::String)),
+                ("short_id", Json::String(short_id)),
+                ("self", Json::Bool(identity == me)),
+                ("verified", Json::Bool(verified)),
+                ("trust", Json::String(trust)),
+                ("anchor", anchor.map_or(Json::Null, Json::String)),
+                ("new_since_verified", new.map_or(Json::Null, Json::Bool)),
+                ("device_gone", Json::Bool(gone)),
+            ]
+            .map(|(key, value)| (key.to_owned(), value))
+            .into())
+        })
     }
 }
 

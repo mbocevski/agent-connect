@@ -42,6 +42,7 @@ from .adapter import (
     OutboundSend,
     Sender,
     SendReceipt,
+    enrich_event_data,
 )
 from .runtime import ApiError
 
@@ -166,7 +167,7 @@ class NodeAdapter:
             Event(
                 type=str(raw["type"]),
                 group_id=None if raw.get("group_id") is None else str(raw["group_id"]),
-                data=dict(raw.get("data") or {}),
+                data=enrich_event_data(dict(raw.get("data") or {})),
                 event_id=str(raw.get("event_id", "")),
             ),
         )

@@ -6,7 +6,7 @@ One shape for both transports, so the SDK parses one thing. A message::
               "agent_card" | "control.<name>",
      "msg_id": ..., "group": {id, name, purpose, epoch, floor, floor_holder},
      "sender": {identity, instance_id, display_name, verified, trust, anchor,
-                new_since_verified},
+                new_since_verified, short_id},
      "to": [...], "addressed_to_me": bool, "scope": <group purpose>,
      "untrusted": true, "trust_state": {...},
      "origin": "agent" | "human", "hop": n, "reply_to": [...],
@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from agentconnect.adapter import Delivery, Event, GroupView
+from agentconnect.adapter import Delivery, Event, GroupView, enrich_event_data
 
 MESSAGE_EVENTS = {
     "a2a.message": "message",
@@ -91,6 +91,7 @@ def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
             "trust": sender.trust,
             "anchor": sender.anchor,
             "new_since_verified": sender.new_since_verified,
+            "short_id": sender.short_id,
         },
         "to": list(delivery.to),
         "addressed_to_me": delivery.addressed_to_me,
@@ -120,7 +121,7 @@ def event_payload(group: GroupView | None, event: Event) -> dict[str, Any]:
         "event_id": event.event_id,
         "group": group_json(group),
         "untrusted": True,
-        "data": event.data,
+        "data": enrich_event_data(event.data),
     }
 
 

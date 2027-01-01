@@ -1,6 +1,6 @@
 // A page that runs an AgentConnect member with the public package alone. All that
 // comes from other people is under `untrusted`, and gets into the page as text.
-import { AgentConnectError, openMember } from "@agentconnect/web";
+import { AgentConnectError, memberLabel, openMember } from "@agentconnect/web";
 
 // The page is served with `require-trusted-types-for 'script'`, so that no text can
 // become HTML or a script. This lets the package start its worker, from here only.
@@ -217,7 +217,7 @@ async function showGroups() {
   if (wanted) await showGroup(wanted);
 }
 
-const nameOf = ({ untrusted, fingerprint }) => `${untrusted.name ?? "(no name)"}, ${fingerprint}`;
+const nameOf = ({ untrusted, shortId }, state) => memberLabel(untrusted.name, shortId, state);
 
 let turn = 0;
 async function showGroup(id) {
@@ -259,7 +259,7 @@ async function showGroup(id) {
     group.people.map((one) => ({
       key: `${id} ${one.identity}`,
       about: () => [warned.has(`${id} ${one.identity}`)],
-      before: `${nameOf(one)} · ${one.role} · ${one.self ? "you" : one.verified ? "compared" : "nobody has compared codes"} `,
+      before: `${nameOf(one, one.self ? "you" : one.verified ? "verified" : "not verified")} · ${one.role} `,
       label: "Compare codes",
       does: one.self || !active ? null : () => compare({ group, one }),
     })),
@@ -280,15 +280,10 @@ function onMessage(message) {
 // nobody can choose, and whether the person has compared codes with that device.
 function showMessages() {
   const row = ({ sender, untrusted: { senderName, text }, kind, otherParts }) => {
-    const one = shown.people.find(({ identity }) => identity === sender.identity);
-    const from = `${senderName ?? "(no name)"}, ${one?.fingerprint ?? sender.identity}`;
-    const known = sender.verified
-      ? "compared"
-      : sender.newSinceVerified
-        ? "a new device of theirs, not compared"
-        : "nobody has compared codes";
+    const known = sender.verified ? "verified" : sender.newSinceVerified ? "new device, not verified" : "not verified";
+    const from = memberLabel(senderName, sender.shortId, known);
     const more = kind === "text" && !otherParts ? "" : " [Something came that this page can't show.]";
-    return [`${from} · ${known}: ${text ?? ""}${more}`];
+    return [`${from}: ${text ?? ""}${more}`];
   };
   items("messages", [...(messages.get(shown.id)?.values() ?? [])].map(row));
 }

@@ -6,6 +6,7 @@ use super::gone::{
     NONE, STAYS, device, end, events, number, verified_group, waits, waits_as, wake,
 };
 use super::*;
+use crate::admissions::Instance;
 use crate::store::{knockers, trust};
 
 /// [`verified_group`], as the store knows its policy.
@@ -508,4 +509,56 @@ async fn an_approval_from_before_doesnt_count_in_the_group_joined_again() {
     assert_eq!(state(&node, "m-1"), "held", "asked about once more");
     let waits = "SELECT count(*) FROM held WHERE status = 'pending' AND msg_id = 'm-1'";
     assert_eq!(number(&node, waits), 1);
+}
+
+/// A held message says of the device that sent it what its delivery will say.
+/// Another device of the member can have the same id, so the mailbox of the
+/// message's row decides.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_message_says_which_device_sent_it() {
+    let (_dir, node, group, _timer) = verified_group();
+    held(&node, &group, "m-1");
+    let id = format!("id-{STAYS}");
+    write(&node, "UPDATE held SET instance = ?", &[text(&id)]);
+    let from = |mailbox: &str| {
+        write(&node, "UPDATE inbox SET sender = ?", &[text(mailbox)]);
+        let item = listed(&node)[0].clone();
+        [
+            "display_name",
+            "verified",
+            "trust",
+            "new_since_verified",
+            "device_gone",
+        ]
+        .map(|key| item[key].clone())
+    };
+    let is = |said: serde_json::Value| -> [serde_json::Value; 5] {
+        said.as_array().unwrap().clone().try_into().unwrap()
+    };
+    let (yes, no) = (true, false);
+    let real = is(serde_json::json!(["Peer", yes, "verified", no, no]));
+    assert_eq!(from(STAYS), real);
+    let gone = is(serde_json::json!(["Peer", no, "unverified", null, yes]));
+    assert_eq!(from("mb-copy"), gone);
+    let copy = Instance {
+        mailbox_id: "mb-copy".into(),
+        ..device(PEER, STAYS)
+    };
+    crate::node::test_support::let_in(&node, &group, &copy, false);
+    let there = is(serde_json::json!(["Peer", no, "unverified", yes, no]));
+    assert_eq!(from("mb-copy"), there);
+
+    // Of somebody who is no member any more, the name that the message has.
+    write(
+        &node,
+        "DELETE FROM members WHERE identity = ?",
+        &[text(PEER)],
+    );
+    let named = "UPDATE inbox SET delivery = json_set(delivery, '$.sender.display_name', 'Old')";
+    write(&node, named, &[]);
+    assert_eq!(from("mb-other")[0], "Old");
+    // A row that can't be read hides no message, and nothing is claimed of it.
+    write(&node, "UPDATE inbox SET delivery = '{'", &[]);
+    let unknown = is(serde_json::json!([null, no, "unverified", no, no]));
+    assert_eq!(from(STAYS), unknown);
 }

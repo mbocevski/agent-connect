@@ -235,8 +235,9 @@ async fn who_is_missing_has_to_say_so() {
     let shown = w.looks();
     assert_eq!(shown["ways"], json!(["confirm", "ask_again", "leave"]));
     assert_eq!(named(&shown["changes"]["gone"]), [&cat]);
-    let open = json!([{"identity": cat, "display_name": null, "in_group": false,
-        "answered": false, "codes_count": false}]);
+    let cat_short = crate::names::identity_short_id(&cat).unwrap();
+    let open = json!([{"identity": cat, "short_id": cat_short, "display_name": null,
+        "in_group": false, "answered": false, "codes_count": false}]);
     assert_eq!(shown["to_account_for"], open);
     assert_eq!(w.confirms(&shown, &[]).unwrap_err(), "resync_unaccounted");
     assert_eq!(w.texts(SAID), Vec::<String>::new());
@@ -315,7 +316,8 @@ async fn somebody_new_confirms_nothing() {
         w.texts("SELECT json_array_length(value, '$.heard') FROM kv WHERE key LIKE 'unconfirmed/%'")
     };
     let new = dan.client.instance();
-    let new = json!([{"identity": new.identity(), "display_name": null,
+    let dan_short = crate::names::identity_short_id(new.identity()).unwrap();
+    let new = json!([{"identity": new.identity(), "short_id": dan_short, "display_name": null,
         "instance_id": new.cert().instance_id_hex()}]);
     assert_eq!(w.looks()["changes"]["joined"], new);
     let messages = [&mut dan, &mut w.ann, &mut w.cat].map(|from| beacon(from, &w.group));

@@ -133,7 +133,7 @@ fn event_json(e: Event) -> Json {
         ("seq".into(), Json::Number(e.seq.into())),
         ("group_id".into(), opt(e.group_id)),
         ("type".into(), Json::String(e.kind)),
-        ("data".into(), e.data),
+        ("data".into(), crate::names::enrich_event_data(&e.data)),
         ("at".into(), Json::Number(e.at.into())),
         ("event_id".into(), opt(e.event_id)),
     ])

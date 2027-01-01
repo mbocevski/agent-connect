@@ -11,6 +11,7 @@ import { PersonSide } from "./person.js";
 import type { GroupInfo, GroupSummary, Invite, OnGroups, OnMessage, OnPerson, SendOptions, Sent } from "./types.js";
 
 export { AgentConnectError } from "./errors.js";
+export { memberLabel } from "./texts.js";
 export type { CallCode, ErrorCode, Reason } from "./errors.js";
 export type * from "./types.js";
 

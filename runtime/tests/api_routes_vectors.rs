@@ -502,6 +502,16 @@ fn a_tiers_groups_view_is_as_written() {
 }
 
 #[test]
+fn the_approvals_and_held_routes_answer_as_written() {
+    check_written("runtime-api-routes-held.json");
+}
+
+#[test]
+fn the_trust_connections_routes_answer_as_written() {
+    check_written("runtime-api-routes-connections.json");
+}
+
+#[test]
 fn the_devices_routes_answer_as_written() {
     check_written("runtime-api-routes-sas-devices.json");
 }

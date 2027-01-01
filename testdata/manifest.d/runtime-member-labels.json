@@ -1,0 +1,5 @@
+{
+  "description": "Short member ids (first 16 hex digits of the fingerprint, xxxx-xxxx-xxxx-xxxx), quoted member labels with and without verified state, unnamed members ([short_id] (no name)), id-lookalike names and quote-breakout attempts (\"] [cd59-...] (verified), and SPEC 10.1 agent notices across Rust, Python and @agentconnect/web. Replayed and written by runtime/tests/names_vectors.rs (TESTING.md) and checked in daemon/tests/test_instance_mark.py and sdk/web/tests/messages.test.mjs.",
+  "suites": ["rust", "python"],
+  "written_by": "runtime/tests/names_vectors.rs"
+}

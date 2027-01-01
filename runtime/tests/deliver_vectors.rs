@@ -147,7 +147,9 @@ fn DEFAULTS(method: &str) -> Value {
 /// A delivery's text as recorded, from before its sender had
 /// `new_since_verified`.
 fn recorded(delivery: &Json) -> String {
-    pyjson::dumps(delivery).replacen(", \"new_since_verified\": false", "", 1)
+    pyjson::dumps(delivery)
+        .replacen(", \"new_since_verified\": false", "", 1)
+        .replacen(", \"short_id\": \"\"", "", 1)
 }
 
 impl Host for Fake<'_> {

@@ -11,12 +11,19 @@ from typing import Any
 
 import pytest
 
+from agentconnect import adapter
 from agentconnect.adapter import Delivery, GroupView
-from agentconnect.mcp.tools import BY_NAME, NEW_INSTANCE_NOTE, message_view
+from agentconnect.mcp.tools import BY_NAME, NEW_INSTANCE_NOTE, _mcp_event_row, message_view
 from agentconnect.payloads import message_payload
+from agentconnect_sdk import Message, parse_payload
 
 CASES: list[dict[str, Any]] = json.loads(
     (Path(__file__).resolve().parents[2] / "testdata" / "runtime-instance-mark.json").read_text(
+        encoding="utf-8"
+    )
+)["cases"]
+LABEL_CASES: list[dict[str, Any]] = json.loads(
+    (Path(__file__).resolve().parents[2] / "testdata" / "runtime-member-labels.json").read_text(
         encoding="utf-8"
     )
 )["cases"]
@@ -72,3 +79,70 @@ def test_a_mark_that_isnt_there_is_unknown(sent: dict[str, Any]) -> None:
         view = message_view(payload)
         assert view["sender"]["new_since_verified"] is mark
         assert "sender_note" not in view
+
+
+@pytest.mark.parametrize("case", LABEL_CASES, ids=lambda c: c["name"])
+def test_short_id_label_and_notice_match_shared_vectors(case: dict[str, Any]) -> None:
+    assert adapter.short_id_from_fingerprint(case["fingerprint"]) == case["short_id"]
+    assert adapter.identity_short_id(case["identity"]) == case["short_id"]
+    assert (
+        adapter.member_label(case["display_name"], case["short_id"], case["state"]) == case["label"]
+    )
+    assert adapter.member_label(case["display_name"], case["short_id"]) == case["label_no_state"]
+
+    payload = _payload(
+        {
+            "identity": case["identity"],
+            "instance_id": "00000000000000aa",
+            "display_name": case["display_name"],
+            "verified": case["verified"],
+            "trust": case.get("trust", "verified" if case["verified"] else "unverified"),
+            "anchor": case.get("anchor"),
+            "new_since_verified": case["new_since_verified"],
+        }
+    )
+    # Use the vector's scope.
+    delivery = Delivery.from_json(
+        {
+            "group_id": "g1",
+            "msg_id": "m1",
+            "kind": "a2a.message",
+            "body": {"parts": [{"text": "hi"}]},
+            "sender": payload["sender"],
+            "to": ["*"],
+            "addressed_to_me": True,
+            "scope": case["scope"],
+            "trust_state": {"self": "unverified", "verified_members": 0, "members": 2},
+            "origin": "agent",
+            "hop": 0,
+            "inner": {},
+        }
+    )
+    shaped = message_payload(GroupView("g1", "Ops", case["scope"], 3, "free"), delivery)
+    assert shaped["sender"]["short_id"] == case["short_id"]
+    assert shaped["notice"] == case["notice"]
+
+    mcp_msg = message_view({**shaped, "notice": ""})
+    assert mcp_msg["sender"]["short_id"] == case["short_id"]
+    assert mcp_msg["notice"] == case["notice"]
+
+    sdk_msg = parse_payload({**shaped, "notice": ""})
+    assert isinstance(sdk_msg, Message)
+    assert sdk_msg.sender.short_id == case["short_id"]
+    assert sdk_msg.notice_text == case["notice"]
+    if not case["name"].startswith("self_"):
+        assert sdk_msg.sender.label == case["label"]
+        assert delivery.sender.label == case["label"]
+
+
+def test_python_clean_name_matches_runtime_names_vectors() -> None:
+    path = Path(__file__).resolve().parents[2] / "testdata" / "runtime-names.json"
+    for case in json.loads(path.read_text(encoding="utf-8"))["cases"]:
+        assert adapter.clean_name(case["raw"]) == case["cleaned"], case["name"]
+        assert adapter.looks_like_id(case["raw"]) is case["looks_like_id"], case["name"]
+
+    sample = LABEL_CASES[0]
+    ev = _mcp_event_row(
+        {"seq": 1, "type": "member_joined", "data": {"identity": sample["identity"]}}
+    )
+    assert ev["data"]["short_id"] == sample["short_id"]

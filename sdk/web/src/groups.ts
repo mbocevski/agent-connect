@@ -45,6 +45,7 @@ function info(said: Body<"GET /v0/groups/{gid}">): GroupInfo {
     people: said.members.map((one) => ({
       identity: one.identity,
       fingerprint: one.fingerprint,
+      shortId: one.short_id ?? "",
       role: oneOf<Role>(one.role, ["owner", "admin", "member"]) ?? "member",
       self: one.self,
       verified: one.verified,

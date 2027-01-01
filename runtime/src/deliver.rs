@@ -521,6 +521,7 @@ struct Stored {
     trust: String,
     anchor: Option<String>,
     new_since_verified: Option<bool>,
+    short_id: String,
     to: Vec<Json>,
     addressed_to_me: bool,
     scope: String,
@@ -545,6 +546,7 @@ crate::redact::redacting_debug!(Stored {
         trust,
         anchor,
         new_since_verified,
+        short_id,
         to,
         addressed_to_me,
         scope,
@@ -582,18 +584,24 @@ impl Stored {
             _ => return Err(malformed("hop")),
         };
         let trust_state = Json::Object(object(d.get("trust_state"), "trust_state")?);
+        let identity = string(sender.get("identity"), "sender.identity")?;
+        let short_id = match sender.get("short_id") {
+            Some(Json::String(s)) if !s.is_empty() => s.clone(),
+            _ => crate::names::identity_short_id(&identity).unwrap_or_default(),
+        };
         Ok(Self {
             group_id: string(d.get("group_id"), "group_id")?,
             msg_id: string(d.get("msg_id"), "msg_id")?,
             kind: string(d.get("kind"), "kind")?,
             body: object(d.get("body"), "body")?,
-            identity: string(sender.get("identity"), "sender.identity")?,
+            identity,
             instance_id: string(sender.get("instance_id"), "sender.instance_id")?,
             display_name: opt_string(sender.get("display_name"), "sender.display_name")?,
             verified,
             trust,
             anchor: opt_string(sender.get("anchor"), "sender.anchor")?,
             new_since_verified,
+            short_id,
             to,
             addressed_to_me: boolean(d.get("addressed_to_me"), None, "addressed_to_me")?,
             scope: string(d.get("scope"), "scope")?,
@@ -628,6 +636,7 @@ impl Stored {
                         "new_since_verified".into(),
                         self.new_since_verified.map_or(Json::Null, Json::Bool),
                     ),
+                    ("short_id".into(), s(&self.short_id)),
                 ]),
             ),
             ("to".into(), Json::Array(self.to.clone())),
@@ -1247,6 +1256,7 @@ mod debug_tests {
             trust: "unverified".into(),
             anchor: None,
             new_since_verified: Some(false),
+            short_id: String::new(),
             to: vec![],
             addressed_to_me: true,
             scope: "group".into(),

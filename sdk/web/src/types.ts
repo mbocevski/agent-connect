@@ -42,6 +42,8 @@ export interface GroupMember {
   readonly identity: string;
   /** The identity in the short form that people read out. */
   readonly fingerprint: string;
+  /** First 16 hex digits of the fingerprint, `cd59-3c15-df4c-cccc`. */
+  readonly shortId: string;
   readonly role: Role;
   readonly self: boolean;
   /** The person compared codes with every device that this member has now. */
@@ -106,6 +108,8 @@ interface AnyMessage {
 
 export interface MessageSender {
   readonly identity: string;
+  /** First 16 hex digits of the fingerprint, `cd59-3c15-df4c-cccc`. */
+  readonly shortId: string;
   /** This very device is one the person compared codes with. */
   readonly verified: boolean;
   /** The device joined after the codes were compared. */
