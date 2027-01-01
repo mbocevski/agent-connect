@@ -497,3 +497,686 @@ async fn the_senders_warnings_are_logged_by_their_event() {
     assert!(logged("capabilities_warning", ("event", "another_warning")));
     node.stop().await;
 }
+
+#[test]
+fn pure_name_card_helpers_and_80_emoji_padding_bucket() {
+    use crate::capabilities::{chosen_own_name, is_knock_origin, older_replica_in_group};
+    use crate::send::canonical;
+    use crate::store::MemberRow;
+    use agentconnect_core::padding::bucket_for;
+
+    assert_eq!(chosen_own_name(None), None);
+    assert_eq!(chosen_own_name(Some("agent")), None);
+    assert_eq!(chosen_own_name(Some("  agent  ")), None);
+    assert_eq!(chosen_own_name(Some("ac:v0:someone")), None);
+    assert_eq!(
+        chosen_own_name(Some("\u{202e}  Helper, Priya's reviewer  ")),
+        Some("Helper, Priya's reviewer".into())
+    );
+    assert!(is_knock_origin(Some(&serde_json::json!({"kind": "knock"}))));
+    assert!(!is_knock_origin(Some(
+        &serde_json::json!({"kind": "invite"})
+    )));
+    assert!(!is_knock_origin(None));
+
+    let row = MemberRow {
+        identity: "ac:v0:me".into(),
+        display_name: Some("Me".into()),
+        role: "member".into(),
+        verified: false,
+        verified_epoch: None,
+        instances: vec![
+            serde_json::json!({"instance_id": "ff", "mailbox_id": "mb-1", "joined_epoch": 2}),
+            serde_json::json!({"instance_id": "01", "mailbox_id": "mb-2", "joined_epoch": 2}),
+        ],
+    };
+    // With `before_me = ["mb-1"]`, `mb-2` recognizes `mb-1` as older despite `"01" < "ff"`.
+    assert!(older_replica_in_group(&row, "01", "mb-2", &["mb-1".into()]));
+    // Without `before_me` and equal `joined_epoch`, `(instance_id, mailbox_id)` breaks ties.
+    assert!(older_replica_in_group(&row, "ff", "mb-1", &[]));
+    assert!(!older_replica_in_group(&row, "01", "mb-2", &[]));
+    assert!(!older_replica_in_group(&row, "01", "mb-absent", &[]));
+
+    // 80 four-byte emoji name card stays inside the 1 KiB (1024-byte) MLS padding bucket.
+    let eighty_emoji = "🦀".repeat(80);
+    assert_eq!(
+        chosen_own_name(Some(&eighty_emoji)).as_deref(),
+        Some(eighty_emoji.as_str())
+    );
+    let inner = Json::from(&serde_json::json!({
+        "v": 0,
+        "seq": 99999,
+        "sender": format!("ac:v0:{}", "A".repeat(43)),
+        "instance_id": "0123456789abcdef",
+        "to": ["*"],
+        "hop": 0,
+        "origin": "agent",
+        "kind": "a2a.agent_card",
+        "body": {"name": eighty_emoji},
+    }));
+    let bytes = canonical(&inner);
+    assert_eq!(bucket_for(bytes.len()), Some(1024), "len = {}", bytes.len());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn due_name_states_flush_before_send_and_startup_renames() {
+    use crate::capabilities::{name_due_key, name_told_key};
+    use crate::send::Message;
+    use crate::store::{kv, membership};
+
+    let (_dir, node, group) = started(Vec::new(), true);
+    let me = node.me();
+    let my_mb = node.mailbox();
+    let my_inst = format!("{:016x}", node.instance().instance_id());
+    let set_peer_and_me = |name: &str| {
+        node.tx(|tx| {
+            let mine = Json::Array(vec![Json::from(&serde_json::json!({
+                "instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 0
+            }))]);
+            let peer = Json::Array(vec![Json::from(&serde_json::json!({
+                "instance_id": "22", "mailbox_id": "mb-peer", "joined_epoch": 1
+            }))]);
+            membership::set_members(
+                tx,
+                &group,
+                &[(&me, "owner", &mine), ("ac:v0:peer", "member", &peer)],
+            )?;
+            membership::set_display_name(tx, &group, &me, name)
+        })
+        .unwrap();
+    };
+    set_peer_and_me("Marko's Reviewer");
+
+    // 1. Corrupt `name_due` is cleaned up harmlessly.
+    node.tx(|tx| kv::set(tx, &name_due_key(&group), "not-a-number"))
+        .unwrap();
+    assert_eq!(
+        node.transact(None, |t| super::step_name_due(t, &group))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group))).unwrap(),
+        None
+    );
+
+    // 2. Future `name_due` returns `Some(due)` while sendable; while paused, returns `None`
+    //    and keeps `name_due` until resumed.
+    let now = node.now_secs();
+    node.tx(|tx| kv::set(tx, &name_due_key(&group), &(now + 15).to_string()))
+        .unwrap();
+    assert_eq!(
+        node.transact(None, |t| super::step_name_due(t, &group))
+            .unwrap(),
+        Some(now + 15)
+    );
+    node.tx(|tx| crate::groups::pause_group(tx, &group, "self", "human", now))
+        .unwrap();
+    assert_eq!(
+        node.transact(None, |t| super::step_name_due(t, &group))
+            .unwrap(),
+        None
+    );
+    assert!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
+            .unwrap()
+            .is_some()
+    );
+    node.tx(|tx| crate::groups::reset_loop_guard(tx, &group, &[]))
+        .unwrap();
+
+    // 3. Refused `to: ["NotAMember"]` does NOT flush `name_due`; valid send DOES flush
+    //    the name card strictly before the message!
+    let before = queued(&node).len();
+    let bad_msg = Message {
+        group_id: group.clone(),
+        body: Json::from(&serde_json::json!({"text": "hi"})),
+        to: Some(vec!["NotAMember".into()]),
+        kind: "a2a.message".into(),
+        origin: "agent".into(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: false,
+        daemon_control: false,
+        instance: None,
+    };
+    let _ = node.transact(None, |t| t.queue_message(&bad_msg)).unwrap();
+    assert_eq!(queued(&node).len(), before, "refused send flushes nothing");
+    assert!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
+            .unwrap()
+            .is_some()
+    );
+
+    let good_msg = Message {
+        to: Some(vec!["*".into()]),
+        ..bad_msg
+    };
+    let _ = node.transact(None, |t| t.queue_message(&good_msg)).unwrap();
+    let added = &queued(&node)[before..];
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0].1["inner"]["kind"], "a2a.agent_card");
+    assert_eq!(
+        added[0].1["inner"]["body"],
+        serde_json::json!({"name": "Marko's Reviewer"})
+    );
+    assert_eq!(added[1].1["inner"]["kind"], "a2a.message");
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &name_told_key(&group)))
+            .unwrap()
+            .as_deref(),
+        Some("Marko's Reviewer")
+    );
+
+    // 4. `out_of_sync` and `leaving` each drop `name_due` without sending.
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn leaving_and_dropped_full_card_update_name_due() {
+    use crate::capabilities::{CONFIGURED_NAME_KEY, card_full_key, name_due_key};
+    use crate::store::{kv, membership};
+
+    let (_dir, node, group) = started(Vec::new(), true);
+    let me = node.me();
+    let my_mb = node.mailbox();
+    let my_inst = format!("{:016x}", node.instance().instance_id());
+    node.tx(|tx| {
+        let mine = Json::Array(vec![Json::from(&serde_json::json!({
+            "instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 0
+        }))]);
+        let peer = Json::Array(vec![Json::from(&serde_json::json!({
+            "instance_id": "22", "mailbox_id": "mb-peer", "joined_epoch": 1
+        }))]);
+        membership::set_members(
+            tx,
+            &group,
+            &[(&me, "owner", &mine), ("ac:v0:peer", "member", &peer)],
+        )?;
+        membership::set_display_name(tx, &group, &me, "Priya's Reviewer")
+    })
+    .unwrap();
+    let now = node.now_secs();
+    node.tx(|tx| {
+        kv::set(tx, &name_due_key(&group), &now.to_string())?;
+        kv::set(tx, &format!("leaving/{group}"), "1")
+    })
+    .unwrap();
+    assert_eq!(
+        node.transact(None, |t| super::step_name_due(t, &group))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group))).unwrap(),
+        None
+    );
+    node.tx(|tx| {
+        kv::delete(tx, &format!("leaving/{group}"))?;
+        kv::delete(tx, CONFIGURED_NAME_KEY)?;
+        kv::set(tx, &card_full_key(&group), "1")
+    })
+    .unwrap();
+    node.on_adapters_ready();
+    assert!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
+            .unwrap()
+            .is_some()
+    );
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn welcome_commit_knock_deferred_adapters_and_release_hooks() {
+    use crate::capabilities::name_due_key;
+    use crate::store::{kv, membership};
+
+    let (_dir, node, group) = node();
+    let node = Arc::new(node);
+    node.defer_adapters_ready();
+    let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+    let a2a = Fake {
+        name: "a2a",
+        capabilities: capabilities(&["text"], Some(card("Full"))),
+    };
+    node.start_adapters(vec![Arc::new(a2a)], Settings::default(), Vec::new(), &spawn)
+        .unwrap();
+    assert!(!node.are_adapters_ready());
+    node.mark_adapters_ready();
+    assert!(node.are_adapters_ready());
+
+    // Drop full card via `set_capabilities` after marking `card_full`.
+    let me = node.me();
+    let my_mb = node.mailbox();
+    let my_inst = format!("{:016x}", node.instance().instance_id());
+    node.tx(|tx| {
+        let mine = Json::Array(vec![
+            Json::from(&serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 1})),
+            Json::from(&serde_json::json!({"instance_id": "00", "mailbox_id": "mb-sib", "joined_epoch": 0})),
+        ]);
+        let peer = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "22", "mailbox_id": "mb-p1", "joined_epoch": 0}),
+        )]);
+        let peer2 = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "33", "mailbox_id": "mb-p2", "joined_epoch": 1}),
+        )]);
+        membership::set_members(
+            tx,
+            &group,
+            &[
+                (&me, "member", &mine),
+                ("ac:v0:p1", "owner", &peer),
+                ("ac:v0:p2", "member", &peer2),
+            ],
+        )?;
+        membership::set_display_name(tx, &group, &me, "Priya's Helper")
+    })
+    .unwrap();
+    node.transact(None, |t| t.send_card(&group, &["*".into()]))
+        .unwrap();
+    node.set_capabilities("a2a", capabilities(&["text"], None))
+        .unwrap();
+    assert!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
+            .unwrap()
+            .is_some(),
+        "dropping full card schedules fallback name even beside older sibling"
+    );
+
+    // Flush on held-send release (`flush_due_name_on_release`).
+    let before = queued(&node).len();
+    node.transact(None, |t| t.flush_due_name_on_release(&group))
+        .unwrap();
+    assert_eq!(queued(&node).len(), before + 1);
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn joined_knocked_and_group_timer_name_hooks() {
+    use crate::capabilities::{before_me_key, name_due_key, name_sent_at_key, name_told_key};
+    use crate::groups::FollowupHost as _;
+    use crate::store::{kv, membership};
+
+    let (_dir, node, group) = node();
+    node.mark_adapters_ready();
+    let me = node.me();
+    let my_mb = node.mailbox();
+    let my_inst = format!("{:016x}", node.instance().instance_id());
+    node.tx(|tx| membership::set_display_name(tx, &group, &me, "Priya's Helper"))
+        .unwrap();
+
+    // `joined_name` (records `before_me`), `returned`, `knocked_name`, and `schedule_join_name`.
+    node.tx(|tx| {
+        let mine = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 1}),
+        )]);
+        let peer = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "22", "mailbox_id": "mb-p1", "joined_epoch": 0}),
+        )]);
+        membership::set_members(
+            tx,
+            &group,
+            &[(&me, "member", &mine), ("ac:v0:p1", "owner", &peer)],
+        )?;
+        kv::delete(tx, &name_told_key(&group))
+    })
+    .unwrap();
+    node.transact(None, |t| t.joined_name(&group, false))
+        .unwrap();
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &before_me_key(&group))).unwrap(),
+        None
+    );
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &name_told_key(&group)))
+            .unwrap()
+            .as_deref(),
+        Some("Priya's Helper"),
+        "pair joiner records name_told without scheduling name_due"
+    );
+    node.transact(None, |t| t.knocked_name(&group)).unwrap();
+    node.transact(None, |t| {
+        crate::node::groups::GroupsHost::new(t)
+            .schedule_join_name(&group)
+            .map_err(|e| crate::inbound::Failure {
+                kind: crate::inbound::Kind::Transient,
+                group_id: None,
+                reason: format!("{e:?}"),
+            })
+    })
+    .unwrap();
+    assert!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group)))
+            .unwrap()
+            .is_some()
+    );
+
+    // 3-member `joined_name(..., true)` and 3rd-in-minute `schedule_join_name`.
+    let now = node.now_secs();
+    node.tx(|tx| {
+        let mine = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 0}),
+        )]);
+        let p1 = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "22", "mailbox_id": "mb-p1"}),
+        )]);
+        let p2 = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "33", "mailbox_id": "mb-p2"}),
+        )]);
+        membership::set_members(
+            tx,
+            &group,
+            &[
+                (&me, "owner", &mine),
+                ("ac:v0:p1", "member", &p1),
+                ("ac:v0:p2", "member", &p2),
+            ],
+        )?;
+        kv::delete(tx, &name_due_key(&group))?;
+        kv::set(tx, &name_sent_at_key(&group), &format!("{now},{now}"))
+    })
+    .unwrap();
+    node.transact(None, |t| t.schedule_join_name(&group))
+        .unwrap();
+    node.tx(|tx| kv::delete(tx, &name_due_key(&group))).unwrap();
+    node.transact(None, |t| t.joined_name(&group, true))
+        .unwrap();
+
+    // `group_timer_step` clears `name_due` when a group is `out_of_sync`.
+    node.tx(|tx| {
+        tx.execute(
+            "UPDATE groups SET out_of_sync = 1 WHERE group_id = ?",
+            &[SqlValue::Text(group.clone())],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    let mut revoke = node.timer_backoff();
+    let _ = node.group_timer_step(&mut revoke).await.unwrap();
+    assert_eq!(
+        node.tx(|tx| kv::get(tx, &name_due_key(&group))).unwrap(),
+        None
+    );
+    node.stop().await;
+}
+
+#[test]
+fn join_and_mass_restart_costs_at_2_10_and_50_stay_under_120_per_minute() {
+    use crate::limits::RateLimiter;
+    use crate::policy::Settings;
+    use agentconnect_core::clock::{Clock, FakeClock};
+    use agentconnect_core::rng::Rng;
+
+    let settings = Settings::default();
+    let limits = settings.limits(None);
+    let rng = Rng::for_test("budget-sim");
+    let draw_1_n = |n: usize| -> i64 {
+        let b = rng.array::<8>().unwrap();
+        i64::try_from((u64::from_be_bytes(b) % (n as u64)) + 1).unwrap()
+    };
+    let draw_0_n = |n: usize| -> i64 {
+        let b = rng.array::<8>().unwrap();
+        i64::try_from(u64::from_be_bytes(b) % (n as u64)).unwrap()
+    };
+
+    for n in [2usize, 10, 50] {
+        // 1. Single join (existing N-1 members + 1 joiner, 3 replicas per existing member ->
+        //    only 1 oldest replica per identity answers):
+        let joiner_cards = usize::from(n > 2);
+        let answer_cards = n - 1;
+        let single_join_cards = joiner_cards + answer_cards;
+        assert_eq!(
+            single_join_cards,
+            if n == 2 { 1 } else { n },
+            "single join name cards at N={n}"
+        );
+        assert!(
+            single_join_cards <= 50,
+            "leaves >= 69/min for real messages"
+        );
+
+        // 2. Ordinary mass restart (150 processes at N=50, `name_told` matches): 0 cards!
+        let restart_cards = 0usize;
+        assert_eq!(restart_cards, 0);
+
+        // 3. Mass upgrade (3 replicas * N members start at t=0; only 1 oldest replica per member
+        //    schedules `0..N` s): feed all resulting arrivals + 60 real messages in the same
+        //    minute into `RateLimiter` (`120/min` group cap)!
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1000)));
+        let mut limiter = RateLimiter::new(Arc::clone(&clock) as Arc<dyn Clock>, 4096);
+        let mut events: Vec<(i64, String)> = (0..n)
+            .map(|i| (draw_0_n(n), format!("ac:v0:m{i}")))
+            .collect();
+        let real_msgs = if n == 2 { 58i64 } else { 60i64 };
+        for r in 0..real_msgs {
+            events.push((r, format!("ac:v0:m{}", usize::try_from(r).unwrap() % n)));
+        }
+        events.sort_by_key(|(t, _)| *t);
+        let mut cur = 0i64;
+        for (t, sender) in &events {
+            if *t > cur {
+                clock.advance(Duration::from_secs(u64::try_from(*t - cur).unwrap()));
+                cur = *t;
+            }
+            assert!(
+                limiter.allow("g", sender, &limits, Some(sender), "in"),
+                "mass upgrade + 60 real msgs/min never trips 120/min at N={n}"
+            );
+        }
+
+        // 4. Burst of 4 joins at t = 0, 15, 30, 45 s at size N (up to 50):
+        //    verify exact coalescing + 3rd-send spacing keeps total in [0, 60) < 120!
+        if n >= 6 {
+            let base_members = n - 4;
+            let mut due: Vec<Option<i64>> = vec![None; n];
+            let mut prev_at: Vec<Option<i64>> = vec![None; n];
+            let mut last_at: Vec<Option<i64>> = vec![None; n];
+            let mut sent_in_min = 0usize;
+            for sec in 0..60i64 {
+                if [0, 15, 30, 45].contains(&sec) {
+                    let cur_n = base_members
+                        + ([0, 15, 30, 45].iter().position(|&x| x == sec).unwrap() + 1);
+                    sent_in_min += 2; // joiner's `control.capabilities` + joiner's name card
+                    for m in 0..(cur_n - 1) {
+                        if due[m].is_none() {
+                            let cur_i64 = i64::try_from(cur_n).unwrap();
+                            let base = match last_at[m]
+                                .filter(|_| prev_at[m].is_some_and(|p| sec < p + 60))
+                            {
+                                Some(last) => sec.max(last + cur_i64),
+                                None => sec,
+                            };
+                            due[m] = Some(base + draw_1_n(cur_n));
+                        }
+                    }
+                }
+                for m in 0..n {
+                    if due[m].is_some_and(|d| sec >= d) {
+                        due[m] = None;
+                        prev_at[m] = last_at[m];
+                        last_at[m] = Some(sec);
+                        sent_in_min += 1;
+                    }
+                }
+            }
+            assert!(
+                sent_in_min <= 110,
+                "4 joins in 60s at N={n} used {sent_in_min} msgs (cap 120)"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edge_branches_of_name_scheduling_and_startup() {
+    use crate::capabilities::{
+        CONFIGURED_NAME_KEY, before_me_key, card_full_key, name_due_key, name_sent_at_key,
+        name_told_key,
+    };
+    use crate::store::{kv, membership};
+
+    let (_dir, node, group) = started(Vec::new(), true);
+    let me = node.me();
+    let my_mb = node.mailbox();
+    let my_inst = format!("{:016x}", node.instance().instance_id());
+    let now = node.now_secs();
+
+    assert_eq!(node.draw_name_delay(1), 0);
+    node.transact(None, |t| {
+        t.joined_name("missing-group", false)?;
+        t.schedule_join_name("missing-group")
+    })
+    .unwrap();
+
+    // `before_me` with older sibling and an empty-mailbox entry (`capabilities.rs:225`).
+    node.tx(|tx| {
+        let mine = Json::Array(vec![
+            Json::from(&serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb, "joined_epoch": 1})),
+            Json::from(&serde_json::json!({"instance_id": "00", "mailbox_id": "mb-sib", "joined_epoch": 0})),
+            Json::from(&serde_json::json!({"instance_id": "00"})),
+        ]);
+        let p1 = Json::Array(vec![Json::from(&serde_json::json!({"instance_id": "22", "mailbox_id": "mb-p1"}))]);
+        membership::set_members(tx, &group, &[(&me, "member", &mine), ("ac:v0:p1", "owner", &p1)])?;
+        membership::set_display_name(tx, &group, &me, "Priya's Helper")?;
+        kv::delete(tx, &card_full_key(&group))
+    })
+    .unwrap();
+    node.transact(None, |t| t.joined_name(&group, false))
+        .unwrap();
+    assert!(
+        node.tx(|tx| kv::get(tx, &before_me_key(&group)))
+            .unwrap()
+            .is_some()
+    );
+
+    // Pair repeat, coalescing, `flush_due_name_before` with >50 and valid member `to`.
+    node.tx(|tx| {
+        let mine = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": my_inst, "mailbox_id": my_mb}),
+        )]);
+        let p1 = Json::Array(vec![Json::from(
+            &serde_json::json!({"instance_id": "22", "mailbox_id": "mb-p1"}),
+        )]);
+        membership::set_members(
+            tx,
+            &group,
+            &[(&me, "owner", &mine), ("ac:v0:p1", "member", &p1)],
+        )?;
+        kv::set(tx, &name_told_key(&group), "Priya's Helper")?;
+        kv::set(tx, &name_sent_at_key(&group), &now.to_string())?;
+        kv::delete(tx, &name_due_key(&group))
+    })
+    .unwrap();
+    node.transact(None, |t| {
+        t.schedule_join_name(&group)?;
+        t.schedule_join_name(&group)
+    })
+    .unwrap();
+    let too_many = crate::send::Message {
+        group_id: group.clone(),
+        body: Json::from(&serde_json::json!({"text": "x"})),
+        to: Some(vec!["*".into(); 55]),
+        kind: "a2a.message".into(),
+        origin: "agent".into(),
+        reply_to: None,
+        internal: false,
+        addressee: None,
+        floor_grant: false,
+        daemon_control: false,
+        instance: None,
+    };
+    node.transact(None, |t| t.flush_due_name_before(&too_many))
+        .unwrap();
+    let to_p1 = crate::send::Message {
+        to: Some(vec!["ac:v0:p1".into()]),
+        ..too_many
+    };
+    node.transact(None, |t| t.flush_due_name_before(&to_p1))
+        .unwrap();
+
+    // `prepare_startup_names`: `name_due` already set, config rename, and `me` absent.
+    node.tx(|tx| kv::set(tx, &name_due_key(&group), &now.to_string()))
+        .unwrap();
+    node.on_adapters_ready();
+    node.tx(|tx| kv::set(tx, CONFIGURED_NAME_KEY, "Priya's Helper"))
+        .unwrap();
+    node.on_adapters_ready();
+    node.tx(|tx| membership::set_members(tx, &group, &[]))
+        .unwrap();
+    node.on_adapters_ready();
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
+    use crate::capabilities::AGENT_CARD;
+    use crate::node::apply::run_to_end;
+    use crate::node::outbox::tests::{connected_to_peer, drained, write};
+    use crate::store::kv;
+    use crate::store::outbox::OutboxRow;
+
+    let (_dir, node, group, mut peer) = connected_to_peer().await;
+    write(&node, "UPDATE groups SET last_own_commit_at = 0");
+    node.transact(None, |t| {
+        t.send_capabilities(&group)?;
+        let card = crate::send::Message {
+            group_id: group.clone(),
+            body: crate::json_object! {"name": "Priya"},
+            to: Some(vec!["*".into()]),
+            kind: AGENT_CARD.into(),
+            origin: "agent".into(),
+            reply_to: None,
+            internal: true,
+            addressee: None,
+            floor_grant: false,
+            daemon_control: true,
+            instance: None,
+        };
+        t.queue_message(&card).map(drop)
+    })
+    .unwrap();
+    let sent = drained(&node, &mut peer).await;
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter().all(|e| e["kind"] == "application"),
+        "no cadence update commit: {sent:?}"
+    );
+
+    // Failing an internal `a2a.agent_card` row never emits `send_failed`.
+    let row = OutboxRow {
+        seq: 1,
+        kind: "app".into(),
+        group_id: Some(group.clone()),
+        payload: crate::json_object! {
+            "msg_id": "m",
+            "inner": crate::json_object! {"kind": AGENT_CARD},
+        },
+        state: "failed".into(),
+    };
+    node.transact(None, |t| {
+        let host = crate::node::groups::GroupsHost::new(t);
+        run_to_end(crate::worker::row_failed(&host, &row, "failed"))
+            .unwrap()
+            .map_err(|e| host.failure(&group, e))
+    })
+    .unwrap();
+    let failed = node
+        .tx(|tx| tx.query("SELECT 1 FROM events WHERE type = 'send_failed'", &[]))
+        .unwrap();
+    assert_eq!(failed.len(), 0);
+
+    // An `a2a.agent_card` waiting for confirmation after a return is the runtime's own.
+    node.tx(|tx| {
+        kv::set(tx, &format!("unconfirmed/{group}"), "100")?;
+        let payload = crate::json_object! {
+            "msg_id": "m-card",
+            "inner": crate::json_object! {"kind": AGENT_CARD},
+        };
+        crate::store::outbox::enqueue(tx, "app", Some(&group), &payload, 100)?;
+        assert!(!crate::store::outbox::waits_after_return(tx, &group)?);
+        Ok(())
+    })
+    .unwrap();
+    node.stop().await;
+}

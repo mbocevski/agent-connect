@@ -585,10 +585,21 @@ pub async fn run_app<H: AppHost + ?Sized>(
     loop {
         if payload.get("env").is_none() {
             let sas = payload.get("sas").filter(|s| **s != Json::Null).cloned();
-            if sas.is_none() && host.update_due(&group) && !host.sas_defer(&group.group_id) {
+            let kind = payload.get("inner").and_then(|i| i.get("kind"));
+            let own_meta = matches!(
+                kind,
+                Some(Json::String(k))
+                    if k == crate::capabilities::AGENT_CARD
+                        || k == crate::capabilities::CAPABILITIES
+            );
+            if sas.is_none()
+                && !own_meta
+                && host.update_due(&group)
+                && !host.sas_defer(&group.group_id)
+            {
                 // SPEC §3.1: renew keys just before the next send. Not for a
-                // ceremony message, and deferred while a SAS run is under
-                // way (SPEC 11.3).
+                // ceremony, capability or card message, and deferred while a
+                // SAS run is under way (SPEC 11.3).
                 group = cadence_update(host, row, &mut payload, group).await?;
             }
             let epoch = host.epoch(&group.group_id)?;

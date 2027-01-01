@@ -245,6 +245,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
                 StorageError::Backend(f.reason)
             }
         })?;
+        self.t.node.wake_groups();
         self.settle(&t)
     }
 

@@ -131,6 +131,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })?;
         times.extend(expiry.map(|at| at as f64));
         for group in self.stored(|tx| groups::all(tx))? {
+            if group.status != "active" || group.out_of_sync {
+                let due_key = crate::capabilities::name_due_key(&group.group_id);
+                let _ = self.stored(|tx| kv::delete(tx, &due_key));
+            }
             if group.status != "active" {
                 continue;
             }
@@ -167,7 +171,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let renewal = self.transact(None, |t| super::renewal::check(t, gid))?;
                     let unseen = self.transact(None, |t| super::unseen::tell(t, gid))?;
                     let waits = self.transact(None, |t| super::resync_waits::tell(t, gid))?;
-                    Ok([leaves, timeout, succession, silent, renewal, unseen, waits])
+                    let named =
+                        self.transact(None, |t| super::capabilities::step_name_due(t, gid))?;
+                    Ok([
+                        leaves, timeout, succession, silent, renewal, unseen, waits, named,
+                    ])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),

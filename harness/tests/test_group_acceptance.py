@@ -181,6 +181,7 @@ async def test_fork_in_a_five_member_group_shows_in_sas_runs(
     nodes, gid = await cluster.group(5)
     a, b, c, d, e = nodes
     minority, majority = [a, b], [c, d, e]
+    await advance(15)
     await converged(nodes, gid)
     epoch = a.epoch(gid)
     shared = a.state(gid)

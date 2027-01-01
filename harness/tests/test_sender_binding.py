@@ -34,14 +34,15 @@ async def test_a_relabelled_application_message_is_refused_and_the_real_one_deli
         return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(c).server_filters.append(relabel)
-    await a.send(gid, {"text": "from a"})
+    sent = await a.send(gid, {"text": "from a"})
     await c.adapter.wait_for(lambda: c.adapter.texts(gid) == ["from a"])
     await c.idle()
     (alert,) = c.adapter.of_type("relay_misbehaviour")
     assert alert.data["reason"] == "sender_mismatch"
-    (msg_id,) = relabelled
-    assert c.inbox_state(b.mailbox, msg_id) is None
-    assert c.inbox_state(a.mailbox, msg_id) is not None
+    assert sent in relabelled
+    for msg_id in relabelled:
+        assert c.inbox_state(b.mailbox, msg_id) is None
+        assert c.inbox_state(a.mailbox, msg_id) is not None
     assert c.adapter.texts(gid) == ["from a"]
 
 

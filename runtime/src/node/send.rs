@@ -759,7 +759,9 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
     /// (`_reset_loop_guard`).
     fn reset_loop_guard(&self, group_id: &str) -> Result<(), Stop> {
         // Its lane keeps the order: what was queued before it goes first.
-        self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id, &[]))
+        self.stored(|tx| crate::groups::reset_loop_guard(tx, group_id, &[]))?;
+        self.t.node.wake_groups();
+        Ok(())
     }
 
     fn pause_group(&self, group_id: &str, reason: &str, now: i64) -> Result<(), Stop> {
@@ -836,6 +838,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     }
 
     fn queue_for(&self, m: &Message) -> Result<(Queued, Recipients), Unsent> {
+        self.flush_due_name_before(m).map_err(Unsent::Failed)?;
         let sender = Sender {
             t: self,
             me: self.node.me(),

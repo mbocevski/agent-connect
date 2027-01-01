@@ -64,6 +64,7 @@ class RelayProxy:
         #: The ids of the application messages the daemon sent, in order and
         #: before any filter, and of the messages it acknowledged.
         self.sent_application: list[str] = []
+        self.sent_application_groups: dict[str, str] = {}
         self.acked: set[str] = set()
         self.forked: list[Frame] = []  # the daemon's commits withheld by fork_own_commits
         self._forged: list[Frame] = []  # replies forged to the daemon
@@ -377,6 +378,7 @@ class RelayProxy:
             and env["msg_id"] not in self.sent_application  # a retry has the same id
         ):
             self.sent_application.append(env["msg_id"])
+            self.sent_application_groups[env["msg_id"]] = str(env.get("group_id") or "")
 
     async def _handle(self, client: ServerConnection) -> None:
         if self.partitioned:

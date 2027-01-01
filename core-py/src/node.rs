@@ -971,7 +971,8 @@ impl Node {
         let (boundary, starts) = self
             .launch(py, (deliveries, sse), Some((&adapters, deliver_to)))?
             .ok_or_else(|| PyRuntimeError::new_err("the adapters didn't start"))?;
-        boundary.starts(py, starts)
+        let node = Arc::downgrade(&self.running(py)?);
+        boundary.starts(py, starts, node)
     }
 
     /// The node's delivery queue, which the MCP host's sessions take from:
@@ -1409,6 +1410,7 @@ impl Node {
         *started = Started::Yes;
         if let Some((boundary, _, _)) = &python {
             *lock_attached(py, &self.boundary) = Some(Arc::clone(boundary));
+            node.defer_adapters_ready();
         }
         let spawn = TokioSpawn::new(rt().handle().clone());
         let _entered = rt().enter();

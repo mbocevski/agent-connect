@@ -256,6 +256,8 @@ pub enum StartError {
 pub(super) struct State<T: Transport, M: Timer> {
     pub(super) running: std::sync::OnceLock<Running<T, M>>,
     pub(super) cursors: Arc<Cursors>,
+    /// True while host adapters' async startup (`on_outbound`) is still running.
+    pub(super) starting: std::sync::atomic::AtomicBool,
 }
 
 impl<T: Transport, M: Timer> State<T, M> {
@@ -270,6 +272,7 @@ impl<T: Transport, M: Timer> Default for State<T, M> {
         Self {
             running: std::sync::OnceLock::new(),
             cursors: Arc::default(),
+            starting: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -462,7 +465,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })
         });
         self.start_sse_purge(&**spawn);
+        if !self
+            .adapters
+            .starting
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.on_adapters_ready();
+        }
         Ok(())
+    }
+
+    /// Hold off startup name-card checks until the host's async adapter
+    /// startup (`on_outbound`) finishes and calls [`Node::mark_adapters_ready`].
+    pub fn defer_adapters_ready(&self) {
+        self.adapters
+            .starting
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The host's async adapter startup finished: adapters' initial cards are
+    /// now registered.
+    pub fn mark_adapters_ready(&self) {
+        self.adapters
+            .starting
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.on_adapters_ready();
+    }
+
+    /// Whether adapters have been registered and any async `on_outbound` start
+    /// has finished.
+    pub(super) fn are_adapters_ready(&self) -> bool {
+        self.adapters.running.get().is_some()
+            && !self
+                .adapters
+                .starting
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Close the runners, if they run: the hand-overs under way get `grace`

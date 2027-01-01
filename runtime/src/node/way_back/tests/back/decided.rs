@@ -539,12 +539,14 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 33] = [
+const KEYS_KEPT: [&str; 35] = [
     // A connection may go on after another return.
     "ended-by-word",
     // Looked at anew once the group is confirmed.
     "removal-first",
     "before-return",
+    "before_me",
+    "card_full",
     "card_held",
     "changes-unseen",
     "close_pending",

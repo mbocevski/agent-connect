@@ -4232,7 +4232,7 @@ pub(super) mod tests {
 
     /// Turns of the outbox until nothing is queued, the relay taking every
     /// frame: the envelopes sent, in order.
-    async fn drained(node: &Memory, peer: &mut Peer) -> Vec<Value> {
+    pub(in crate::node) async fn drained(node: &Memory, peer: &mut Peer) -> Vec<Value> {
         let mut sent = Vec::new();
         for _ in 0..12 {
             let queued = queued_rows(node);

@@ -418,7 +418,9 @@ pub fn waits_after_return(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageEr
         let own = row.payload.get("intent").and_then(|i| i.get("type")).is_some_and(
             |kind| matches!(kind, Json::String(k) if crate::commit::OWN_INTENTS.contains(&k.as_str())),
         );
-        if !own && !crate::resync::is_beacon(&row) && super::membership::holds(tx, group_id, &row)?
+        if !own
+            && !crate::resync::is_runtime_own(&row)
+            && super::membership::holds(tx, group_id, &row)?
         {
             return Ok(true);
         }

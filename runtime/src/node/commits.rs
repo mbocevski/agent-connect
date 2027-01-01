@@ -481,7 +481,27 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     }
 
     fn set_display_name(&self, group_id: &str, identity: &str, name: &str) -> Result<(), Stop> {
-        self.stored(|tx| membership::set_display_name(tx, group_id, identity, name))
+        self.stored(|tx| {
+            let existing = crate::store::members::of(tx, group_id)?
+                .into_iter()
+                .find(|m| m.identity == identity)
+                .and_then(|m| m.display_name);
+            let has_card = !tx
+                .query(
+                    "SELECT 1 FROM card_names WHERE group_id = ?1 AND identity = ?2 \
+                     UNION ALL SELECT 1 FROM agent_cards WHERE group_id = ?1 AND identity = ?2 \
+                     LIMIT 1",
+                    &[
+                        crate::platform::SqlValue::Text(group_id.into()),
+                        crate::platform::SqlValue::Text(identity.into()),
+                    ],
+                )?
+                .is_empty();
+            if existing.is_none() && !has_card {
+                membership::set_display_name(tx, group_id, identity, name)?;
+            }
+            Ok(())
+        })
     }
 
     /// The invite's consumption, queued as the Python queues it: a frame

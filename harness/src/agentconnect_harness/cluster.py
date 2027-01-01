@@ -582,7 +582,7 @@ class Cluster:
             "relay": {"url": proxy.url, "host": self.relay.host},
             "daemon": {
                 "data_dir": str(data_dir),
-                "display_name": name,
+                "display_name": settings.get("display_name", name),
                 "default_adapter": listed,
                 "keystore": "file",
             },

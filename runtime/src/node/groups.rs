@@ -208,6 +208,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         })?;
         // What waited goes now.
         self.t.wake_outbox();
+        self.t.node.wake_groups();
         FreshTx::new(self.t)
             .owe_beacon(group_id)
             .map_err(|_| GroupError::Failed("beacon".into()))?;
@@ -355,6 +356,14 @@ fn fresh_error(f: Failure) -> GroupError {
 /// stored floor state that isn't the Python's shape as corrupt, and the
 /// host's (a core refusal, the send path's refusal of a copy) as a refusal
 /// that would repeat on every try, failing alone.
+fn cap_error(f: crate::inbound::Failure) -> GroupError {
+    if f.kind == crate::inbound::Kind::Fails {
+        GroupError::Corrupt(f.reason)
+    } else {
+        GroupError::Failed(f.reason)
+    }
+}
+
 fn floor_error(e: crate::floor::register::Error) -> GroupError {
     use crate::floor::register::Error;
     match e {
@@ -821,13 +830,11 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
     /// in the commit's own transaction, so it commits with the commit. A
     /// failure that would fail alone still does.
     fn send_card<'r>(&'r self, group_id: &'r str, to: Vec<String>) -> Followup<'r> {
-        ready(self.t.send_card(group_id, &to).map_err(|f| {
-            if f.kind == crate::inbound::Kind::Fails {
-                GroupError::Corrupt(f.reason)
-            } else {
-                GroupError::Failed(f.reason)
-            }
-        }))
+        ready(self.t.send_card(group_id, &to).map_err(cap_error))
+    }
+
+    fn schedule_join_name(&self, group_id: &str) -> Result<(), GroupError> {
+        self.t.schedule_join_name(group_id).map_err(cap_error)
     }
 
     /// A succession told and the kept votes checked again

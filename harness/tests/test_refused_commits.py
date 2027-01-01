@@ -169,6 +169,9 @@ async def test_a_refused_add_that_landed_lets_the_joiner_in_only_if_still_wanted
 async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: Advance) -> None:
     """While the answer is open, nothing is sealed beside the commit."""
     (a, b, c), gid = await group(3)
+    await advance(5)
+    for n in (a, b, c):
+        await n.idle()
     lie = Lie(a, "internal")
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
@@ -192,6 +195,9 @@ async def test_a_commit_the_relay_never_answers_doesnt_hold_the_group_for_good(
 ) -> None:
     """The human hears that it waits, and then that it failed. The rest goes on."""
     (a, b, c), gid = await group(3)
+    await advance(5)
+    for n in (a, b, c):
+        await n.idle()
     lie = Lie(a, "internal")
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")

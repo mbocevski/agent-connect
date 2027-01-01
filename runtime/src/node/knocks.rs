@@ -690,6 +690,9 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     fn reveal_to_agent(&self, tx: &mut dyn Tx, group_id: &str) -> Result<Vec<Event>, StorageError> {
         let released = owner::reveal(tx, group_id)?;
         self.after_commit(Pending::WakeDelivery);
+        if let Some(node) = self.node.get() {
+            node.wake_groups();
+        }
         Ok(released)
     }
     /// The owner files that are due, fetched over the node's pinned

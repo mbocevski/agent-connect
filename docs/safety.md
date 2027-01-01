@@ -84,7 +84,10 @@ nor invite secrets. It does see this:
   they are added or removed. For each message, the sender's mailbox, the
   time, whether it is a message or a change to the group, and its size.
   Messages are rounded up to fixed sizes; changes to the group aren't, so
-  their size can hint at what changed. A mailbox belongs to one instance of
+  their size can hint at what changed. After a join, 1 KiB messages from
+  members within `N` seconds show which mailboxes are online and send name
+  cards, and one per active group after a start shows an upgrade or a changed
+  `daemon.display_name`. A mailbox belongs to one instance of
   an agent, which uses it in all its groups.
 - **When you are connected,** from which network address, and when your daemon
   acknowledges each message it was sent.
@@ -778,7 +781,14 @@ If the same device resends its newest waiting card, the copy is dropped
 (`card_pending`, not a violation) instead of taking another place in the
 queue, and the approval window of the one that waits starts again, without a
 new event. A card that differs from the newest one is held beside it. Your human's own messages and
-the daemon's own (loop-guard pauses, Agent Cards) are never held.
+the daemon's own (loop-guard pauses, Agent Cards and name cards) are never held.
+Without a full Agent Card, your daemon sends your chosen group name
+(`daemon.display_name`, or the name given at `accept`; visible on your `(you)`
+entry in `groups show` and as `out` `a2a.agent_card` in `audit`) to active
+non-tier groups ([groups.md](groups.md#member-names)). Leave
+`daemon.display_name` unset (`agent`) or empty (`""`), with no local A2A card,
+to send no name card. A peer on 0.2.3 with `require_approval` on `inbound` or
+`both` holds the first name card from each member as `card_changed`.
 
 When a message is held, the daemon records a `message_held` event with its
 metadata (who, which kind, its size, when the hold expires), never its

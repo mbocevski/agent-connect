@@ -341,11 +341,15 @@ impl Boundary {
         self: &Arc<Self>,
         py: Python<'py>,
         starts: Vec<Start>,
+        node: Weak<super::Native>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let weak = Arc::downgrade(self);
-        let ready = PyCFunction::new_closure(py, None, None, move |_, _| {
+        let ready = PyCFunction::new_closure(py, None, None, move |args, _| {
             if let Some(boundary) = weak.upgrade() {
                 boundary.ready.send_replace(true);
+            }
+            if let Some(node) = node.upgrade() {
+                args.py().detach(|| node.mark_adapters_ready());
             }
         })?;
         self.bridge

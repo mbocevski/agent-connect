@@ -111,13 +111,14 @@ async def test_a_member_kept_back_is_noticed_though_another_followed(
     epoch altogether (bob's messages too): one from it would tell her she
     missed a commit (SPEC 7.1, ``epoch_ahead``), and she would stop."""
     (a, b, c), gid = await cluster.group(3)
+    epoch = a.epoch(gid)
     malicious_relay(c).drop_deliveries(
         lambda env: (
             (env.get("kind") == "commit" and env.get("sender") == a.mailbox)
             or env.get("sender") == b.mailbox
+            or env.get("epoch", 0) > epoch
         )
     )
-    epoch = a.epoch(gid)
     await committed(a, gid)
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     await b.wait(lambda: b.epoch(gid) == epoch + 1)

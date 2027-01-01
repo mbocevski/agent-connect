@@ -325,6 +325,12 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
         let to: Vec<String> = to.iter().map(|s| (*s).to_owned()).collect();
         self.t.send_card(group_id, &to)
     }
+    fn joined_name(&self, group_id: &str) -> Result<(), Failure> {
+        self.t.joined_name(group_id, false)
+    }
+    fn knocked_name(&self, group_id: &str) -> Result<(), Failure> {
+        self.t.knocked_name(group_id)
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {

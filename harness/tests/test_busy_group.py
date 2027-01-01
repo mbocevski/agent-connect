@@ -75,7 +75,9 @@ async def test_a_removal_outlasts_more_commits_than_it_has_tries(
     group: GroupFixture, advance: Advance
 ) -> None:
     (a, gone, other), gid = await group(3)
-    await a.idle()
+    await advance(5)
+    for n in (a, gone, other):
+        await n.idle()
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, COMMITS)
     await a.remove_member(gid, gone.me)
@@ -96,7 +98,9 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     """The ten minutes go on over a restart, and the human hears once. They are
     the last ones here, as after two outages: this jump would begin new ones."""
     (a, gone, other), gid = await group(3)
-    await a.idle()
+    await advance(5)
+    for n in (a, gone, other):
+        await n.idle()
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, 2 * COMMITS)
     await a.remove_member(gid, gone.me)
@@ -123,7 +127,9 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
     """The removal loses an epoch, and then the node is off for most of the ten
     minutes or longer: that doesn't use up the time it has."""
     (a, gone, other), gid = await group(3)
-    await a.idle()
+    await advance(5)
+    for n in (a, gone, other):
+        await n.idle()
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, COMMITS)
 
@@ -155,7 +161,9 @@ async def test_a_link_cut_after_each_lost_epoch_doesnt_keep_a_removal_going(
 ) -> None:
     """Each cut is long enough for new minutes, which begin three times only."""
     (a, gone, other), gid = await group(3)
-    await a.idle()
+    await advance(5)
+    for n in (a, gone, other):
+        await n.idle()
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, 2 * COMMITS)
     before, cuts = a.epoch(gid), 0

@@ -18,9 +18,14 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 33] = [
+pub const GROUP_KEYS: [&str; 38] = [
     "close_pending",
     "card_held",
+    "card_full",
+    "name_due",
+    "name_told",
+    "name_sent_at",
+    "before_me",
     "trigger_msg",
     "trigger_hop",
     "trigger_from",
@@ -427,9 +432,12 @@ pub(crate) const TABLES_DROPPED_ON_RETURN: [&str; 7] = [
 ];
 
 /// Those of [`GROUP_KEYS`] that a return drops, as [`TABLES_DROPPED_ON_RETURN`].
-pub(crate) const KEYS_DROPPED_ON_RETURN: [&str; 10] = [
+pub(crate) const KEYS_DROPPED_ON_RETURN: [&str; 13] = [
     // The way back that was asked for is found.
     super::asking::ASKING,
+    "name_due",
+    "name_told",
+    "name_sent_at",
     // Who followed this instance's last commit, and how that went.
     "fork-watch",
     "no-winner",

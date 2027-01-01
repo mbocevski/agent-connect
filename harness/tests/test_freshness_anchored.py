@@ -51,6 +51,19 @@ async def _anchored(cluster: Cluster) -> tuple[list[Node], str, str]:
     for n in nodes:
         await n.wait(lambda n=n: not stale(n, fleet))
     await h.wait(lambda: not stale(h, gid))
+    want_names = {s.me: s.name, h.me: h.name, d1.me: d1.name}
+    for n in (s, h, d1):
+        await n.wait(lambda n=n: not stale(n, gid))
+        await n.idle()
+        await n.wait(
+            lambda n=n: (
+                {
+                    m["identity"]: m["display_name"]
+                    for m in (n.group_info(gid) or {}).get("members", [])
+                }
+                == want_names
+            )
+        )
     return nodes, fleet, gid
 
 

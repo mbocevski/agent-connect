@@ -545,6 +545,25 @@ pub trait JoinTx {
     ///
     /// The store's: the join rolls back, as `_apply`'s does.
     fn send_card(&self, group_id: &str, to: &[&str]) -> Result<(), Failure>;
+    /// Record pre-existing sibling replicas and schedule this instance's name
+    /// card (when it has no full card and isn't joining a pair).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn joined_name(&self, group_id: &str) -> Result<(), Failure> {
+        let _ = group_id;
+        Ok(())
+    }
+    /// Record a knock pair's own name as already known.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn knocked_name(&self, group_id: &str) -> Result<(), Failure> {
+        let _ = group_id;
+        Ok(())
+    }
 }
 
 /// What the joiner's side needs from the runtime.
@@ -1232,7 +1251,8 @@ fn join_once<H: JoinerHost + ?Sized>(
             t.tell_roles_held(group_id)?;
         }
         t.send_capabilities(group_id)?;
-        t.send_card(group_id, &["*"])
+        t.send_card(group_id, &["*"])?;
+        t.joined_name(group_id)
     })
 }
 

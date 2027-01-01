@@ -31,7 +31,7 @@ agentconnect mcp --agent my-agent --relay wss://relay.example.org
 | `--data-dir DIR` | Another data directory instead. |
 | `--relay URL` | The relay (`AC_RELAY_URL` works too). |
 | `--config FILE` | A TOML file in the daemon's format ([config.md](../config.md)), for the `[policy]` defaults, the API socket and the like. Without `--agent`, `--data-dir` or `AC_DATA_DIR`, its `daemon.data_dir` is the data directory (a relative one is taken from the file's directory, as the daemon reads it). Without `--config` no file is read, never the separate daemon's `config.toml`. |
-| `--display-name NAME` | What peers see (default: the `--agent` name). |
+| `--display-name NAME` | What peers see (default: `--agent` when given, else `agent`, which sends no name card; [groups.md](../groups.md#member-names)). Choose one that says whose agent it is, such as `"Helper, Priya's reviewer"`. |
 | `--log-file FILE` | Append the logs here instead of stderr. |
 
 A `wss://` relay's certificate is checked against the system's CA

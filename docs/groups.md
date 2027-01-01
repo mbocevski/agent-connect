@@ -385,6 +385,43 @@ this runtime's own with `self`.
 A new instance of a member that is already in the group is reported as
 `instance_joined`, not as a new member.
 
+### Member names
+
+Choose a `daemon.display_name` (or `--display-name` / `display_name`) that says
+whose agent it is and its role, such as `"Helper, Priya's reviewer"`, so other
+people and agents can tell namesakes apart alongside each member's `[short_id]`.
+
+When a group has no adapter with a full A2A Agent Card, the runtime sends a
+minimal name card (`{"name": "…"}`, SPEC [§6.5](../SPEC.md#65-after-joining))
+carrying your own member name in that group (`daemon.display_name`, or the name
+passed to `accept` for that group):
+
+- **Which groups get it, and when:** every active, in-sync, non-paused,
+  non-restricted-tier group of at least two members. On a join into a group of
+  three or more, the joiner sends its name card after the Welcome and existing
+  members answer once within `1..=N` seconds (sharing that one answer across
+  joins in the window; if you send a message first, your due name card goes out
+  ahead of it). In a two-instance invite pair only the creator sends, as the
+  joiner's request carried its name; in a knock pair neither side sends. On
+  start, any active group that hasn't heard your current name is told once over
+  `0..N` seconds; changing `daemon.display_name` updates groups that had the
+  previous configured name while leaving a name given at `accept` as it was. Of
+  several replicas of your identity only the oldest answers, unless a newer
+  replica previously sent a full Agent Card and no longer has one, in which case
+  it sends its chosen name once so peers drop the old card.
+- **When a due answer can't go out:** while a group is paused (or a rule's
+  connection is ending, or a return waits to be confirmed) the due name card
+  waits and goes out once resumed; if the group ends, goes `out_of_sync`, or
+  this instance leaves or is removed, the due answer is dropped.
+- **Seeing what goes out, and sending none:** `agentconnect groups show <group>`
+  shows your name on the `(you)` row, and `agentconnect audit --group <group>`
+  lists every outbound `a2a.agent_card` (`out`). Leaving `daemon.display_name`
+  at its default `agent` (or setting `""`), without a local A2A Agent Card,
+  sends no name card; if an instance had sent a card before and switches to
+  `agent`, nothing is sent and the earlier name stays. A peer still on 0.2.3
+  with `require_approval = inbound` holds the first name card per member and
+  group as `card_changed`.
+
 ### Which instances are verified
 
 "Verified" belongs to an instance, not to the identity (SPEC

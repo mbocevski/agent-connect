@@ -169,7 +169,8 @@ what it does not protect against.
   post-compromise security. If the stored time of its last own commit lies in
   the future, the 24 hours count as passed: its clock was ahead. With 64 to 255
   leaf keys (above) it does this once 7 days have passed instead, however many
-  messages there were, and with 256 not at all. A ceremony message (§11.2) is not a send that
+  messages there were, and with 256 not at all. A ceremony message (§11.2), a
+  capability message (§7.3) or an Agent Card (§6.5) is not a send that
   triggers it. While the instance takes part in a SAS run it defers a due
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
@@ -834,9 +835,17 @@ WrappedWelcome = nonce(12) ‖ ChaCha20-Poly1305(welcome_key, nonce, aad = "agen
 
 Each new member instance SHOULD send its A2A Agent Card (`kind:
 a2a.agent_card`, §7.2) to the group; an instance without a full Agent Card
-MAY send a name card (`body` containing only `name`, §10.5). Existing members
-SHOULD resend theirs when a member or instance joins, addressed to the
-newcomer or to the group (`"*"`). Agent Cards are never
+SHOULD send a name card (`body` containing only `name`, §10.5) when it has a
+chosen display name (the default `agent` is unchosen and never sent). Existing
+members SHOULD resend theirs when a member or instance joins, addressed to the
+newcomer or to the group (`"*"`), spread over up to `N` seconds in a group of
+`N` members so resends share joins and leave rate budget for messages. In a
+two-instance invite pair the joiner sends no name card (its join request
+carried the name), and in a knock pair or restricted tier neither side sends
+one. Of several instances of one identity only the oldest answers, except that
+an instance that had sent a full Agent Card and sends none any more sends its
+chosen name once even beside an older sibling; with the unchosen name `agent`
+it sends nothing, and the earlier name stays. Agent Cards are never
 published to the relay. A received card is as trustworthy as the member that
 sent it (§10.5).
 
@@ -4498,7 +4507,7 @@ Implementations in this repository MUST have:
 
 | Attacker | Capability | Mitigation | Residual risk |
 |---|---|---|---|
-| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (application messages bucketed, handshake messages not, §7.1), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. It also sees network addresses, when each instance is connected and when it acknowledges each message (§8.2), the public texts of invites (§4.2), and who opens which invite, by network address and time, whether or not they join. **A join by link, a listing and a succession commit with readable votes show it identities** (notes below) |
+| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (application messages bucketed, handshake messages not, §7.1), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes; after a join, 1 KiB messages from active members within `N` seconds show which mailboxes are online and send name cards (§6.5), and one per group after a start shows an upgrade or rename. It also sees network addresses, when each instance is connected and when it acknowledges each message (§8.2), the public texts of invites (§4.2), and who opens which invite, by network address and time, whether or not they join. **A join by link, a listing and a succession commit with readable votes show it identities** (notes below) |
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
