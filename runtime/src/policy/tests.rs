@@ -32,6 +32,7 @@ fn inbound(inner: Map<String, Value>, sender: &str) -> Inbound {
         group_id: G.to_owned(),
         sender: sender.to_owned(),
         instance: format!("{sender}/i1"),
+        name_card: is_name_card(&inner),
         inner,
         size: 100,
         owner: Some(BOB.to_owned()),

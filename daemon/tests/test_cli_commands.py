@@ -3804,12 +3804,20 @@ SUPPRESSED: dict[str, Any] = {
 
 def test_audit(held: Fake) -> None:
     held.routes["GET /v0/audit?after=0"] = {
-        "audit": [ROW, ROW | {"reason": ""}],
+        "audit": [
+            ROW,
+            ROW | {"reason": ""},
+            ROW | {"reason": "name", "names": {"old": None, "new": "Bo" + BIDI}},
+            ROW | {"names": {"old": "Bo", "new": "Al", "ignored": "Cy"}},
+        ],
         "suppressed": [SUPPRESSED],
     }
     held.routes[f"GET /v0/audit?after=3&group={GID}"] = {"audit": [], "suppressed": []}
     out = held.run("audit").stdout
     assert "drop (too_large)" in out
+    assert 'name no name -> "Bo' in out
+    assert 'name "Al", not "Cy"' in out
+    assert BIDI not in out
     assert f"not kept: 12 more deliver rows from {BOB}" in out
     code, data = held.json("audit")
     assert (code, conforms(data, SCHEMAS["audit"])) == (0, True)

@@ -43,6 +43,7 @@ use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
 use crate::pyjson::{self, Json};
 use crate::rules::connections::auto_instances;
 use crate::send::{Admission, Admitted, MAX_REPLY_TO, Stop};
+use crate::store::cards::Named;
 use crate::store::{
     self, GroupRow, MemberRow, admissions, groups, inbox, members, membership, tasks, trust,
 };
@@ -388,80 +389,32 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         Ok(kept != Some(Value::Object(shaped)))
     }
 
-    /// Whether `target`, a normalized Agent Card from `identity`, is already
-    /// waiting for the human's approval in this group.
+    /// The newest Agent Card of `sender` that waits for the human's approval,
+    /// if it says the same as `target`, a normalized one. Not this message
+    /// itself, held before it was replayed.
     fn card_held_in(
         &self,
         tx: &dyn Tx,
-        identity: &str,
+        sender: &Instance,
+        msg_id: &str,
         target: &Value,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<Option<String>, StorageError> {
         let now = self.t.now_secs();
-        let rows = store::held::held_items(tx, "pending")?;
-        for item in self.t.node.held_ending(tx, now, rows)? {
-            if item.group_id != self.group_id_()
-                || item.direction != "in"
-                || item.sender != identity
-                || item.kind != "a2a.agent_card"
-                || crate::held::is_gone(&item.hold_id)
-                || now >= item.expires_at
-            {
-                continue;
-            }
-            let held_body = item
-                .inbox_seq
-                .map(|seq| inbox::get(tx, seq))
-                .transpose()?
-                .flatten()
-                .and_then(|r| r.delivery)
-                .and_then(|d| d.get("body").cloned())
-                .map(|b| Value::from(&b));
-            if held_body.as_ref() == Some(target) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let held = store::cards::newest_held(tx, self.group_id_(), sender)?
+            .filter(|held| held.msg_id != msg_id);
+        let waiting = self
+            .t
+            .node
+            .held_ending(tx, now, held.into_iter().collect())?;
+        let Some(held) = waiting.into_iter().find(|held| now < held.expires_at) else {
+            return Ok(None);
+        };
+        let body = held
+            .inbox_seq
+            .map_or(Ok(None), |seq| inbox::get(tx, seq))?
+            .and_then(|row| row.delivery?.get("body").map(Value::from));
+        Ok((body.as_ref() == Some(target)).then_some(held.hold_id))
     }
-}
-
-fn active_device(member: &MemberRow, instance: &str, mailbox: &str) -> bool {
-    member.instances.iter().any(|i| {
-        instance_id(i) == instance
-            && i.get("mailbox_id")
-                .and_then(Value::as_str)
-                .is_none_or(|mb| mailbox.is_empty() || mb == mailbox)
-    })
-}
-
-fn has_real_card(tx: &dyn Tx, group_id: &str, member: &MemberRow) -> Result<bool, StorageError> {
-    if membership::cards(tx, group_id)?
-        .iter()
-        .any(|(i, _)| i == &member.identity)
-    {
-        return Ok(true);
-    }
-    let want_kind = Json::String("a2a.agent_card".into());
-    let want_id = Json::String(member.identity.clone());
-    for row in inbox::pending(tx, Some(group_id), None, None, 0)? {
-        let inst = row
-            .delivery
-            .as_ref()
-            .filter(|d| d.get("kind") == Some(&want_kind))
-            .and_then(|d| d.get("sender"))
-            .filter(|s| s.get("identity") == Some(&want_id))
-            .and_then(|s| match s.get("instance_id") {
-                Some(Json::String(id)) => Some(id.as_str()),
-                _ => None,
-            });
-        if let Some(inst) = inst
-            && active_device(member, inst, &row.sender)
-            && membership::sender_now(tx, group_id, &member.identity, &row.msg_id)?
-                == membership::SenderNow::Member
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The live connections the standing rules made in the group, by identity
@@ -731,41 +684,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         self.or_strict(true, |tx| self.card_changed_in(tx, identity, body))
     }
 
-    fn card_held(&self, identity: &str, inner: &Map<String, Value>) -> bool {
-        inner
-            .get("body")
-            .and_then(Value::as_object)
-            .filter(|_| inner.get("kind").and_then(Value::as_str) == Some("a2a.agent_card"))
-            .and_then(|body| crate::schemas::normalize("a2a.agent_card", body))
-            .is_some_and(|shaped| {
-                self.or_strict(true, |tx| {
-                    self.card_held_in(tx, identity, &Value::Object(shaped))
-                })
-            })
+    /// A store failure reading it: none, so the card is held, never dropped.
+    fn card_held(
+        &self,
+        sender: &Instance,
+        msg_id: &str,
+        inner: &Map<String, Value>,
+    ) -> Option<String> {
+        let body = inner.get("body").and_then(Value::as_object)?;
+        let shaped = Value::Object(crate::schemas::normalize("a2a.agent_card", body)?);
+        self.or_strict(None, |tx| self.card_held_in(tx, sender, msg_id, &shaped))
+    }
+
+    fn renew_hold(&self, hold_id: &str) -> Result<(), Failure> {
+        super::holds::renew(self.t, self.group_id_(), hold_id)
     }
 
     fn record_card_name(
         &self,
         sender: &Instance,
+        msg_id: &str,
         name: &str,
         name_card: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Named>, Failure> {
         if sender.identity == self.me {
-            return Ok(());
+            return Ok(None);
         }
-        let group_id = self.group_id_();
         self.t.stored(|tx| {
-            let Some(member) = Self::member(tx, group_id, &sender.identity)? else {
-                return Ok(());
-            };
-            if !active_device(&member, &sender.instance_id, &sender.mailbox_id) {
-                return Ok(());
-            }
-            if name_card && has_real_card(tx, group_id, &member)? {
-                return Ok(());
-            }
-            let name: String = name.chars().take(crate::schemas::MAX_CARD_NAME).collect();
-            membership::set_display_name(tx, group_id, &sender.identity, &name)
+            store::cards::received(tx, self.group_id_(), sender, msg_id, name, !name_card)
         })
     }
 
@@ -1279,6 +1225,7 @@ mod tests {
                 max_turns: 20,
                 addressed: true,
                 replayed: false,
+                name_card: false,
                 card_changed: false,
                 card_held: false,
                 card_problem: String::new(),
@@ -2050,8 +1997,6 @@ mod tests {
         assert!(!changed(&node), "the same card");
         assert!(!decided(&node, &group, |d| d
             .card_changed(PEER, message().as_object().unwrap())));
-        assert!(!decided(&node, &group, |d| d
-            .card_held(PEER, message().as_object().unwrap())));
         // No keys pinned: a card that parses has no problem.
         let text = serde_json::to_vec(&inner).unwrap();
         assert_eq!(decided(&node, &group, |d| d.card_problem(&map, &text)), "");
@@ -2269,6 +2214,7 @@ mod tests {
                 max_turns: 20,
                 addressed: true,
                 replayed: false,
+                name_card: false,
                 card_changed: false,
                 card_held: false,
                 card_problem: String::new(),
@@ -2300,6 +2246,7 @@ mod tests {
                 decision: Decision::drop("floor_ignored"),
                 kind: "control.floor".into(),
                 hop: Some(0),
+                names: None,
             };
             let failed = deciding.finish(Ok(made)).unwrap_err();
             assert_eq!(
@@ -2457,111 +2404,135 @@ mod tests {
         );
     }
 
+    /// The name shown for the peer.
+    fn shown(node: &Native) -> SqlValue {
+        one(
+            node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        )
+        .remove(0)
+    }
+
+    fn txt(s: &str) -> SqlValue {
+        SqlValue::Text(s.into())
+    }
+
+    fn full_card(name: &str) -> Value {
+        json!({"name": name, "description": "d", "version": "1"})
+    }
+
+    /// An Agent Card, full or not, from the peer's device at `mb-peer`.
+    async fn card(node: &Native, group: &str, msg_id: &str, body: &Value) {
+        let event = event_of(&inner_of("a2a.agent_card", body), false);
+        receive(node, group, msg_id, &event, true).await.unwrap();
+    }
+
+    fn reason(node: &Native, msg_id: &str) -> SqlValue {
+        let sql = format!("SELECT reason FROM audit WHERE msg_id = '{msg_id}'");
+        one(node, &sql).remove(0)
+    }
+
+    /// Without an adapter a full card waits, and its name is shown at receipt.
+    /// Of one device's cards the newest counts, a name card too; a name card of
+    /// another device doesn't count beside a full one.
     #[tokio::test]
-    async fn a_real_card_wins_over_a_name_card_and_records_its_name_at_receipt_or_release() {
+    async fn the_newest_card_of_a_device_counts_and_a_full_one_beats_other_devices() {
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        write(
+            &node,
+            "UPDATE members SET instances = json_insert(instances, '$[#]', \
+             json('{\"instance_id\": \"01\", \"mailbox_id\": \"mb-two\"}'))",
+        );
+        card(&node, &group, "c-1", &json!({"name": "Name one"})).await;
+        assert_eq!(shown(&node), txt("Name one"));
+        card(&node, &group, "c-2", &full_card("Real\u{202e}  one")).await;
+        assert_eq!(shown(&node), txt("Real one"), "cleaned");
+
+        let mut other = event_of(
+            &inner_of("a2a.agent_card", &json!({"name": "Name two"})),
+            false,
+        );
+        other["sender"]["mailbox_id"] = json!("mb-two");
+        other["sender"]["instance_id_hex"] = json!("01");
+        receive(&node, &group, "c-3", &other, true).await.unwrap();
+        assert_eq!(shown(&node), txt("Real one"), "a full card waits");
+        assert_eq!(
+            one(&node, "SELECT names FROM audit WHERE msg_id = 'c-3'"),
+            [txt(
+                r#"{"old": "Real one", "new": "Real one", "ignored": "Name two"}"#
+            )]
+        );
+
+        card(&node, &group, "c-4", &json!({"name": "Name three"})).await;
+        assert_eq!(shown(&node), txt("Name three"), "no full card any more");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id, names FROM audit WHERE msg_id IN ('c-2', 'c-4') ORDER BY seq"
+            ),
+            [
+                vec![txt("c-2"), SqlValue::Null],
+                vec![
+                    txt("c-4"),
+                    txt(r#"{"old": "Real one", "new": "Name three"}"#)
+                ]
+            ]
+        );
+    }
+
+    /// A card in the human's queue shows no name, and its copies renew it,
+    /// unless another card of the device took effect since or was approved.
+    #[tokio::test]
+    async fn a_copy_renews_the_newest_card_that_waits_and_no_other() {
         let (_dir, node, group) = node();
         peer_member(&node, &group, false);
         node.believe_clock();
-
-        // Name card first, with a pending message in inbox, then unheld real card:
-        // real card records its name at receipt and blocks later name cards.
-        receive(&node, &group, "msg-0", &event_of(&message(), false), true)
-            .await
-            .unwrap();
-        let nc1 = inner_of("a2a.agent_card", &json!({"name": "From name card"}));
-        receive(&node, &group, "nc-1", &event_of(&nc1, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("From name card".into())]
-        );
-
-        let real1 = inner_of(
-            "a2a.agent_card",
-            &json!({"name": "Real\u{202e}  one", "description": "d", "version": "1"}),
-        );
-        receive(&node, &group, "rc-1", &event_of(&real1, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("Real one".into())],
-            "real card name cleaned and kept at receipt without an adapter"
-        );
-
-        let nc2 = inner_of("a2a.agent_card", &json!({"name": "Ignored fallback"}));
-        receive(&node, &group, "nc-2", &event_of(&nc2, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("Real one".into())],
-            "name card ignored while a real card is pending"
-        );
-
-        // Once the real card is stored in agent_cards (and inbox row settled),
-        // a name card is still ignored.
-        let stored_card =
-            pyjson::loads(br#"{"name":"Real one","description":"d","version":"1"}"#, 8).unwrap();
-        store(&node, |tx| {
-            for r in inbox::pending(tx, Some(&group), None, None, 0)? {
-                inbox::set_state(tx, r.seq, "done")?;
-            }
-            membership::put_card(tx, &group, PEER, &stored_card)
-        });
-        let nc3 = inner_of("a2a.agent_card", &json!({"name": "Still ignored"}));
-        receive(&node, &group, "nc-3", &event_of(&nc3, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("Real one".into())],
-            "name card ignored while a real card is kept"
-        );
-
-        // Under require_approval = inbound, a changed real card does NOT set its
-        // name at receipt, and DOES set it when approved (released).
         overrides(&node, &group, &json!({"require_approval": "inbound"}));
-        let real2 = inner_of(
-            "a2a.agent_card",
-            &json!({"name": "Approved real", "description": "d2", "version": "2"}),
-        );
-        receive(&node, &group, "rc-2", &event_of(&real2, false), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("Real one".into())],
-            "held real card does not change display_name before approval"
-        );
+        let hold = |msg_id: &str| crate::held::hold_id(&group, "in", msg_id);
+        let until = |msg_id: &str| {
+            let sql = format!(
+                "SELECT expires_at FROM held WHERE hold_id = '{}'",
+                hold(msg_id)
+            );
+            one(&node, &sql).remove(0)
+        };
         let digest = crate::tokens::HumanDigest::for_tests("human");
         let human = digest.admit("human").unwrap();
-        let hold_id = crate::held::hold_id(&group, "in", "rc-2");
-        node.approve_message(&human, &hold_id).unwrap();
-        assert_eq!(
-            one(
-                &node,
-                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
-            ),
-            [SqlValue::Text("Approved real".into())],
-            "releasing a held real card records its name"
+
+        card(&node, &group, "b-1", &full_card("B")).await;
+        assert_eq!(shown(&node), txt("Peer"), "nothing of a card that waits");
+        write(
+            &node,
+            "UPDATE held SET created_at = created_at - 60, expires_at = expires_at - 60",
         );
+        let before = until("b-1");
+        card(&node, &group, "b-2", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-2"), txt("card_pending"));
+        let (SqlValue::Integer(before), SqlValue::Integer(after)) = (before, until("b-1")) else {
+            panic!("no times")
+        };
+        assert_eq!(after, before + 60, "as if it were held now");
+
+        // A name card came between: B is the newest again only by a new hold.
+        card(&node, &group, "n-1", &json!({"name": "N"})).await;
+        card(&node, &group, "b-3", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-3"), txt("card_changed"));
+
+        // C was approved and isn't delivered yet: B differs from it.
+        card(&node, &group, "c-1", &full_card("C")).await;
+        node.approve_message(&human, &hold("c-1")).unwrap();
+        assert_eq!(shown(&node), txt("N"), "until it is delivered");
+        card(&node, &group, "b-4", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-4"), txt("card_changed"));
+
+        // One whose window has passed is no longer there to be renewed.
+        write(
+            &node,
+            "UPDATE held SET created_at = created_at - 9000, expires_at = expires_at - 9000",
+        );
+        card(&node, &group, "b-5", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-5"), txt("card_changed"));
     }
 
     #[tokio::test]

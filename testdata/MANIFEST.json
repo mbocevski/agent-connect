@@ -114,9 +114,9 @@
       "frozen": "bdc13b485d93659a822e32c1c19015e98644468b9d159efc42934ca8f47a9a3c"
     },
     "runtime-deliver.json": {
-      "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, keeping a delivered Agent Card (setting display_name only when the member has none yet), each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. Recorded from the Python runtime and updated by runtime/tests/deliver_vectors.rs (TESTING.md).",
+      "description": "Engine._deliver_group, one group's pending deliveries to one adapter, and Engine._start_deliveries, which group and adapter gets a worker, against a stand-in engine: stored delivery variants, gating, settled rows, an ending connection, framing with current trust and the triggered adapter, each adapter outcome, the pending limits and held adapters, and a store error at each call that can fail: every call in order, the delivery handed over as Delivery.to_json's JSON text, whether it ended on an error, and the cursors or settled lists left. The Rust runtime checks it (runtime/tests/deliver_vectors.rs).",
       "suites": ["rust"],
-      "written_by": "runtime/tests/deliver_vectors.rs"
+      "frozen": "5dbab36be9b4dc9b45b0b6c78796e9027a65e40d97bfbd4afcc2cae2612f164d"
     },
     "runtime-emit.json": {
       "description": "Engine.emit, recording an event and telling the events worker, against a stand-in engine: sequences of emits inside a message's scope or not, batched or not, with a cause given or read from the data, for human-only and other kinds, hidden and restricted-tier groups, and events recorded already: every call in order with each event's stable id, and the ids batched. The Rust runtime checks it (runtime/tests/emit_vectors.rs).",

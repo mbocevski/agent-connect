@@ -643,16 +643,11 @@ async fn an_ending_connections_delivery_is_dropped_and_audited() {
 }
 
 /// A peer's Agent Card is kept once delivered, and the name in it becomes
-/// the member's display name when the member has none yet.
+/// the member's display name.
 #[tokio::test(flavor = "current_thread")]
 async fn an_agent_card_is_kept_with_its_name() {
     let (_dir, node, group, _timer) = opened();
     member(&node, &group, false);
-    write(
-        &node,
-        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
-        &[],
-    );
     receive(
         &node,
         &group,
@@ -684,11 +679,6 @@ async fn an_agent_card_is_kept_with_its_name() {
 async fn an_agent_card_keeps_its_bytes_and_cleans_the_members_name() {
     let (_dir, node, group, _timer) = opened();
     member(&node, &group, false);
-    write(
-        &node,
-        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
-        &[],
-    );
     let raw = r#"{"name": "\u202e  Scout\u001b[2J\u2028bot  "}"#;
     receive(&node, &group, "m-0", "a2a.agent_card", raw);
     let a = Recorder::new("a", Mode::Ack);
@@ -707,11 +697,6 @@ async fn an_agent_card_keeps_its_bytes_and_cleans_the_members_name() {
     );
     assert_eq!(card, [[text("\u{202e}  Scout\x1b[2J\u{2028}bot  ")]]);
 
-    write(
-        &node,
-        &format!("UPDATE members SET display_name = NULL WHERE identity = '{PEER}'"),
-        &[],
-    );
     receive(
         &node,
         &group,
@@ -1767,42 +1752,58 @@ async fn an_adapter_stuck_in_an_event_still_gets_its_messages() {
     assert_eq!(hole.events.load(Ordering::SeqCst), 1, "and still is");
 }
 
+/// A card delivered after a newer one of its device doesn't come back, nor
+/// does one that a name card replaced.
 #[tokio::test(flavor = "current_thread")]
-async fn keep_card_sets_the_name_only_when_the_member_has_none() {
+async fn a_late_older_card_is_delivered_and_not_kept() {
     let (_dir, node, group, _timer) = opened();
     member(&node, &group, false);
-    write(
-        &node,
-        &format!("UPDATE members SET display_name = 'Newer' WHERE identity = '{PEER}'"),
-        &[],
-    );
-    receive(
-        &node,
-        &group,
-        "m-old",
-        "a2a.agent_card",
-        r#"{"name": "Older", "description": "d"}"#,
-    );
+    let kept = || {
+        let rows = query(
+            &node,
+            "SELECT json_extract(card, '$.name') FROM agent_cards",
+        );
+        let named = format!("SELECT display_name FROM members WHERE identity = '{PEER}'");
+        (rows, query(&node, &named).remove(0).remove(0))
+    };
+    let card = |msg_id: &str, state: &str, name: &str| {
+        let body = format!(r#"{{"name": "{name}"}}"#);
+        record(&node, &group, (msg_id, state), "a2a.agent_card", &body, &[]);
+    };
+    let release = || {
+        write(
+            &node,
+            "UPDATE inbox SET state = 'pending' WHERE state = 'held'",
+            &[],
+        );
+        node.transact(None, |t| {
+            t.rewind_delivery(&group);
+            Ok(())
+        })
+        .unwrap();
+        crate::settle::Settle::wake_delivery(&*node);
+    };
+    card("old", "held", "Old");
+    card("new", "pending", "New");
     let a = Recorder::new("a", Mode::Ack);
     start(&node, &[&a], &["a"]);
     settle().await;
-    assert_eq!(a.msg_ids(), ["m-old"]);
-    assert_eq!(
-        query(
-            &node,
-            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
-        ),
-        [[text("Newer")]],
-        "an older pending card does not clobber a name already recorded"
-    );
-    assert_eq!(
-        query(
-            &node,
-            &format!(
-                "SELECT json_extract(card, '$.name') FROM agent_cards WHERE identity = '{PEER}'"
-            ),
-        ),
-        [[text("Older")]],
-        "the card itself is still kept"
-    );
+    assert_eq!(kept(), (vec![vec![text("New")]], text("New")));
+    release();
+    settle().await;
+    assert_eq!(a.msg_ids(), ["new", "old"]);
+    assert_eq!(kept(), (vec![vec![text("New")]], text("New")));
+
+    card("newest", "held", "Newest");
+    let sender = crate::admissions::Instance {
+        identity: PEER.into(),
+        instance_id: "00".into(),
+        mailbox_id: PEER.into(),
+    };
+    node.tx(|tx| crate::store::cards::received(tx, &group, &sender, "n", "Name", false))
+        .unwrap();
+    release();
+    settle().await;
+    assert_eq!(a.msg_ids(), ["new", "old", "newest"]);
+    assert_eq!(kept(), (vec![], text("Name")));
 }

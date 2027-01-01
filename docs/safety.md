@@ -455,14 +455,16 @@ What the policy checks, in order:
    card (`msg.card`). An `a2a.agent_card` whose `body` has only `name` is a
    name card ([§10.5](../SPEC.md#105-agent-cards)): after the size, rate and
    restricted-tier budget checks above, the daemon cleans and records the
-   member's `display_name` in the receive transaction (unless a full Agent
-   Card of that member is kept or pending), audits the row with reason `name`,
-   and finishes the message without holding it, calling an adapter, emitting
-   an `agent_card` event, recording a hop or counting a turn. A full Agent
-   Card (one with any other field in `body`) records its cleaned
-   `display_name` at receipt too unless `require_approval` holds it (then when
-   you approve it), while the card itself still waits for `require_verified`
-   and adapter delivery, and wins over name cards from that identity. A `control.beacon`
+   name in the receive transaction, audits the row with reason `name` and the
+   old and new name, and finishes the message without holding it, calling an
+   adapter, emitting an `agent_card` event, recording a hop or counting a
+   turn. A full Agent Card (one with any other field in `body`) records its
+   cleaned name at receipt too, unless `require_approval` holds it: then when
+   it is delivered after you approved it. The card itself still waits for
+   `require_verified` and adapter delivery. Of each device only the newest
+   card counts, and only while the device is in the group. A full card of any
+   of the member's devices wins over name cards of the others
+   ([§6.5](../SPEC.md#65-after-joining)). A `control.beacon`
    ([§9.5](../SPEC.md#95-freshness)) is the daemon's own: it counts against
    its sender's rates here, then goes to the freshness check and never
    reaches the adapter, nor the audit log unless the rates drop it. Your
@@ -730,14 +732,20 @@ With `require_approval` set to `inbound`, `outbound` or `both`, the agent
 content of the group waits for a human: A2A messages, task status and
 artifact updates, and task cancellations. Control messages, name cards
 (`{"name": "…"}`) and unchanged Agent Cards pass, so membership, member
-names, the loop guard and the short code keep working; they can't carry
-content past the hold, because their schemas leave no room for it. A full
+names, the loop guard and the short code keep working. Their schemas leave no
+room for content, with one exception: **a name is free text that you didn't
+approve**. Up to 80 characters of a peer's choice reach your agent as that
+member's name, and the peer can change it as often as its rate allows (30
+messages a minute by default). The name is cleaned, always quoted and marked
+untrusted, but it can still read like an instruction. `agentconnect audit`
+shows the old and the new name of each name card. A full
 Agent Card that changed is the exception: its name, description and skills
 reach the agent as context, so with inbound approval a full card that differs
 from the one you have is held (reason `card_changed`) until you approve it.
-If the member resends that same card while it waits for your decision, the
-copy is dropped (`card_pending`, not a violation) instead of taking another
-place in the queue. Your human's own messages and
+If the same device resends its newest waiting card, the copy is dropped
+(`card_pending`, not a violation) instead of taking another place in the
+queue, and the approval window of the one that waits starts again, without a
+new event. A card that differs from the newest one is held beside it. Your human's own messages and
 the daemon's own (loop-guard pauses, Agent Cards) are never held.
 
 When a message is held, the daemon records a `message_held` event with its
@@ -992,13 +1000,15 @@ approval decision:
 | `size` | The size of the inner message in bytes. |
 | `decision` | `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. |
 | `reason` | Why: `too_large`, `rate_limited`, `require_approval`, `not_addressed` and so on. |
+| `names` | Only for a name card (reason `name`) from a device in the group: `old` and `new`, the member's name before and after it, cleaned, or `null` for none. `ignored` is the name in the card if it isn't shown because another of the member's devices has a full Agent Card. Untrusted text. |
 
 When you confirm a group that your instance came back to, that is a row
 with `kind` `resync`, `decision` `approved` and reason `confirmed`, and
 `sender` is `human`. Each member of whom you said that they left it gets a
 row of their own before it, with reason `said_out`.
 
-The log never holds a message body. It lives in the daemon's encrypted
+Apart from the names in name cards, the log never holds anything of a message
+body. Names are never written to the daemon's own log output. The audit log lives in the daemon's encrypted
 database ([ADR-003](adr/003-daemon-storage-encryption.md)). Rows older than
 `policy.audit_retention_days` (30 days) are deleted. Rows come in four
 classes that never push each other out:

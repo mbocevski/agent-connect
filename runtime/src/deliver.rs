@@ -293,12 +293,19 @@ pub trait Host: Sync {
         size: usize,
     ) -> Result<(), Failure>;
 
-    /// Keep `identity`'s Agent Card.
+    /// Keep the Agent Card of `sender`, delivered from the inbox row `seq`, if
+    /// it is the one that counts ([`crate::store::cards::keep`]); whether it is.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure>;
+    fn put_card(
+        &self,
+        group: &str,
+        sender: &Instance,
+        seq: i64,
+        body: &Json,
+    ) -> Result<bool, Failure>;
 
     /// Set `identity`'s display name.
     ///
@@ -788,17 +795,20 @@ fn framed(
     Ok(delivery)
 }
 
-/// Keep a peer's Agent Card, and its name when the member has none yet, once
-/// its delivery passed the SPEC §10.4 gate and the safety policy
-/// (`_keep_card`).
-fn keep_card(host: &dyn Host, delivery: &Stored) -> Result<(), Failure> {
+/// Keep a peer's Agent Card, and the name in it, once its delivery passed
+/// the SPEC §10.4 gate and the safety policy (`_keep_card`).
+fn keep_card(host: &dyn Host, row: &Row, delivery: &Stored) -> Result<(), Failure> {
     let identity = &delivery.identity;
     if delivery.kind != AGENT_CARD || identity == host.me() {
         return Ok(());
     }
     let body = Json::Object(delivery.body.clone());
-    host.put_card(&delivery.group_id, identity, &body)?;
-    if delivery.display_name.is_none()
+    let sender = Instance {
+        identity: identity.clone(),
+        instance_id: delivery.instance_id.clone(),
+        mailbox_id: row.sender.clone(),
+    };
+    if host.put_card(&delivery.group_id, &sender, row.seq, &body)?
         && let Some(Json::String(name)) = body.get("name")
         && !name.is_empty()
     {
@@ -1210,7 +1220,7 @@ async fn batch(
         let Some(view) = host.view(&delivery.group_id)? else {
             continue;
         };
-        keep_card(host, &delivery)?;
+        keep_card(host, &row, &delivery)?;
         if !hand_over(host, adapter, &view, &delivery).await? {
             return Ok(Batch::Retry);
         }

@@ -159,6 +159,7 @@ fn decision_sequences_answer_as_the_python() {
                         max_turns: num(step, "max_turns"),
                         addressed: flag(step, "addressed"),
                         replayed: flag(step, "replayed"),
+                        name_card: false,
                         card_changed: false,
                         card_held: false,
                         card_problem: step["card_problem"].as_str().unwrap().into(),

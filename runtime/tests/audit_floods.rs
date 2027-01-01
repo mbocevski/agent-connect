@@ -72,6 +72,7 @@ impl Audit {
             size: 10,
             decision,
             reason,
+            names: None,
         };
         self.db
             .transaction(|tx| policy::audit_add(tx, &row, self.keep))

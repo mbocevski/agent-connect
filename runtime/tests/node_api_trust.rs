@@ -66,7 +66,11 @@ const TABLES: [(&str, &str); 9] = [
          CASE WHEN type = 'rule_changed' THEN NULL ELSE event_id END, notified \
          FROM events ORDER BY seq",
     ),
-    ("audit", "SELECT * FROM audit ORDER BY rowid"),
+    (
+        "audit",
+        "SELECT seq, group_id, at, direction, sender, msg_id, kind, size, decision, \
+         reason, class FROM audit ORDER BY rowid",
+    ),
     (
         "kv",
         "SELECT * FROM kv WHERE key LIKE 'rules/%' OR key LIKE 'introductions/%' ORDER BY key",

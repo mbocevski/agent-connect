@@ -282,6 +282,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
             size: item.size,
             decision,
             reason: self.reason,
+            names: None,
         };
         let keep = self.t.node.kept.audit;
         self.stored(|tx| audit_add(tx, &row, keep))
@@ -464,19 +465,9 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             // it arrived.
             return Ok(());
         }
-        let active = HeldRoutes::group_active(self, &item.group_id)?;
-        if active
-            && delivery.get("kind") == Some(&Json::String("a2a.agent_card".into()))
-            && item.sender != self.t.node.me()
-            && let Some(Json::String(name)) = delivery.get("body").and_then(|b| b.get("name"))
-            && !name.is_empty()
+        if delivery.get("addressed_to_me") == Some(&Json::Bool(true))
+            && HeldRoutes::group_active(self, &item.group_id)?
         {
-            let name: String = name.chars().take(crate::schemas::MAX_CARD_NAME).collect();
-            self.stored(|tx| {
-                store::membership::set_display_name(tx, &item.group_id, &item.sender, &name)
-            })?;
-        }
-        if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) && active {
             // The delivery's hop, as the decision wrote it: a whole number.
             let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
             super::decide::triggered(self.t, &item.group_id, hop, &item.msg_id, &item.sender)?;
@@ -677,6 +668,27 @@ pub(super) fn hold_inbound<T: Transport + 'static, M: Timer + 'static>(
     held::hold(&host, &m).map(drop)
 }
 
+/// The approval window of `hold_id` starts again, as if its message were held
+/// now.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn renew<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    hold_id: &str,
+) -> Result<(), Failure> {
+    let host = NodeHolds::new(t);
+    let now = t.now_secs();
+    let until = now.saturating_add(host.approval_ttl(group_id)?);
+    host.stored(|tx| {
+        table::renew(tx, hold_id, now, until)?;
+        let ran = t.node.held_times(&*tx, now)?.ran;
+        held_times::note_again(tx, hold_id, ran, now)
+    })
+}
+
 /// Every message of `group_id` that waits for the agent and whose sender's
 /// device is gone becomes a held one (SPEC §10.4), except one the human
 /// released already. A control or an Agent Card is dropped: it gives the
@@ -763,6 +775,7 @@ pub(super) fn group_ends<T: Transport + 'static, M: Timer + 'static>(
             size: g.size(),
             decision: "drop",
             reason: "connection_ending",
+            names: None,
         };
         t.stored(|tx| {
             inbox::set_state(tx, g.seq, "dropped")?;
@@ -849,6 +862,7 @@ fn hold_rows<T: Transport + 'static, M: Timer + 'static>(
             size,
             decision,
             reason,
+            names: None,
         };
         host.stored(|tx| {
             inbox::set_state(tx, g.seq, state)?;

@@ -434,6 +434,7 @@ fn dropped<'a>(
         size: i64::try_from(size).unwrap_or(i64::MAX),
         decision: "drop",
         reason,
+        names: None,
     }
 }
 

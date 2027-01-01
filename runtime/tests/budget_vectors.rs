@@ -179,6 +179,7 @@ fn the_tier_budgets_decide_as_the_python_does() {
                     max_turns: 20,
                     addressed: true,
                     replayed: step["replayed"].as_bool().unwrap(),
+                    name_card: false,
                     card_changed: false,
                     card_held: false,
                     card_problem: String::new(),

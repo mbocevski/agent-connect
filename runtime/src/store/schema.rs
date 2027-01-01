@@ -26,8 +26,9 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// peer that names none. Version 7 added `admissions`,
 /// version 8 `resyncs` ([`super::resyncs`]) and `admissions_confirmed`
 /// ([`super::admissions::keep_confirmed`]),
-/// version 9 `knockers` ([`super::knockers`]).
-pub const SCHEMA_VERSION: i64 = 9;
+/// version 9 `knockers` ([`super::knockers`]),
+/// version 10 `card_names` ([`super::cards`]) and the column `names` of `audit`.
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).
@@ -175,6 +176,7 @@ fn prepare_in(tx: &mut dyn Tx) -> Result<(), StorageError> {
     add_columns(tx, "approvals", &[("instance_id", "TEXT")])?;
     add_columns(tx, "feed", &[("at", "INTEGER NOT NULL DEFAULT 0")])?;
     add_columns(tx, "sas_held", &[("names", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(tx, "audit", &[("names", "TEXT")])?;
     // Handled-id keys were bare ids before they were namespaced: an old
     // row can't be migrated and, being peer-chosen, could equal a new key
     // and hide a delivery; so old rows are cleared, once.

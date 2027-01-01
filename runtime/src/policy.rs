@@ -704,9 +704,11 @@ pub struct Inbound {
     pub addressed: bool,
     /// A journal replay: counted when first received.
     pub replayed: bool,
+    /// A name card ([`is_name_card`]).
+    pub name_card: bool,
     /// An Agent Card that differs from the one kept.
     pub card_changed: bool,
-    /// That same Agent Card is already held for approval from this sender.
+    /// A copy of the newest one of its device that waits for approval.
     pub card_held: bool,
     /// An unusable card: `malformed`, `bad_signature`.
     pub card_problem: String,
@@ -733,6 +735,7 @@ crate::redact::redacting_debug!(Inbound {
         max_turns,
         addressed,
         replayed,
+        name_card,
         card_changed,
         card_held,
         card_problem,
@@ -1054,7 +1057,7 @@ impl Policy<'_> {
         if kind == "control.close" && Some(&m.sender) != m.owner.as_ref() {
             return Decision::drop("not_owner");
         }
-        if is_name_card(&m.inner) {
+        if m.name_card {
             return Decision::as_context("name");
         }
         let request = |trigger: bool| HoldRequest {

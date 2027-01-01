@@ -824,7 +824,7 @@ async fn the_stand_in_answers_as_its_docs_say() {
     let set = host.set_flags_and_record("k", "{}", "g", "kind", "c", &Json::Null);
     assert_eq!(set.unwrap(), None);
     host.drop_ending(seq, "g", "p", "m1", "k", 0).unwrap();
-    host.put_card("g", "p", &Json::Null).unwrap();
+    assert!(!host.put_card("g", &peer, seq, &Json::Null).unwrap());
     host.set_display_name("g", "p", "n").unwrap();
     assert_eq!(host.failed_report("g", "p"), None);
     host.failed_counted("g", "p", true);

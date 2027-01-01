@@ -446,6 +446,7 @@ SCHEMAS: dict[str, Any] = {
                 "size": "int",
                 "decision": "str",
                 "reason": "str",
+                "names?": {"old": Opt("str"), "new": Opt("str"), "ignored?": "str"},
             }
         ],
         "suppressed": [
@@ -680,7 +681,9 @@ NOTES: dict[str, str] = {
     ),
     "audit": (
         "`decision` is `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, "
-        "`approved`, `rejected`, `cancelled` or `expired`. There is never a body. "
+        "`approved`, `rejected`, `cancelled` or `expired`. There is never a body, but for a "
+        "name card's `names`: the member's name before and after it, and `ignored` if the "
+        "card's isn't shown because another device of the member has a full card. "
         "`suppressed` counts, per group, sender and decision, the security rows that "
         "fell between a sender's oldest and newest half of its share: they are not kept."
     ),

@@ -261,6 +261,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
                 size: entry.size,
                 decision: &entry.decision,
                 reason: &entry.reason,
+                names: None,
             },
             self.t.node.kept.audit,
         )
@@ -487,6 +488,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RulesHost for RulesNode<'_, '_,
                 size: 0,
                 decision,
                 reason,
+                names: None,
             },
             self.host.t.node.kept.audit,
         )
@@ -745,6 +747,7 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
                 size: 0,
                 decision,
                 reason,
+                names: None,
             },
             self.host.t.node.audit_keep(),
         )

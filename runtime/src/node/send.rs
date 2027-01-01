@@ -341,6 +341,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
             size: i64::try_from(size).unwrap_or(i64::MAX),
             decision: decision.verdict.as_str(),
             reason: &decision.reason,
+            names: None,
         };
         audit_add(&mut **self.t.lend(), &row, self.t.node.kept.audit).map_err(stopped)
     }
@@ -699,6 +700,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
             size: i64::try_from(size).unwrap_or(i64::MAX),
             decision: decision.verdict.as_str(),
             reason: &decision.reason,
+            names: None,
         };
         let keep = self.t.node.kept.audit;
         self.stored(|tx| audit_add(tx, &row, keep))

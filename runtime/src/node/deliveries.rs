@@ -157,6 +157,7 @@ pub(super) fn drop_waiting_from<T: Transport + 'static, M: Timer + 'static>(
                 size,
                 decision: "drop",
                 reason,
+                names: None,
             };
             audit_add(tx, &row, t.node.kept.audit)
         };
@@ -243,6 +244,7 @@ pub(super) fn drop_waiting<T: Transport + 'static, M: Timer + 'static>(
                 size: i64::try_from(gone.size).unwrap_or(i64::MAX),
                 decision: "drop",
                 reason,
+                names: None,
             };
             audit_add(tx, &row, t.node.kept.audit)?;
         }
@@ -427,6 +429,7 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
                 size: i64::try_from(size).unwrap_or(i64::MAX),
                 decision: "drop",
                 reason: "connection_ending",
+                names: None,
             };
             t.stored(|tx| {
                 inbox::set_state(tx, seq, "dropped")?;
@@ -453,8 +456,14 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
             .transact(None, |t| super::holds::hold_gone(t, group, row.seq))
     }
 
-    fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
-        self.tx(|tx| membership::put_card(tx, group, identity, body))
+    fn put_card(
+        &self,
+        group: &str,
+        sender: &Instance,
+        seq: i64,
+        body: &Json,
+    ) -> Result<bool, Failure> {
+        self.tx(|tx| crate::store::cards::keep(tx, group, sender, seq, body))
     }
 
     fn set_display_name(&self, group: &str, identity: &str, name: &str) -> Result<(), Failure> {

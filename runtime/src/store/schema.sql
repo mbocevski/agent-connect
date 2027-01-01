@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS agent_cards (
     card TEXT NOT NULL,
     PRIMARY KEY (group_id, identity)
 );
+CREATE TABLE IF NOT EXISTS card_names (
+    group_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    mailbox TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    full INTEGER NOT NULL,
+    name TEXT,
+    kept INTEGER NOT NULL,
+    PRIMARY KEY (group_id, identity, mailbox)
+);
 CREATE TABLE IF NOT EXISTS invites (
     invite_id TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,
@@ -350,7 +360,8 @@ CREATE TABLE IF NOT EXISTS audit (
     size INTEGER NOT NULL,
     decision TEXT NOT NULL,
     reason TEXT NOT NULL,
-    class TEXT NOT NULL DEFAULT 'decision'
+    class TEXT NOT NULL DEFAULT 'decision',
+    names TEXT
 );
 CREATE TABLE IF NOT EXISTS audit_suppressed (
     group_id TEXT NOT NULL,

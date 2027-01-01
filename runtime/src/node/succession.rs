@@ -113,6 +113,7 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
             size: 0,
             decision,
             reason,
+            names: None,
         };
         audit_add(tx, &row, self.t.node.kept.audit)
     }

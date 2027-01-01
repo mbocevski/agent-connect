@@ -12,6 +12,7 @@ use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::make::{Made, Making, TaskFacts, make};
 use agentconnect_runtime::policy::{Decision, Inbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::store::cards::Named;
 use serde_json::{Map, Value};
 
 #[path = "common/log_hygiene.rs"]
@@ -134,15 +135,20 @@ impl Making for Runtime<'_> {
     fn card_changed(&self, _: &str, _: &Map<String, Value>) -> bool {
         self.a["card_changed"].as_bool().unwrap()
     }
-    fn card_held(&self, _: &str, _: &Map<String, Value>) -> bool {
-        self.a["card_held"].as_bool().unwrap_or(false)
+    fn card_held(&self, _: &Instance, _: &str, _: &Map<String, Value>) -> Option<String> {
+        self.a["card_held"].as_str().map(Into::into)
+    }
+    fn renew_hold(&self, hold_id: &str) -> Result<(), Failure> {
+        self.call(format!("renew_hold:{hold_id}"));
+        Ok(())
     }
     fn record_card_name(
         &self,
         sender: &Instance,
+        _: &str,
         name: &str,
         name_card: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Named>, Failure> {
         if self.a["fail_card_name"].as_bool() == Some(true) {
             return Err(Failure {
                 kind: Kind::Transient,
@@ -157,7 +163,10 @@ impl Making for Runtime<'_> {
                 py_bool(name_card)
             ));
         }
-        Ok(())
+        Ok(name_card.then(|| Named {
+            new: Some(name.to_owned()),
+            ..Named::default()
+        }))
     }
     fn card_problem(&self, _: &Map<String, Value>, _: &[u8]) -> String {
         *self.card_checks.lock().unwrap() += 1;
@@ -260,6 +269,7 @@ fn messages_are_made_into_the_pythons_deliveries() {
             decision,
             kind,
             hop,
+            ..
         }) = got
         else {
             return serde_json::json!({
@@ -320,6 +330,46 @@ fn a_message_refused_before_the_policy_is_never_card_checked() {
     assert!(refused_cards > 0, "a refused card is among the cases");
 }
 
+/// A copy of a card that waits renews its hold only if it is dropped for
+/// being one.
+#[test]
+fn only_a_copy_that_is_dropped_renews_the_hold() {
+    for (inbound, renews) in [
+        (["drop", "card_pending"], true),
+        (["drop", "bad_signature"], false),
+        (["deliver_as_context", "card_changed"], false),
+    ] {
+        let answers = serde_json::json!({
+            "facts": {"hop": 0, "addressed": false, "granting": null, "state": null, "trigger": false},
+            "admit": null,
+            "inbound": inbound,
+            "ending": null,
+            "floor_ignores": false,
+            "dropped_hop": null,
+            "card_changed": true,
+            "card_held": "hold-1",
+            "card_problem": "",
+            "frame_text": true,
+            "verified": false,
+            "display_name": null,
+            "trust_of": ["unverified", null],
+            "max_turns": 20
+        });
+        let rt = Runtime {
+            a: &answers,
+            named: false,
+            calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
+        };
+        let event = serde_json::json!({"epoch": 3, "sender": {"identity": "ac:v0:p", "instance_id_hex": "0a"}});
+        let plaintext = r#"{"kind": "a2a.agent_card", "body": {"name": "N", "version": "1"}}"#;
+        make(&rt, "m1", &event, plaintext.as_bytes(), false).unwrap();
+        let calls = rt.calls.lock().unwrap();
+        let renewed = calls.contains(&"renew_hold:hold-1".to_owned());
+        assert_eq!(renewed, renews, "{inbound:?}: {calls:?}");
+    }
+}
+
 #[test]
 fn a_name_card_is_checked_at_80_characters_and_leaves_no_delivery_or_hop() {
     for (len, is_name) in [(79usize, true), (80, true), (81, false)] {
@@ -355,6 +405,7 @@ fn a_name_card_is_checked_at_80_characters_and_leaves_no_delivery_or_hop() {
         if is_name {
             assert_eq!(made.decision, Decision::as_context("name"));
             assert_eq!(made.hop, None);
+            assert_eq!(made.names.unwrap().new, Some(name.clone()), "for the audit");
             assert!(
                 rt.calls
                     .lock()

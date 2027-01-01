@@ -278,6 +278,7 @@ fn received(group_id: &str, text: &str) -> Inbound {
         max_turns: 20,
         addressed: true,
         replayed: false,
+        name_card: false,
         card_changed: false,
         card_held: false,
         card_problem: String::new(),

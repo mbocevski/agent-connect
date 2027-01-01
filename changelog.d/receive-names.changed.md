@@ -1,9 +1,10 @@
-- An `a2a.agent_card` whose `body` contains only `name` is received as a name
-  card: after size, rate and restricted-tier budget checks it records the
-  member's cleaned `display_name` in the receive transaction (audit reason
-  `name`) and finishes without holding under `require_approval`, calling an
-  adapter, emitting an `agent_card` event, recording a hop or counting a turn,
-  while a full Agent Card of that identity takes precedence. Full Agent Cards
-  record their cleaned `display_name` at receipt (or on approval when held),
-  and resends of a full card already waiting for approval are dropped
-  (`card_pending`) instead of being held again.
+- An `a2a.agent_card` with nothing but a `name` is a name card: the daemon shows
+  the name as the member's `display_name` at once, also with `require_approval`
+  on, and gives the adapters and the agent no card, event or turn. The audit log
+  has the old and the new name (`names`). Of each device only the newest card
+  counts, while it is in the group; a full Agent Card wins over name cards of
+  the member's other devices. A full card's name is shown when it is received,
+  or when it is delivered if you had to approve it. A copy of a device's newest
+  card that waits for approval is dropped (`card_pending`) and starts its
+  approval window again. The daemon database is now at version 10, which earlier
+  versions refuse to open.

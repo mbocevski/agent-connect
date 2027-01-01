@@ -26,13 +26,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The tables that versions after the recorded one added.
-const ADDED: [&str; 5] = [
+const ADDED: [&str; 6] = [
+    "card_names",
     "sas_held",
     "admissions",
     "resyncs",
     "admissions_confirmed",
     "knockers",
 ];
+
+/// The column they added to a recorded table, as `schema.sql` writes it.
+const ADDED_COLUMN: (&str, &str) = ("audit", ",\n    names TEXT");
 
 /// And the `kv` keys they write into every file.
 const NEW_KEYS: [&str; 5] = [
@@ -82,6 +86,14 @@ fn master<S: Storage>(db: &S) -> Vec<Vec<Value>> {
 fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
     let mut master = master(db);
     master.retain(|r| !ADDED.iter().any(|t| r[2] == *t));
+    for table in master.iter_mut().filter(|r| r[1] == ADDED_COLUMN.0) {
+        // An older file has it as `ALTER TABLE` writes it.
+        let sql = table[3].as_str().unwrap();
+        table[3] = json!(
+            sql.replace(ADDED_COLUMN.1, "")
+                .replace(", names TEXT)", ")")
+        );
+    }
     let mut rows = serde_json::Map::new();
     for row in &master {
         let name = row[1].as_str().unwrap();
@@ -116,6 +128,7 @@ fn the_schema_is_the_python_stores() {
     let recorded: String = schema::statements()
         .filter(|s| !ADDED.iter().any(|t| s.contains(&format!(" {t} ("))))
         .collect();
+    let recorded = recorded.replace(ADDED_COLUMN.1, "");
     assert_eq!(recorded, v["schema"].as_str().unwrap());
     assert_eq!(v["version"], RECORDED);
 }
@@ -255,7 +268,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 79);
+    assert_eq!(statements.len(), 80);
     assert!(
         statements
             .iter()
@@ -818,6 +831,45 @@ fn a_version_7_file_gains_the_knockers_table_on_open() {
     assert_eq!(
         query(&db, "SELECT * FROM knockers"),
         Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
+}
+
+/// A file at version 9 gains the table of the cards that count, empty, and the
+/// audit's names, and keeps its cards and its audit rows.
+#[test]
+fn a_version_9_file_gains_the_card_names_on_open() {
+    let made = "SELECT sql FROM sqlite_master WHERE tbl_name = 'card_names' ORDER BY name";
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let fresh = query(&db, made);
+    assert!(!fresh.is_empty());
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE card_names", &[])?;
+        tx.execute("ALTER TABLE audit DROP COLUMN names", &[])?;
+        tx.execute(
+            "INSERT INTO members (group_id, identity) VALUES ('g', 'ac:v0:a')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_cards (group_id, identity, card) VALUES ('g', 'ac:v0:a', '{}')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
+             reason) VALUES ('g', 1, 'in', 'ac:v0:a', 'm', 'a2a.agent_card', 2, 'deliver', '')",
+            &[],
+        )?;
+        tx.execute("PRAGMA user_version = 9", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(query(&db, made), fresh);
+    assert!(query(&db, "SELECT * FROM card_names").is_empty());
+    assert_eq!(query(&db, "SELECT card FROM agent_cards"), [[json!("{}")]]);
+    assert_eq!(
+        query(&db, "SELECT msg_id, names FROM audit"),
+        [[json!("m"), Value::Null]]
     );
     assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
 }
