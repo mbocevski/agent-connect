@@ -182,6 +182,7 @@ class A2AStore:
     context it kept. Every call raises
     ``RuntimeError`` when the node can't answer."""
     def now(self) -> int: ...
+    def has_group(self, group_id: str) -> bool: ...
     def a2a_context_keep(
         self, group_id: str, sender: str, instance: str, msg_id: str, entry: str, cap: int
     ) -> bool:

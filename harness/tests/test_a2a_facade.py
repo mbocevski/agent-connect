@@ -263,16 +263,62 @@ async def test_facade_push_notifications(
         await f.http.aclose()
 
 
-async def test_facade_refuses_another_context(cluster: Cluster, scripted: AgentServer) -> None:
-    a, _b, gid = await pair(cluster, scripted)
+async def test_facade_client_context_and_cross_group_isolation(
+    cluster: Cluster, scripted: AgentServer
+) -> None:
+    a, b, gid = await pair(cluster, scripted)
+    gid2 = await a.create_group("Second", "Another group")
+    await a.idle()
     f = await open_facade(a, gid)
+    m = await open_facade(a, gid, member=b.me)
+    executor = scripted.executor
+    assert isinstance(executor, ScriptedExecutor)
     try:
-        request = user("echo x")
-        request.message.context_id = "some-other-context"
+        # Another group's id is refused even before its facade path is opened.
+        bad = user("echo x")
+        bad.message.context_id = gid2
         with pytest.raises(A2AError):
-            await collect(f.plain.send_message(request))
+            await collect(f.plain.send_message(bad))
+
+        # Client-chosen contextId works on the first call, on group and member
+        # paths, while the peer only ever sees the group id.
+        ctx = "ctx-client-first-call"
+        first = user("echo hello")
+        first.message.context_id = ctx
+        (reply,) = await collect(f.plain.send_message(first))
+        assert reply.message.context_id == ctx
+
+        ask = user("ask something")
+        ask.message.context_id = ctx
+        events = await collect(m.client.send_message(ask))
+        task_id = events[0].task.id
+        assert events[0].task.context_id == ctx
+        assert events[-1].status_update.context_id == ctx
+
+        # Follow-up with mismatched contextId is refused; omitted contextId infers ctx.
+        wrong = user("no", task_id=task_id)
+        wrong.message.context_id = "ctx-different"
+        with pytest.raises(A2AError):
+            await collect(f.client.send_message(wrong))
+        done = await collect(f.client.send_message(user("yes", task_id=task_id)))
+        assert done[-1].status_update.context_id == ctx
+        assert (await f.client.get_task(GetTaskRequest(id=task_id))).context_id == ctx
+
+        seen = await executor.wait_for(3)
+        assert all(s.context_id == gid for s in seen)
+
+        # An id used with one group is refused at another group's path.
+        f2 = await open_facade(a, gid2)
+        try:
+            cross = user("echo y")
+            cross.message.context_id = ctx
+            with pytest.raises(A2AError):
+                await collect(f2.plain.send_message(cross))
+        finally:
+            await f2.http.aclose()
     finally:
         await f.http.aclose()
+        await m.http.aclose()
 
 
 async def test_group_facade_composite_and_member_paths(
