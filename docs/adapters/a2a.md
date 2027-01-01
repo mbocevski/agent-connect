@@ -432,9 +432,11 @@ and rate limits apply to them.
   alone refuses no call. A waiting call, streaming or not, ends at once the
   same way when `control.pause` arrives from the member and instance the call
   waits for; another member's pause, or this node's own loop guard, leaves it
-  alone. A follow-up that is refused or ended like this leaves its task in
-  `input-required` (or `auth-required`), with the reason, so your client can
-  send it again once a person has resumed the group.
+  alone. A follow-up refused or ended like this while its task still waits for
+  input or credentials leaves the task in `input-required` (or `auth-required`),
+  with the reason, so your client can send it again once a person has resumed
+  the group; once the peer has moved the task to `working`, a pause ends it
+  `rejected`.
 
 ## Delivery guarantees
 

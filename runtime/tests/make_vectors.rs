@@ -157,6 +157,9 @@ impl Making for Runtime<'_> {
         self.call("reset_loop_guard".into());
         Ok(())
     }
+    fn pause_group(&self, _: &str, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
     fn triggered(&self, hop: u64, msg_id: &str, identity: &str) -> Result<(), Failure> {
         self.call(format!("triggered:{hop}:{msg_id}:{identity}"));
         Ok(())

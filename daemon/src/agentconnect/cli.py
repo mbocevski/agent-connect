@@ -2604,7 +2604,9 @@ def _echo_paused(view: dict[str, Any]) -> None:
             "" if detail == "other" else f" ({detail})"
         )
     typer.echo(f"Paused    {head}{at}")
-    if by != "self":
+    if by == "self":
+        typer.echo("  A new conversation whose turn count is within the limit still works.")
+    elif any(not m["self"] and m["identity"] != by for m in view["members"]):
         typer.echo("  Your calls to other members still work.")
     typer.echo(f"  Lift with `agentconnect group resume {view['group_id']}`.")
 

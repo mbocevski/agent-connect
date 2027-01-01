@@ -16,6 +16,7 @@ import pytest_asyncio
 from a2a.client import Client, ClientConfig, ClientFactory
 from a2a.types import (
     AgentCard,
+    GetTaskRequest,
     Message,
     Part,
     Role,
@@ -235,7 +236,33 @@ async def test_a_refused_or_paused_follow_up_leaves_its_task_open(
     assert (done.id, done.status.state) == (task_id, TaskState.TASK_STATE_COMPLETED)
 
 
-def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_pause_after_follow_up_reached_working_ends_rejected(setup: Any) -> None:
+    adapter, outbox, stream_client, plain_client = setup
+
+    async def deliver(d: Delivery) -> None:
+        await adapter.deliver(VIEW, d.sender, d.to, d)
+
+    first = asyncio.ensure_future(collect(plain_client.send_message(send_req("first"))))
+    await asyncio.wait_for(outbox.wait_for(1), 5)
+    await deliver(status_delivery("sent-1", TaskState.TASK_STATE_INPUT_REQUIRED))
+    task_id = (await asyncio.wait_for(first, 5))[-1].task.id
+
+    req = send_req("answer")
+    req.message.task_id = task_id
+    turn = asyncio.ensure_future(collect(stream_client.send_message(req)))
+    await asyncio.wait_for(outbox.wait_for(2), 5)
+    await deliver(status_delivery("sent-2", TaskState.TASK_STATE_WORKING))
+    await deliver(pause_delivery("human", reply_to="sent-2"))
+    events = await asyncio.wait_for(turn, 5)
+    states = [e.status_update.status.state for e in events if e.HasField("status_update")]
+    assert states == [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_REJECTED]
+    stored = await plain_client.get_task(GetTaskRequest(id=task_id))
+    assert stored.status.state == TaskState.TASK_STATE_REJECTED
+
+
+def _mock_cli_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], list[tuple[bool, str, str, Any]]]:
     group_data: dict[str, Any] = {
         "group_id": GID,
         "name": "Ops",
@@ -274,7 +301,6 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
         "members": [],
         "agent_cards": {},
     }
-
     sent_calls: list[tuple[bool, str, str, Any]] = []
 
     def make_api(*_a: Any, human: bool = False, **_kw: Any) -> MagicMock:
@@ -306,12 +332,19 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
         return api
 
     monkeypatch.setattr(cli, "connect", make_api)
+    return group_data, sent_calls
+
+
+def test_groups_show_paused_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    group_data, _ = _mock_cli_api(monkeypatch)
     runner = CliRunner()
 
     plain = runner.invoke(cli.app, ["groups", "show", GID])
     assert plain.exit_code == 0, plain.output
     when = cli._when(1_740_000_000)
     assert f"Paused    loop guard (20 agent turns) since {when}" in plain.output
+    assert "A new conversation whose turn count is within the limit still works." in plain.output
+    assert "Your calls to other members still work." not in plain.output
     assert f"Lift with `agentconnect group resume {GID}`." in plain.output
 
     as_json = runner.invoke(cli.app, ["groups", "show", GID, "--json"])
@@ -321,12 +354,12 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
     assert parsed["paused"] == {"by": "self", "reason": "loop_guard", "since": 1_740_000_000}
 
     # A member's pause: its identity if it isn't in the list, else its name (cleaned
-    # and quoted, so that it can't pass for the short id) and its short id.
+    # and quoted, so that it can't pass for the short id) and its short id. Only when
+    # another member besides the one that paused is in the group do other calls work.
     group_data["paused"] = {"by": PEER, "reason": "human", "since": None}
     peer_plain = runner.invoke(cli.app, ["groups", "show", GID])
     assert f"Paused    reported by {PEER} (by a person)" in peer_plain.output
-    assert "Your calls to other members still work." in peer_plain.output
-    assert "Your calls to other members still work." not in plain.output
+    assert "Your calls to other members still work." not in peer_plain.output
     fingerprint = "-".join(["cd59", "3c15", "df4c", "cccc", "0011", "2233", "4455", "6677"])
     member = {
         "identity": PEER,
@@ -338,15 +371,25 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
         "verified": True,
         "instances": [],
     }
-    group_data["members"] = [member]
+    self_member = {**member, "identity": "ac:v0:me", "display_name": "Me", "self": True}
+    group_data["members"] = [self_member, member]
     named = runner.invoke(cli.app, ["groups", "show", GID])
     assert """Paused    reported by "Bo'b?" [cd59-3c15-df4c-cccc] (by a person)""" in named.output
+    assert "Your calls to other members still work." not in named.output
     member["display_name"] = None
+    group_data["members"] = [self_member, member, {**member, "identity": OTHER_PEER}]
     unnamed = runner.invoke(cli.app, ["groups", "show", GID])
     assert "Paused    reported by [cd59-3c15-df4c-cccc] (by a person)" in unnamed.output
-    group_data["members"] = []
+    assert "Your calls to other members still work." in unnamed.output
+    assert (
+        "A new conversation whose turn count is within the limit still works." not in unnamed.output
+    )
 
-    # `group resume` when paused: uses human token, sends control.resume.
+
+def test_group_resume_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    group_data, sent_calls = _mock_cli_api(monkeypatch)
+    runner = CliRunner()
+
     res_plain = runner.invoke(cli.app, ["group", "resume", GID])
     assert res_plain.exit_code == 0, res_plain.output
     assert f"Resumed {GID} (m-resume-1)" in res_plain.output
@@ -363,7 +406,6 @@ def test_groups_show_and_group_resume_commands(monkeypatch: pytest.MonkeyPatch) 
     assert conforms(res_data, SCHEMAS["group resume"])
     assert res_data == {"group_id": GID, "msg_id": "m-resume-1", "was_paused": True}
 
-    # Not shown as paused: the turn count starts again all the same.
     group_data["paused"] = None
     unpaused_plain = runner.invoke(cli.app, ["group", "resume", GID])
     assert unpaused_plain.exit_code == 0, unpaused_plain.output

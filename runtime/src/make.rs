@@ -138,9 +138,7 @@ pub trait Making {
     /// # Errors
     ///
     /// The store's failure.
-    fn pause_group(&self, _by: &str, _reason: &str) -> Result<(), Failure> {
-        Ok(())
-    }
+    fn pause_group(&self, by: &str, reason: &str) -> Result<(), Failure>;
     /// The message triggers this instance's agent.
     ///
     /// # Errors

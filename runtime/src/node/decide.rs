@@ -2222,4 +2222,50 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn receiving_control_pause_records_peer_and_own_pauses() {
+        use crate::groups::{GroupPause, paused};
+
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        let read_pause = || {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| paused(&*tx, &group))
+                .unwrap()
+        };
+
+        let peer_pause = inner_of("control.pause", &json!({"reason": "custom"}));
+        receive(&node, &group, "m-p1", &event_of(&peer_pause, false), true)
+            .await
+            .unwrap();
+        let first = read_pause().unwrap();
+        assert_eq!((first.by.as_str(), first.reason.as_str()), (PEER, "other"));
+        assert!(first.since.is_some());
+
+        let me = node.me();
+        let own_inner = json!({
+            "v": 0, "seq": 2, "sender": me, "instance_id": "01", "to": ["*"],
+            "hop": 0, "origin": "agent", "kind": "control.pause", "body": {"reason": "human"}
+        });
+        let own_bytes = serde_json::to_vec(&own_inner).unwrap();
+        let own_event = json!({
+            "type": "application", "epoch": 0, "replayed": false,
+            "sender": {"identity": me, "instance_id_hex": "01", "mailbox_id": "mb-own"},
+            "plaintext": agentconnect_core::encoding::b64(&own_bytes)
+        });
+        receive(&node, &group, "m-p2", &own_event, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_pause(),
+            Some(GroupPause {
+                by: "self".into(),
+                reason: "human".into(),
+                since: first.since,
+            })
+        );
+    }
 }
