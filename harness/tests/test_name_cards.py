@@ -643,3 +643,44 @@ async def test_the_audit_says_what_name_the_agent_was_shown(cluster: Cluster) ->
     assert _held_in(ann, gid) == []
     assert row["names"] == {"old": old, "new": text}
     assert none["names"] == {"old": text, "new": None}
+
+
+@pytest.mark.hosts("rust")
+async def test_a_card_from_before_a_return_counts_no_more(cluster: Cluster) -> None:
+    ann = await cluster.node("ann")
+    bob = await cluster.node("bob", display_name="First")
+    carol = await cluster.node("carol")
+    gid = await ann.create_group("Return", "Before return", policy={"require_verified": True})
+    await ann.idle()
+    await cluster.invite(ann, bob, gid)
+    await cluster.invite(ann, carol, gid)
+    await converged([ann, bob, carol], gid)
+
+    await _cards(cluster, ann, bob, gid, _card("Before return"))
+    await ann.set_safety(gid, {"require_approval": "inbound"})
+    await _cards(cluster, ann, bob, gid, _card("Held before"))
+    await ann.remove_member(gid, bob.me)
+    await converged([ann, carol], gid)
+
+    invite = await ann.create_invite(gid)
+    await bob.api(
+        "POST",
+        "/v0/invites/accept",
+        {"url": invite["url"], "rejoin": gid, "display_name": "Returned"},
+    )
+    await cluster.admitted(ann, bob, gid)
+    await converged([ann, bob, carol], gid)
+
+    # Resending `Held before` in the new membership gets its own hold, not `card_pending`.
+    (again,) = await _cards(cluster, ann, bob, gid, _card("Held before"))
+    assert again["reason"] == "card_changed"
+    for held in _held_in(ann, gid):
+        await ann.api("POST", f"/v0/approvals/messages/{held['hold_id']}/reject", {})
+
+    await verify(ann, bob, gid)
+    await verify(ann, carol, gid)
+    await ann.wait(lambda: _store_rows(ann, WAITING) == [])
+    assert (_member(ann, gid, bob.me)["display_name"], _kept(ann, gid, bob.me)) == (
+        "Returned",
+        None,
+    )

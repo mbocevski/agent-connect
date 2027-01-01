@@ -3519,7 +3519,7 @@ def _names(names: dict[str, Any] | None) -> str:
     def quoted(name: str | None) -> str:
         return "no name" if name is None else f'"{clean(name)}"'
 
-    if (ignored := names.get("ignored")) is not None:
+    if (ignored := names.get("ignored")) is not None and ignored != names["new"]:
         return f"  name {quoted(names['new'])}, not {quoted(ignored)}"
     return f"  name {quoted(names['old'])} -> {quoted(names['new'])}"
 

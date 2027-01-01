@@ -835,7 +835,8 @@ WrappedWelcome = nonce(12) ‖ ChaCha20-Poly1305(welcome_key, nonce, aad = "agen
 Each new member instance SHOULD send its A2A Agent Card (`kind:
 a2a.agent_card`, §7.2) to the group; an instance without a full Agent Card
 MAY send a name card (`body` containing only `name`, §10.5). Existing members
-SHOULD resend theirs, addressed to the new member. Agent Cards are never
+SHOULD resend theirs when a member or instance joins, addressed to the
+newcomer or to the group (`"*"`). Agent Cards are never
 published to the relay. A received card is as trustworthy as the member that
 sent it (§10.5).
 

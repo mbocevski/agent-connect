@@ -3809,6 +3809,7 @@ def test_audit(held: Fake) -> None:
             ROW | {"reason": ""},
             ROW | {"reason": "name", "names": {"old": None, "new": "Bo" + BIDI}},
             ROW | {"names": {"old": "Bo", "new": "Al", "ignored": "Cy"}},
+            ROW | {"names": {"old": "Al", "new": "Al", "ignored": "Al"}},
         ],
         "suppressed": [SUPPRESSED],
     }
@@ -3817,6 +3818,8 @@ def test_audit(held: Fake) -> None:
     assert "drop (too_large)" in out
     assert 'name no name -> "Bo' in out
     assert 'name "Al", not "Cy"' in out
+    assert 'name "Al" -> "Al"' in out
+    assert 'not "Al"' not in out
     assert BIDI not in out
     assert f"not kept: 12 more deliver rows from {BOB}" in out
     code, data = held.json("audit")

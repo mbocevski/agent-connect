@@ -57,14 +57,18 @@ fn member_of(
     }))
 }
 
-/// A card of `sender` took effect, unless a newer one of that device did
-/// already; whether it is now the newest of the device.
+/// A card of `sender` took effect, unless it is from before `sender`'s return
+/// or a newer one of that device did already; whether it is now the newest of
+/// the device.
 fn took_effect(
     tx: &mut dyn Tx,
     group_id: &str,
     sender: &Instance,
     (seq, full, name): (i64, bool, Option<&str>),
 ) -> Result<bool, StorageError> {
+    if seq <= super::membership::before_return_seq(tx, group_id, &sender.identity)? {
+        return Ok(false);
+    }
     let done = tx.execute(
         "INSERT INTO card_names (group_id, identity, mailbox, seq, full, name, kept) \
          VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT (group_id, identity, mailbox) DO UPDATE SET \
@@ -231,14 +235,20 @@ pub fn newest_held(
     group_id: &str,
     sender: &Instance,
 ) -> Result<Option<super::held::HeldRow>, StorageError> {
+    let after = super::membership::before_return_seq(tx, group_id, &sender.identity)?;
     let rows = tx.query(
         "SELECT h.hold_id FROM held h JOIN inbox i ON i.seq = h.inbox_seq \
          WHERE h.group_id = ?1 AND h.sender = ?2 AND h.direction = 'in' \
          AND h.kind = 'a2a.agent_card' AND h.status IN ('pending', 'approved') \
-         AND i.sender = ?3 AND i.seq > COALESCE((SELECT seq FROM card_names \
-         WHERE group_id = ?1 AND identity = ?2 AND mailbox = ?3), 0) \
+         AND i.sender = ?3 AND i.seq > MAX(COALESCE((SELECT seq FROM card_names \
+         WHERE group_id = ?1 AND identity = ?2 AND mailbox = ?3), 0), ?4) \
          ORDER BY i.seq DESC LIMIT 1",
-        &[t(group_id), t(&sender.identity), t(&sender.mailbox_id)],
+        &[
+            t(group_id),
+            t(&sender.identity),
+            t(&sender.mailbox_id),
+            SqlValue::Integer(after),
+        ],
     )?;
     let Some(r) = rows.first() else {
         return Ok(None);
@@ -414,5 +424,65 @@ mod tests {
         name_card(&db, "a", "Two");
         name_card(&db, "a", "One");
         assert_eq!(now(&db), names("Two", None));
+    }
+
+    /// A card that waited in the inbox before its sender left and came back
+    /// neither sets a name nor renews an earlier membership's hold.
+    #[test]
+    fn a_card_from_before_a_return_counts_no_more() {
+        let db = with(&["a"]);
+        let stored = Json::Object(vec![(
+            "sender".into(),
+            Json::Object(vec![("identity".into(), PEER.into())]),
+        )]);
+        let seq = db
+            .transaction(|tx| {
+                crate::store::inbox::record(
+                    tx,
+                    "a",
+                    "old",
+                    Some("g"),
+                    "held",
+                    0,
+                    Some(&stored),
+                    None,
+                )?;
+                let seq = crate::store::inbox::seq(tx, "a", "old")?.unwrap();
+                super::super::held::add_held(
+                    tx,
+                    &super::super::held::HeldRow {
+                        hold_id: "h-old".into(),
+                        group_id: "g".into(),
+                        direction: "in".into(),
+                        sender: PEER.into(),
+                        instance: "00".into(),
+                        msg_id: "old".into(),
+                        kind: "a2a.agent_card".into(),
+                        size: 2,
+                        task_id: None,
+                        inbox_seq: Some(seq),
+                        payload: None,
+                        created_at: 1,
+                        expires_at: 100,
+                        status: "pending".into(),
+                    },
+                )?;
+                membership::set_members(tx, "g", &[])?;
+                Ok::<_, StorageError>(seq)
+            })
+            .unwrap();
+        members(&db, &["a"]);
+        db.transaction(|tx| membership::set_display_name(tx, "g", PEER, "Fresh"))
+            .unwrap();
+        assert_eq!(
+            db.transaction(|tx| newest_held(tx, "g", &device("a")))
+                .unwrap(),
+            None,
+            "an earlier membership's hold isn't renewed"
+        );
+        assert!(!delivered(&db, "a", seq, "Old"));
+        assert_eq!(now(&db), names("Fresh", None));
+        assert!(delivered(&db, "a", seq + 1, "After"));
+        assert_eq!(now(&db), names("After", Some("After")));
     }
 }

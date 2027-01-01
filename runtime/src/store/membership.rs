@@ -808,6 +808,21 @@ fn before_return(group_id: &str, identity: &str) -> String {
     format!("{BEFORE_RETURN}/{group_id}/{identity}")
 }
 
+/// The last inbox row of `identity`'s earlier membership in `group_id`, or `0`
+/// if none waits from before its return.
+pub(super) fn before_return_seq(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<i64, StorageError> {
+    let rows = tx.query(
+        "SELECT CAST(value AS INTEGER) FROM kv WHERE key = ?",
+        &[t(&before_return(group_id, identity))],
+    )?;
+    rows.first()
+        .map_or(Ok(0), |r| super::int(&r[0], "kv.value"))
+}
+
 /// These are in the group again, or for the first time. What one had sent
 /// before and still waits here is of its earlier membership. Its place in the
 /// inbox tells: a message is read in its epoch or the next one

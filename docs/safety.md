@@ -1017,7 +1017,7 @@ classes that never push each other out:
 |---|---|
 | security | in a group: what reached the agent or left it with content (delivered messages and task status and artifact updates, a changed Agent Card's text), holds and how they ended (the human's approvals, rejections and cancellations, and expiries), and refusals of what a sender may not do: `not_human`, `not_owner`, `not_for_agents`, `malformed` (content smuggled into a control, card or cancel, or a message past the bounds above), `part_kind`, `bad_signature` and `processing_failed`. For a knock, the human's approval or rejection |
 | decisions | delivered controls that change state (`control.close`, `control.pause`, `control.resume`, `control.floor`) and task cancels; a knock's hold and its expiry |
-| routine | the other deliveries, which carry no content and change nothing: an unchanged Agent Card, a name card (`name`), `control.leave`, `control.capabilities` |
+| routine | the other deliveries: an unchanged Agent Card, a name card (`name`, carrying only a member name), `control.leave`, `control.capabilities` |
 | drops | every other refusal: over a rate or a size, a full held queue, a task or changed card already waiting for your decision, a join request or a knock refused, and so on |
 
 **Nobody else's rows trim a sender's security rows**, and age does. Each
@@ -1051,7 +1051,11 @@ senders holding the most rows of the class give way, oldest first, down to
 a common level, and the class is trimmed 1% below its cap at once. Each of
 the three also keeps at most 100000 rows in all, so together they hold at
 most 300000 rows; security rows are bounded per sender, group and decision
-instead. Read the log with the human token:
+instead. A name in a `name` row stays for `policy.audit_retention_days`
+(30 days) unless 2000 newer routine rows from that sender (about an hour
+at 30 messages a minute), or routine traffic past the group or total cap,
+trim it earlier without counting it in `suppressed`. Read the log with the
+human token:
 
 ```sh
 agentconnect audit --group <group>
