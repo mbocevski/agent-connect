@@ -32,7 +32,7 @@ import asyncio
 import contextlib
 import enum
 import unicodedata
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -438,10 +438,13 @@ class SendReceipt(str):
     safety policy holds the message for the human, ``held`` is set,
     ``hold_id`` names the hold (``send_approved`` and ``send_failed`` carry
     it) and ``withdraw()`` takes the message back: the hold ends as
-    ``cancelled`` (audited so) and in ``send_failed`` with code ``cancelled``."""
+    ``cancelled`` (audited so) and in ``send_failed`` with code ``cancelled``.
+    ``to`` lists the identities that the message's ``to`` named, which the
+    sender may have given as short ids; it is empty for everyone."""
 
     held: bool
     hold_id: str | None
+    to: tuple[str, ...]
     _withdraw: Callable[[], Awaitable[None]] | None
 
     def __new__(
@@ -451,11 +454,13 @@ class SendReceipt(str):
         held: bool = False,
         hold_id: str | None = None,
         withdraw: Callable[[], Awaitable[None]] | None = None,
+        to: Sequence[str] = (),
     ) -> SendReceipt:
         receipt = super().__new__(cls, msg_id)
         receipt.held = held
         receipt.hold_id = hold_id
         receipt._withdraw = withdraw
+        receipt.to = tuple(to)
         return receipt
 
     async def withdraw(self) -> None:

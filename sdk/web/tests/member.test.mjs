@@ -511,6 +511,8 @@ test("an error has a code of the list and never the runtime's text", async () =>
     expired: "invite_over",
     relay_unreachable: "offline",
     rate_limited: "busy",
+    unknown_recipient: "unknown_recipient",
+    ambiguous_recipient: "unknown_recipient",
     something_new: "other",
     toString: "other",
   };

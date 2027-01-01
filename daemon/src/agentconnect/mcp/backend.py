@@ -119,7 +119,12 @@ class Backend(Protocol):
     async def create_invite(self, group: str, max_uses: int, ttl_secs: int) -> dict[str, Any]: ...
     async def accept(self, url: str, display_name: str | None) -> dict[str, Any]: ...
     async def send(
-        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
+        self,
+        group: str,
+        text: str,
+        to: Sequence[str],
+        reply_to: Sequence[str] | None,
+        addressee: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
     async def groups(self) -> dict[str, Any]: ...
     async def group_info(self, group: str) -> dict[str, Any]: ...
@@ -182,11 +187,18 @@ class _Routes(ABC):
         return await self._request("POST", "/v0/invites/accept", body)
 
     async def send(
-        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
+        self,
+        group: str,
+        text: str,
+        to: Sequence[str],
+        reply_to: Sequence[str] | None,
+        addressee: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"text": text, "to": list(to)}
         if reply_to is not None:
             body["reply_to"] = list(reply_to)
+        if addressee is not None:
+            body["addressee"] = list(addressee)
         return await self._request("POST", f"/v0/groups/{segment(group)}/messages", body)
 
     async def groups(self) -> dict[str, Any]:

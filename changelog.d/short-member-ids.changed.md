@@ -10,9 +10,8 @@
   has to use `Sender.display_name`. An event of the A2A facade has the same label
   in its `metadata` as `sender_label`, beside `sender_name`. `groups show`, held messages and `removals`
   also print the whole identity, and `groups show` the fingerprint.
-  `send --to` takes a short id or fingerprint too, and refuses whoever isn't a
-  member of the group. `@agentconnect/web` exports `memberLabel`. The held
-  messages of `GET /v0/approvals` and `GET /v0/approvals/messages/{hid}` say who
-  sent them and in which state that device is: `display_name`, `short_id`,
+  `@agentconnect/web` exports `memberLabel`. The held messages of
+  `GET /v0/approvals` and `GET /v0/approvals/messages/{hid}` say who sent them
+  and in which state that device is: `display_name`, `short_id`,
   `self`, `verified`, `trust`, `anchor`, `new_since_verified` and
   `device_gone`.

@@ -48,7 +48,14 @@ from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
 from agentconnect.a2a_adapter import facade as facade_module
 from agentconnect.a2a_adapter import serve as serve_module
 from agentconnect.a2a_adapter.serve import LoopbackServer
-from agentconnect.adapter import Delivery, Event, GroupView, Sender, identity_short_id
+from agentconnect.adapter import (
+    Delivery,
+    Event,
+    GroupView,
+    Sender,
+    SendReceipt,
+    identity_short_id,
+)
 from agentconnect.base64url import b64
 from agentconnect.isolation import PeerCred
 from agentconnect.runtime.errors import ApiError
@@ -65,6 +72,7 @@ class Group:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.fail: tuple[int, str] | None = None
+        self.identity = ""  # of the one that a short id in `to` is
         self.changed = asyncio.Event()
 
     async def __call__(self, group_id: str, body: dict[str, Any], **kw: Any) -> str:
@@ -72,7 +80,7 @@ class Group:
             raise ApiError(self.fail[0], self.fail[1], "refused")
         self.sent.append({"group_id": group_id, "body": body, **kw})
         self.changed.set()
-        return f"sent-{len(self.sent)}"
+        return SendReceipt(f"sent-{len(self.sent)}", to=[self.identity] if self.identity else [])
 
     async def wait_for(self, n: int) -> list[dict[str, Any]]:
         async def loop() -> None:
@@ -163,6 +171,55 @@ async def test_a_failed_send_fails_the_task(setup: Any) -> None:
     last = events[-1].status_update
     assert last.status.state == TaskState.TASK_STATE_FAILED
     assert last.status.message.parts[0].text == "not sent: rate_limited"
+
+
+@pytest.mark.parametrize("code", ["unknown_recipient", "ambiguous_recipient"])
+async def test_a_refused_recipient_fails_the_task_with_who_is_there(setup: Any, code: str) -> None:
+    _adapter, group, client = setup
+    group.fail = (404, code)
+    events = [e async for e in client.send_message(user("hi", to="Bob"))]
+    last = events[-1].status_update
+    assert last.status.state == TaskState.TASK_STATE_FAILED
+    assert last.status.message.parts[0].text == f"not sent: {code}: refused"
+    assert last.metadata["untrusted"] is True  # the text has names from peers
+
+
+async def test_an_empty_to_is_everyone(setup: Any) -> None:
+    _adapter, group, client = setup
+    for n, to in enumerate(("", []), 1):
+        running = asyncio.ensure_future(collect(client.send_message(user("hi", to=to))))
+        assert (await group.wait_for(n))[-1]["to"] == ["*"], to
+        running.cancel()
+
+
+async def test_a_to_that_is_no_recipient_never_goes_to_everyone(setup: Any) -> None:
+    _adapter, group, client = setup
+    for to in (1, {"identity": PEER}, [PEER, 1], [PEER] * 51, False):
+        events = [e async for e in client.send_message(user("hi", to=to))]
+        last = events[-1].status_update
+        assert last.status.state == TaskState.TASK_STATE_FAILED, to
+        text = last.status.message.parts[0].text
+        assert text.startswith("not sent: bad_request: metadata.to must be"), to
+        assert "untrusted" not in last.metadata
+    assert group.sent == []
+
+
+async def test_a_member_named_by_its_short_id_answers(setup: Any) -> None:
+    """Replies carry the identity, which the send's receipt gives."""
+    adapter, group, client = setup
+    group.identity = PEER
+    short = "cd59-3c15-df4c-cccc"
+    running = asyncio.ensure_future(collect(client.send_message(user("you", to=short))))
+    (sent,) = await group.wait_for(1)
+    assert (sent["to"], sent["addressee"]) == ([short], [short])
+    body = convert.to_json(convert.agent_text("me", GID))
+    await answer(
+        adapter,
+        reply("sent-1", "a2a.message", body, sender="ac:v0:other"),
+        reply("sent-1", "a2a.message", body, n=1),
+    )
+    (event,) = await asyncio.wait_for(running, 5)
+    assert event.message.metadata["sender"] == PEER
 
 
 async def test_task_events_and_a_closing_message(setup: Any) -> None:
@@ -475,7 +532,7 @@ async def test_a_cancel_names_the_bound_instance(setup: Any, rng: random.Random)
 
 async def test_cancel_before_any_reply_and_when_the_cancel_cannot_be_sent(setup: Any) -> None:
     adapter, group, client = setup
-    stream = aiter(client.send_message(user("long", to=5)))  # a bad `to` means "*"
+    stream = aiter(client.send_message(user("long")))
     first_event = asyncio.ensure_future(anext(stream))
     (sent,) = await group.wait_for(1)
     assert sent["to"] == ["*"]

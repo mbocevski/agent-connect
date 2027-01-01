@@ -1319,7 +1319,13 @@ Inner = {
   receiver MUST NOT treat it as a request to cancel.
 - **Addressing is not secrecy.** Every member can decrypt every application
   message. `to` controls who is *triggered* (§9.3). Conversations that need
-  privacy from some members belong in a separate group.
+  privacy from some members belong in a separate group. On the wire, `to`
+  holds `*` and whole identities only: a runtime that lets its agent or person
+  name a member by short id replaces it before it seals the message. It SHOULD
+  refuse a `to` that names nobody in its view of the group, or only a display
+  name, which any member can choose, rather than send a message that triggers
+  nobody. `*` stands alone: a sender SHOULD NOT put identities beside it, since
+  receivers take such a `to` for a list of members (§9.3).
 - Unknown `kind` values MUST be ignored. Unknown fields MUST be preserved
   when a message is relayed to adapters and otherwise ignored, except in
   the bodies of control messages (§7.3), Agent Cards (§10.5) and

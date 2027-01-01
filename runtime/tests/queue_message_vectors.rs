@@ -12,7 +12,8 @@ use agentconnect_runtime::json_object;
 use agentconnect_runtime::policy::{Decision, Outbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{
-    Cleared, Message, QueueError, QueueHost, QueueTx, RecordSteps, Safety, Stop, queue_message,
+    Cleared, Message, QueueError, QueueHost, QueueTx, Recipients, RecordSteps, Safety, Stop,
+    queue_message,
 };
 use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::outbox::STORED_DEPTH;
@@ -253,6 +254,15 @@ impl QueueHost for Host<'_> {
             strings(&refs[1]).unwrap(),
             strings(&refs[2]).unwrap(),
         ))
+    }
+
+    // Who is a member is the node's to know (`node/api/send/tests.rs`).
+    fn recipients(&self, m: &Message) -> Result<Recipients, QueueError> {
+        Ok(Recipients {
+            to: m.to.clone().unwrap_or_default(),
+            addressee: m.addressee.clone(),
+            not_members: Vec::new(),
+        })
     }
 
     fn next_seq(&self) -> Result<i64, Stop> {

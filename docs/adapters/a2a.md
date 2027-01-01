@@ -378,16 +378,24 @@ exactly one other member and has that member's card.
 
 ### Addressing
 
-On the group path, `metadata.to` (one identity or a list) picks the
-recipients. Without it the message goes to `["*"]`, which in a `mention`
+On the group path, `metadata.to` (one member or a list of at most 50) picks the
+recipients, each by its identity (`ac:v0:…`) or short id
+(`cd59-3c15-df4c-cccc`), never by name. Whoever isn't in the group fails the
+task at once with `not sent: unknown_recipient: …`, and a short id that several
+members share with `not sent: ambiguous_recipient: …`: nothing is sent, and the
+text says what is allowed and names up to 10 members. Their names are their own
+claims, so the text says that they are data, and the event's `metadata` has
+`untrusted: true`, as a reply's has. A `metadata.to` of another type, or `*`
+beside members, fails with `not sent: bad_request: …`. Without it, or if it is
+empty (`""` or `[]`), the message goes to `["*"]`, which in a `mention`
 group triggers nobody (SPEC §9.3); address a member in groups of three or
 more. On a member path, messages go to that member only. A request that names
-one member, on its path or as the only identity in `metadata.to`, is sent with
+one member, on its path or as the only one in `metadata.to`, is sent with
 that member as its `addressee` (SPEC §9.3): it alone is triggered, and the
-other members' agents get it as context. Several identities in `metadata.to`
+other members' agents get it as context. Several members in `metadata.to`
 follow the group's floor rules. `metadata.instance`
 (an instance id from the group view) picks one instance of the recipients;
-a malformed one fails the task with `not sent: bad_request`
+a malformed one fails the task with `not sent: bad_request: …`
 ([groups.md](../groups.md#addressing-one-instance)).
 
 The facade sends agent-originated `a2a.message`s, so the daemon's loop guard
@@ -397,7 +405,7 @@ and rate limits apply to them.
 
 - Only a member the request asked answers it (SPEC
   [§9.3](../../SPEC.md#93-floor-control-and-triggering)): a request that
-  names one member (the member path, or one identity in `metadata.to`)
+  names one member (the member path, or one in `metadata.to`)
   takes that member's answers only, in every floor mode, and any other
   request those of the members it triggered. Every member reads the request; an
   answer from anyone else never stands in for the member asked, nor binds the
@@ -408,6 +416,9 @@ and rate limits apply to them.
 - Status and artifact events from the first instance that answers make up
   the facade's task. Events from other members, and from the other
   instances of that member (replicas run tasks of their own), are dropped.
+  A follow-up to a member that has left fails at once with
+  `not sent: unknown_recipient: …`. To let the others read it, send a new
+  message to `*`.
   Follow-ups on the task and its cancel carry `metadata.instance`, so only
   that instance is triggered.
 - The facade's task ids are its own. The peer's `taskId` is kept end to end

@@ -79,6 +79,7 @@ from agentconnect import isolation, log
 from agentconnect.a2a_adapter import cards, convert
 from agentconnect.a2a_adapter.serve import LoopbackServer, UnixServer
 from agentconnect.adapter import SendReceipt
+from agentconnect.runtime import RECIPIENT_CODES, ApiError
 
 if TYPE_CHECKING:
     from agentconnect.a2a_adapter.adapter import A2AAdapter
@@ -133,12 +134,34 @@ class _GroupContext(SimpleRequestContextBuilder):
         return await super().build(context, params, task_id, chosen, task)
 
 
-def _to_list(raw: Any) -> list[str] | None:
-    if isinstance(raw, str) and raw:
+def _to_list(raw: Any) -> list[str]:
+    """``metadata.to``: one recipient or a list; an empty one is everyone.
+    Anything else is refused, as the message would go to everyone without it."""
+    if raw is None or raw in ("", []):
+        return ["*"]
+    if isinstance(raw, str):
         return [raw]
-    if isinstance(raw, list) and 0 < len(raw) <= MAX_TO and all(isinstance(x, str) for x in raw):
+    if isinstance(raw, list) and len(raw) <= MAX_TO and all(isinstance(x, str) for x in raw):
         return [str(x) for x in raw]
-    return None
+    msg = f"metadata.to must be one recipient or a list of at most {MAX_TO}"
+    raise ApiError(400, "bad_request", msg)
+
+
+def _identity(one: str | None, sent: str) -> str | None:
+    """The identity of the one member a request names, which its replies
+    carry, as the request may name it by short id."""
+    return sent.to[0] if one is not None and isinstance(sent, SendReceipt) and sent.to else one
+
+
+def _not_sent(e: Exception) -> tuple[str, bool]:
+    """What a task says about a send that failed, and whether that has names
+    that peers chose. A refused recipient comes with who is there, so that the
+    next try can be right."""
+    code = getattr(e, "code", type(e).__name__)
+    untrusted = code in RECIPIENT_CODES
+    if untrusted or code == "bad_request":
+        return f"not sent: {code}: {e}", untrusted
+    return f"not sent: {code}", False
 
 
 def _refused_state(state: TaskState | None) -> TaskState:
@@ -163,12 +186,11 @@ class BridgeExecutor(AgentExecutor):
         if self._member is not None:
             return [self._member]
         meta = convert.to_json(msg).get("metadata")
-        to = _to_list(meta.get("to")) if isinstance(meta, dict) else None
-        return to or ["*"]
+        return _to_list(meta.get("to") if isinstance(meta, dict) else None)
 
     def _one(self, to: list[str], follow_up: bool) -> str | None:
         """The one member a request names, on its path or as the only
-        identity in metadata.to: it alone is triggered (SPEC 9.3), and only
+        one in metadata.to: it alone is triggered (SPEC 9.3), and only
         its replies answer the request. A follow-up goes to its task's
         responder as before."""
         if self._member is not None or follow_up:
@@ -213,7 +235,7 @@ class BridgeExecutor(AgentExecutor):
         if sent is None:
             return
         msg_id, one = sent
-        self._facade.wait(msg_id, replies, one)
+        self._facade.wait(msg_id, replies, _identity(one, msg_id))
         task_mode = context.current_task is not None
         try:
             if isinstance(msg_id, SendReceipt) and msg_id.held:
@@ -360,7 +382,13 @@ class BridgeExecutor(AgentExecutor):
         await queue.enqueue_event(task)
 
     async def _status(
-        self, queue: EventQueue, context: RequestContext, state: TaskState, text: str
+        self,
+        queue: EventQueue,
+        context: RequestContext,
+        state: TaskState,
+        text: str,
+        *,
+        untrusted: bool = False,
     ) -> None:
         ctx_id = self._ctx(context)
         event = TaskStatusUpdateEvent(
@@ -368,6 +396,8 @@ class BridgeExecutor(AgentExecutor):
             context_id=ctx_id,
             status=TaskStatus(state=state, message=convert.agent_text(text, ctx_id)),
         )
+        if untrusted:  # as a forwarded reply says it
+            event.metadata.update({"untrusted": True})
         await queue.enqueue_event(event)
 
     @override
@@ -697,23 +727,25 @@ class Facade:
     ) -> tuple[str, str | None] | None:
         if bound is not None:
             body["taskId"] = bound.remote_task_id
-        to = [bound.responder] if bound is not None else executor._recipients(msg)
+        # A follow-up goes to the instance running the task (SPEC 9.4).
         instance = None if bound is None else bound.instance
-        one = executor._one(to, bound is not None)
-        addressee = [one] if one is not None and bound is None else None
         paused = self.adapter.facade_pause(executor._group_id)
         if paused is not None:
             await executor._start_task(context, queue)
             await executor._status(queue, context, _refused_state(state), paused)
             return None
         try:
+            to = [bound.responder] if bound is not None else executor._recipients(msg)
+            one = executor._one(to, bound is not None)
+            addressee = [one] if one is not None and bound is None else None
             msg_id = await self.adapter.send_to_group(
                 executor._group_id, body, to, instance=instance, addressee=addressee
             )
         except Exception as e:
-            code = getattr(e, "code", type(e).__name__)
+            text, untrusted = _not_sent(e)
+            failed = TaskState.TASK_STATE_FAILED
             await executor._start_task(context, queue)
-            await executor._status(queue, context, TaskState.TASK_STATE_FAILED, f"not sent: {code}")
+            await executor._status(queue, context, failed, text, untrusted=untrusted)
             return None
         return msg_id, one
 

@@ -346,6 +346,7 @@ class Receipt:
     def __init__(self, *, held: bool, refuse: Exception | None = None) -> None:
         self.msg_id, self.held = "m9", held
         self.hold_id = "h9" if held else None
+        self.to = ["ac:v0:b"]
         self.refuse, self.withdrawn = refuse, 0
 
     def withdraw(self) -> None:
@@ -379,7 +380,7 @@ async def test_an_adapters_send_reaches_the_node_and_answers_a_receipt() -> None
     send = await _send_of(node)
     got = await send("g1", {"text": "hé"}, ["*"], "a2a.task", ["m1"], addressee=["b"], instance="i")
     assert isinstance(got, SendReceipt)
-    assert (got, got.held, got.hold_id) == ("m9", True, "h9")
+    assert (got, got.held, got.hold_id, got.to) == ("m9", True, "h9", ("ac:v0:b",))
     (((group, body, *rest), named),) = sent
     assert (group, json.loads(body)) == ("g1", {"text": "hé"})
     assert rest == [["*"], "a2a.task", ["m1"]]

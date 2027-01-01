@@ -4925,9 +4925,9 @@ def test_every_cli_member_view_uses_member_label_and_fits_100_columns(  # noqa: 
     assert f"[{s3}] (no name; not verified, let in by a rule: pinned)" in intro_out
 
     # 6. send's echo: names addressed recipients through _member_label.
-    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m-echo", "status": "queued"}
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m-echo", "to": [p2.id]}
     send_out = fake.run("send", GID, "hello", "--to", p2.id).stdout
-    assert f'Sent m-echo to "Helper, Priya\'s reviewer" [{s2}] (verified).' in send_out
+    assert f'Sent m-echo, addressed to "Helper, Priya\'s reviewer" [{s2}] (verified).' in send_out
 
     # 7. Ambiguous short id advises fingerprint or identity, never short id.
     colliding = group_info(members=1)
@@ -5055,40 +5055,74 @@ def test_a_name_that_begins_with_another_is_not_broken(swapped: bool) -> None:
     assert " ".join(line.strip() for line in lines) == text
 
 
-def test_send_reaches_whom_it_names(fake: Fake) -> None:
-    """A short id or a fingerprint goes out as the identity; whoever isn't a
-    member is refused, and nothing is sent."""
+def test_send_prints_whom_the_daemon_sent_it_to(fake: Fake) -> None:
+    """The daemon says who `--to` is; the CLI passes it on as it was given."""
     other = "ac:v0:other"
     info = group_info(verified=True)
     info["members"].append({**member(other), "display_name": "Helper"})
     fake.routes[f"GET /v0/groups/{GID}"] = info
-    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1"}
+    path = f"POST /v0/groups/{GID}/messages"
     short = _short_for(BOB)
-    for ref in (BOB, short, f"[{short}]", _fp_for(BOB)):
+    fake.routes[path] = {"msg_id": "m1", "to": [BOB]}
+    for ref in (BOB, f"[{short}]"):
         out = fake.run("send", GID, "hi", "--to", ref)
-        assert out.stdout.startswith(f'Sent m1 to "bob" [{short}] (verified).\n'), ref
-        assert fake.posts("/messages")[-1][1]["to"] == [BOB], ref
-    out = fake.run("send", GID, "hi", "--to", short, "--to", _short_for(other)).stdout
-    assert f'to "bob" [{short}] (verified), "Helper" [{_short_for(other)}] (not verified).' in out
-    assert fake.posts("/messages")[-1][1]["to"] == [BOB, other]
+        assert out.stdout.startswith(f'Sent m1, addressed to "bob" [{short}] (verified).\n'), ref
+        assert fake.posts("/messages")[-1][1]["to"] == [ref]
+    fake.routes[path] = {"msg_id": "m1", "to": [BOB, other, "ac:v0:left"]}
+    out = " ".join(fake.run("send", GID, "hi", "--to", "x").stdout.split())
+    assert f'"bob" [{short}] (verified), "Helper" [{_short_for(other)}] (not verified)' in out
+    assert "ac:v0:left" in out  # gone from the list by now
+    fake.routes[path] = {"msg_id": "m1"}
     assert fake.run("send", GID, "hi", "--to", "*").stdout.startswith("Sent m1.\n")
     assert fake.posts("/messages")[-1][1]["to"] == ["*"]
-    fake.run("send", GID, "hi", "--to", "*", "--to", short)
-    assert fake.posts("/messages")[-1][1]["to"] == ["*", BOB]
-
-    sent = len(fake.posts("/messages"))
-    for ref, code, error in (
-        ("Helper", 2, "bad_args"),
-        ("nobody", 2, "bad_args"),
-        ("", 2, "bad_args"),
-        ("ac:v0:nobody", 1, "not_found"),
-        ("0" * 16, 1, "not_found"),
-    ):
-        status, err = fake.json("send", GID, "hi", "--to", BOB, "--to", ref)
-        assert (status, err["error"]["code"]) == (code, error), ref
+    # The group can't be read after the send: the identity is all there is.
+    fake.routes[path] = {"msg_id": "m1", "to": [BOB]}
     fake.routes[f"GET /v0/groups/{GID}"] = ApiClientError(500, "internal", "x")
-    assert fake.json("send", GID, "hi", "--to", short)[0] == 1
-    assert len(fake.posts("/messages")) == sent
+    assert fake.run("send", GID, "hi", "--to", short).stdout == f"Sent m1, addressed to {BOB}.\n"
+
+
+def test_send_says_whom_it_triggers_if_that_isnt_whom_it_names(fake: Fake) -> None:
+    other = "ac:v0:other"
+    info = group_info(verified=True)
+    info["members"].append({**member(other), "display_name": "Helper"})
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    bob = f'"bob" [{_short_for(BOB)}] (verified)'
+    helper = f'"Helper" [{_short_for(other)}] (not verified)'
+    for mode, to, triggers, line in (
+        ("mention", [BOB], [BOB], None),
+        ("free", None, [other, BOB], None),
+        ("free", [BOB], [BOB, other], "every other member's agent (floor mode: free)"),
+        ("mention", None, [], "nobody's agent (floor mode: mention)"),
+        ("moderated", [BOB], [], "nobody's agent (floor mode: moderated)"),
+        ("moderated", None, [BOB], f"the agent of {bob} (floor mode: moderated)"),
+        ("moderated", [BOB], [other], f"the agent of {helper} (floor mode: moderated)"),
+    ):
+        info["floor"] |= {"mode": mode}
+        answer = {"msg_id": "m1", "triggers": triggers} | ({"to": to} if to is not None else {})
+        fake.routes[f"POST /v0/groups/{GID}/messages"] = answer
+        lines = fake.run("send", GID, "hi").stdout.splitlines()
+        said = [text for text in lines if text.startswith("It triggers ")]
+        assert said == ([] if line is None else [f"It triggers {line}."]), (mode, to)
+    code, data = fake.json("send", GID, "hi")
+    assert (code, data["to"], data["triggers"]) == (0, [BOB], [other])
+    assert conforms(data, SCHEMAS["send"])
+    # A daemon that doesn't say it, and a group that can't be read.
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1", "to": [BOB]}
+    assert "It triggers" not in fake.run("send", GID, "hi").stdout
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1", "triggers": []}
+    fake.routes[f"GET /v0/groups/{GID}"] = ApiClientError(500, "internal", "x")
+    assert fake.run("send", GID, "hi").stdout == "Sent m1.\n"
+
+
+def test_send_shows_the_daemons_refusal_of_a_recipient(fake: Fake) -> None:
+    said = f'nothing was sent: "bob" is no member\'s id. Members: "bob" [{_short_for(BOB)}]'
+    refusal = ApiClientError(404, "unknown_recipient", said)
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = refusal
+    code, err = fake.json("send", GID, "hi", "--to", "bob")
+    assert (code, err["error"]) == (1, {"code": "unknown_recipient", "message": said})
+    shown = fake.run("send", GID, "hi", "--to", "bob")
+    assert shown.exit_code == 1
+    assert said in " ".join(shown.output.split())
 
 
 def test_the_whole_fingerprint_and_identity_are_shown(held: Fake) -> None:
@@ -5216,7 +5250,7 @@ def test_no_line_of_a_view_is_wider_than_100_columns(held: Fake, name: str) -> N
     conn = {**CONNECTION, "group_id": GID, "identity": bob, "display_name": name}
     conn |= {"fingerprint": _fp_for(bob), "introducer": me}
     held.routes["GET /v0/trust/connections"] = {"connections": [conn]}
-    held.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m" * 22}
+    held.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m" * 22, "to": [bob, me]}
     held.routes[f"GET /v0/groups/{GID}/messages"] = {}
     for args in (
         ("groups", "show", GID),
@@ -5267,13 +5301,6 @@ def test_a_line_breaks_only_where_it_is_too_wide() -> None:
         fits = f"{text}{'x' * (99 - 20 * columns_of)}"
         assert cli._wrapped(f"  {fits[:-3]} y") == f"  {fits[:-3]} y", wide
         assert cli._wrapped(f"  {fits[:-2]} y") == f"  {fits[:-2]}\n    y", wide
-
-
-def test_send_to_an_ended_group_is_left_to_the_daemon(fake: Fake) -> None:
-    fake.routes[f"GET /v0/groups/{GID}"] = group_info(members=1) | {"status": "left"}
-    fake.routes[f"POST /v0/groups/{GID}/messages"] = ApiClientError(404, "not_found", "ended")
-    code, err = fake.json("send", GID, "hi", "--to", BOB)
-    assert (code, err["error"]["message"]) == (1, "ended")
 
 
 def test_a_member_that_isnt_listed_has_the_rule_that_connected_it(fake: Fake) -> None:

@@ -41,8 +41,17 @@ from agentconnect.config import AGENT_NAME, ConfigSource, load_source, named_dat
 from agentconnect.mcp import events
 from agentconnect.mcp.backend import INTERRUPTED, ToolError
 from agentconnect.mcp.session import Session, current_request
-from agentconnect.mcp.tools import BY_NAME, HUMAN_ONLY_NOTE, INSTRUCTIONS, TOOLS, Tool, call
+from agentconnect.mcp.tools import (
+    BY_NAME,
+    HUMAN_ONLY_NOTE,
+    INSTRUCTIONS,
+    TOOLS,
+    UNTRUSTED_NOTE,
+    Tool,
+    call,
+)
 from agentconnect.runtime import (
+    RECIPIENT_CODES,
     Clock,
     Config,
     ConfigError,
@@ -208,6 +217,8 @@ async def call_tool(
         error: dict[str, Any] = {"code": e.code, "message": str(e)}
         if e.code == "human_only":
             error["hint"] = HUMAN_ONLY_NOTE
+        elif e.code in RECIPIENT_CODES:  # its message has names from peers
+            error["hint"] = UNTRUSTED_NOTE
         finished = True
         return _result({"error": error}, error=True)
     finally:

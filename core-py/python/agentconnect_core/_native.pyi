@@ -249,6 +249,9 @@ class AdapterReceipt:
     def held(self) -> bool: ...
     @property
     def hold_id(self) -> str | None: ...
+    @property
+    def to(self) -> list[str]:
+        """The identities its ``to`` named; empty for everyone."""
     def withdraw(self) -> None:
         """Take this message back if it is still held for the human.
         Raises ``AdapterSendError``."""

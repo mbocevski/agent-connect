@@ -858,7 +858,7 @@ async def test_an_adapters_send_goes_out_as_the_agents(tmp_path: Path) -> None:
     node, _, gid = await _in_a_group(tmp_path, face)
     receipt = face.send(gid, BODY)
     assert receipt.msg_id
-    assert (receipt.held, receipt.hold_id) == (False, None)
+    assert (receipt.held, receipt.hold_id, receipt.to) == (False, None, [])
     receipt.withdraw()  # nothing was held: nothing to take back
     with pytest.raises(ac.AdapterSendError, match="no such active group") as unknown:
         face.send("Z3JvdXAtb25lLXRlc3Q", BODY)

@@ -267,6 +267,7 @@ def _sender(send: AdapterSend) -> OutboundSend:
             receipt.msg_id,
             held=receipt.held,
             hold_id=receipt.hold_id,
+            to=receipt.to,
             withdraw=withdraw if receipt.held else None,
         )
 

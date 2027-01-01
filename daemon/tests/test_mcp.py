@@ -395,7 +395,7 @@ async def test_attach_calls_the_owner_with_the_agent_token(owned: Path) -> None:
     await s.accept("https://x/#y", "me")
     await s.accept("https://x/#y", None)
     await s.send("g", "hi", ["*"], ["m0"])
-    await s.send("g", "hi", ["*"], None)
+    await s.send("g", "hi", ["*"], None, ["b"])
     await s.groups()
     await s.leave("g")
     await s.events(3, "g")
@@ -410,6 +410,8 @@ async def test_attach_calls_the_owner_with_the_agent_token(owned: Path) -> None:
     paths = [(r.method, r.url.path) for r in owner.requests]
     assert ("POST", "/v0/groups/g/messages") in paths
     assert ("POST", "/v0/knocks") in paths
+    sends = [json.loads(r.content) for r in owner.requests if r.url.path == "/v0/groups/g/messages"]
+    assert [body.get("addressee") for body in sends] == [None, ["b"]]
     searches = [
         json.loads(r.content) for r in owner.requests if r.url.path == "/v0/listings/search"
     ]

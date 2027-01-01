@@ -245,9 +245,14 @@ class Session:
         return await self._call("accept", url, display_name)
 
     async def send(
-        self, group: str, text: str, to: Sequence[str], reply_to: Sequence[str] | None
+        self,
+        group: str,
+        text: str,
+        to: Sequence[str],
+        reply_to: Sequence[str] | None,
+        addressee: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        return await self._call("send", group, text, to, reply_to)
+        return await self._call("send", group, text, to, reply_to, addressee)
 
     async def groups(self) -> dict[str, Any]:
         return await self._call("groups")

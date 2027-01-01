@@ -35,16 +35,18 @@ use crate::after_commit;
 use crate::errors::ApiError;
 use crate::floor::addressed_to_me;
 use crate::inbound::Failure;
-use crate::limits::{TASK_UPDATE_KINDS, U32_MAX};
+use crate::limits::{MAX_RECIPIENTS, TASK_UPDATE_KINDS, U32_MAX};
 use crate::make::{REQUEST_KINDS, request_task};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::policy::{Decision, TERMINAL_STATES, acts_on, task_of, task_state};
 use crate::pyjson::{self, Json};
+use crate::recipients::{self, Candidate};
 use crate::send::{
-    self, Cleared, MAX_REPLY_TO, Message, QueueError, QueueHost, QueueTx, RecordSteps, Safety, Stop,
+    self, Cleared, MAX_REPLY_TO, Message, QueueError, QueueHost, QueueTx, Recipients, RecordSteps,
+    Safety, Stop,
 };
 use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
-use crate::store::{self, GroupRow, inbox, members, outbox, tasks, trust};
+use crate::store::{self, GroupRow, MemberRow, inbox, members, outbox, tasks, trust};
 
 /// What queueing keeps on the node.
 #[derive(Default)]
@@ -459,6 +461,8 @@ struct Sender<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     seam: Cell<Option<&'static str>>,
     /// A store failure a question that can't fail met, if one did.
     failure: RefCell<Option<Failure>>,
+    /// Whom the message is for, once that is settled.
+    recipients: RefCell<Recipients>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
@@ -539,6 +543,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
+    /// The members of `rows`, as the group's view shows them, and this
+    /// identity as the sender.
+    fn candidates(&self, group_id: &str, rows: Vec<MemberRow>) -> Result<Vec<Candidate>, Stop> {
+        rows.into_iter()
+            .map(|r| {
+                if r.identity == self.me {
+                    let others = r.instances.len() > 1;
+                    return Ok(Candidate::own(r.identity, r.display_name, others));
+                }
+                let (trust, anchor) = self
+                    .stored(|tx| super::decide::trust_of(tx, group_id, &r.identity, r.verified))?;
+                let state = crate::names::sender_state(r.verified, None, &trust, anchor.as_deref());
+                Ok(Candidate::new(r.identity, r.display_name, state))
+            })
+            .collect()
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T, M> {
     fn me(&self) -> &str {
         &self.me
@@ -589,6 +612,41 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
         }
         let task_refs = if named_any { refs.clone() } else { Vec::new() };
         Ok((hop, refs, task_refs))
+    }
+
+    fn recipients(&self, m: &Message) -> Result<Recipients, QueueError> {
+        let everyone = |to: &String| to == recipients::EVERYONE;
+        let to = m.to.as_deref().unwrap_or_default();
+        if to.len() > MAX_RECIPIENTS {
+            let message = format!("to must list at most {MAX_RECIPIENTS} members");
+            return Err(QueueError::Refused(ApiError::new(
+                400,
+                "bad_request",
+                message,
+            )));
+        }
+        let mut out = Recipients {
+            to: to.to_vec(),
+            ..Recipients::default()
+        };
+        if to.len() > 1 || !to.iter().all(everyone) || m.addressee.is_some() {
+            let rows = self.stored(|tx| members::of(tx, &m.group_id))?;
+            let members: Vec<String> = rows.iter().map(|r| r.identity.clone()).collect();
+            let fingerprint = |identity: &str| crate::trust::identity_fingerprint(identity).ok();
+            out.to = match recipients::resolve(to, &members, fingerprint) {
+                Ok(to) => to,
+                Err(unresolved) => {
+                    let members = self.candidates(&m.group_id, rows)?;
+                    return Err(QueueError::Refused(unresolved.refusal(members)));
+                }
+            };
+            if let Some(addressee) = &m.addressee {
+                let (all, gone) = recipients::resolve_known(addressee, &members, fingerprint);
+                (out.addressee, out.not_members) = (Some(all), gone);
+            }
+        }
+        self.recipients.replace(out.clone());
+        Ok(out)
     }
 
     /// The next per-instance inner `seq` (`Store.next_seq`), in the
@@ -740,13 +798,14 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
         self.queue(m).map_err(Failure::from)
     }
 
-    /// [`Self::queue_message`], with the port of the seam a step hit, if
-    /// one did: a route answers it `501 not_ported`, naming the port.
+    /// [`Self::queue_message`] for a caller's send, with whom it is for, and
+    /// the port of the seam a step hit, if one did: a route answers it `501
+    /// not_ported`, naming the port.
     pub(super) fn queue_message_seamed(
         &self,
         m: &Message,
-    ) -> (Result<Queued, Failure>, Option<&'static str>) {
-        match self.queue(m) {
+    ) -> (Result<(Queued, Recipients), Failure>, Option<&'static str>) {
+        match self.queue_for(m) {
             Err(Unsent::Seam(port)) => (Err(not_ported(port)), Some(port)),
             other => (other.map_err(Failure::from), None),
         }
@@ -759,15 +818,21 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     ///
     /// [`Unsent`].
     pub(super) fn queue(&self, m: &Message) -> Result<Queued, Unsent> {
+        self.queue_for(m).map(|(queued, _)| queued)
+    }
+
+    fn queue_for(&self, m: &Message) -> Result<(Queued, Recipients), Unsent> {
         let sender = Sender {
             t: self,
             me: self.node.me(),
             instance: format!("{:016x}", self.node.instance().instance_id()),
             seam: Cell::new(None),
             failure: RefCell::new(None),
+            recipients: RefCell::default(),
         };
         let queued = send::queue_message(&sender, m);
-        sender.answer(queued)
+        let recipients = sender.recipients.take();
+        Ok((sender.answer(queued)?, recipients))
     }
 }
 
@@ -1719,6 +1784,7 @@ mod tests {
             instance: format!("{:016x}", t.node.instance().instance_id()),
             seam: Cell::new(None),
             failure: RefCell::new(None),
+            recipients: RefCell::default(),
         }
     }
 

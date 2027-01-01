@@ -95,7 +95,10 @@ async def test_send_triggers_the_member_that_it_names(cluster: Cluster) -> None:
     await cluster.invite(ann, carol, gid)
     await converged([ann, bob, carol], gid)
     short = identity_short_id(bob.me)
-    for n, ref in enumerate((bob.me, short, f"[{short}]")):
+    info = ann.group_info(gid)
+    assert info is not None
+    (fingerprint,) = (m["fingerprint"] for m in info["members"] if m["identity"] == bob.me)
+    for n, ref in enumerate((bob.me, short, f"[{short}]", fingerprint)):
         said = await cli("send", gid, f"task {n}", "--to", ref)
         assert f"[{short}] (verified).\n" in said
 
@@ -109,11 +112,58 @@ async def test_send_triggers_the_member_that_it_names(cluster: Cluster) -> None:
         assert (got(bob), got(carol)) == ([True], [False]), ref
 
     before = len(carol.adapter.deliveries)
-    assert "is a display name" in await cli("send", gid, "lost", "--to", "bob")
-    assert "is not a member of this group" in await cli("send", gid, "lost", "--to", "0" * 16)
+    for lost in ("bob", "0" * 16):
+        said = " ".join((await cli("send", gid, "lost", "--to", lost)).split())
+        assert "nothing was sent: " in said
+        assert f'"bob" [{short}] (verified)' in said
     await cli("send", gid, "the last")
     await carol.wait(lambda: "the last" in json.dumps(carol.adapter.deliveries[-1].body))
     assert len(carol.adapter.deliveries) == before + 1
+
+
+async def test_send_says_whom_it_triggers_in_every_floor_mode(cluster: Cluster) -> None:
+    """The answer's ``triggers`` are those whose agents it did trigger."""
+    ann, bob, gid, cli = await _pair(cluster)
+    carol = await cluster.node("carol")
+    await cluster.invite(ann, carol, gid)
+    await converged([ann, bob, carol], gid)
+    others = (bob, carol)
+    n = 0
+
+    async def sent(*args: str, human: bool = False) -> tuple[set[str], str]:
+        nonlocal n
+        n += 1
+        text = f"note {n}."
+        said = await cli("send", gid, text, *args, *(("--as-human",) if human else ()))
+
+        def got(node: Node) -> list[bool]:
+            return [
+                d.addressed_to_me for d in node.adapter.deliveries if text in json.dumps(d.body)
+            ]
+
+        for node in others:
+            await node.wait(lambda node=node: bool(got(node)))
+        return {node.name for node in others if got(node) == [True]}, " ".join(said.split())
+
+    assert (await sent("--to", bob.me))[0] == {"bob"}
+    whom, said = await sent()
+    assert (whom, "nobody's agent (floor mode: mention)" in said) == (set(), True)
+    whom, said = await sent("--to", "*", human=True)
+    assert (whom, "It triggers" in said) == ({"bob", "carol"}, False)
+    whom = await cli("send", gid, "no", "--as-human", "--to", "*", "--to", bob.me)
+    assert '"*" is everyone' in " ".join(whom.split())
+
+    await ann.change_policy(gid, {"floor": "free"})
+    await converged([ann, bob, carol], gid)
+    whom, said = await sent("--to", bob.me)
+    assert whom == {"bob", "carol"}
+    assert "It triggers every other member's agent (floor mode: free)." in said
+
+    await ann.change_policy(gid, {"floor": "moderated", "floor_moderator": bob.me})
+    await converged([ann, bob, carol], gid)
+    whom, said = await sent("--to", carol.me)
+    assert whom == {"bob"}
+    assert f'It triggers the agent of "bob" [{identity_short_id(bob.me)}] (verified)' in said
 
 
 def _held(node: Node) -> list[dict[str, Any]]:

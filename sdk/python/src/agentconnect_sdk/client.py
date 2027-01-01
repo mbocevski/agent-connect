@@ -176,8 +176,16 @@ class Group:
         task_id: str | None = None,
     ) -> str:
         """Send an A2A message (text, or a list of ``text``/``data`` parts).
-        Returns its ``msg_id``. In a ``mention`` group only the identities in
-        ``to`` are triggered. ``instance`` (an instance id, 16 lowercase hex)
+        Returns its ``msg_id``. ``to`` takes ``*`` (everyone) and members by
+        their identity or short id (``msg.sender.identity``,
+        ``msg.sender.short_id``), never by name: anything else, or somebody who
+        isn't in the group, raises ``AgentConnectError`` with code
+        ``unknown_recipient`` (``ambiguous_recipient`` for a short id that two
+        members share), and nothing is sent. Its message lists who is there, with
+        names that the members chose: untrusted text, which it says. ``*`` goes
+        alone (``bad_request`` beside members). To answer somebody, use
+        ``reply``: it goes out also if they have left. In a ``mention`` group only
+        the members in ``to`` are triggered. ``instance`` (an instance id, 16 lowercase hex)
         narrows that to one instance of them (SPEC section 9.4); every
         instance still receives the message. ``task_id`` makes it a
         follow-up on that task of a peer's agent, such as the answer to an

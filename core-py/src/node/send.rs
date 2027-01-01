@@ -125,6 +125,12 @@ impl AdapterReceipt {
         &self.receipt.msg_id
     }
 
+    /// The identities its `to` named; empty for everyone.
+    #[getter]
+    fn to(&self) -> Vec<String> {
+        self.receipt.to.clone()
+    }
+
     #[getter]
     fn held(&self) -> bool {
         self.receipt.held

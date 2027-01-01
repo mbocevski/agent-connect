@@ -36,6 +36,7 @@ from starlette.routing import Route
 
 from agentconnect.a2a_adapter import A2AAdapter
 from agentconnect.a2a_adapter.serve import LoopbackServer
+from agentconnect.adapter import identity_short_id
 from agentconnect_harness.a2a_agents import (
     AgentServer,
     HelloWorldExecutor,
@@ -202,6 +203,36 @@ async def test_facade_input_required_and_cancel(cluster: Cluster, scripted: Agen
         assert canceled.status.state == TaskState.TASK_STATE_CANCELED
         await asyncio.wait_for(_until(lambda: bool(executor.canceled), executor), WAIT)
         assert executor.canceled == [working.status_update.metadata["remote_task_id"]]
+    finally:
+        await f.http.aclose()
+
+
+async def test_who_isnt_a_member_fails_the_task_at_once(
+    cluster: Cluster, scripted: AgentServer
+) -> None:
+    a, b, gid = await pair(cluster, scripted)
+    f = await open_facade(a, gid)
+    try:
+        short = identity_short_id(b.me)
+        (reply,) = await collect(f.plain.send_message(user("echo hi", to=short)))
+        assert reply.message.metadata["sender"] == b.me
+        said = (await collect(f.client.send_message(user("echo hi", to="Bob"))))[-1].status_update
+        assert said.status.state == TaskState.TASK_STATE_FAILED
+        text = said.status.message.parts[0].text
+        assert text.startswith('not sent: unknown_recipient: nothing was sent: "Bob" is no')
+        assert f"[{short}] (not verified)" in text or f"[{short}] (no name; not" in text
+
+        # A follow-up to whoever ran the task, who has left since.
+        events = await collect(f.client.send_message(user("ask something")))
+        assert states(events)[-1] == "TASK_STATE_INPUT_REQUIRED"
+        await a.remove_member(gid, b.me)
+        await a.wait(lambda: len((a.group_info(gid) or {"members": []})["members"]) == 1)
+        late = user("this one", task_id=events[0].task.id)
+        last = (await collect(f.client.send_message(late)))[-1].status_update
+        assert last.status.state == TaskState.TASK_STATE_FAILED
+        text = last.status.message.parts[0].text
+        assert text.startswith("not sent: unknown_recipient: ")
+        assert text.endswith("There is no other member in this group.")
     finally:
         await f.http.aclose()
 

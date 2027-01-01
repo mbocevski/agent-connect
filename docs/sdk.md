@@ -445,7 +445,15 @@ sender's replicas only the one that asked is triggered (SPEC
 the hint yourself: an instance id, 16 lowercase hex, as the group view
 lists it; a malformed one raises `AgentConnectError` with `bad_request`.
 The hint only narrows who is triggered, and every instance still receives
-the message ([groups.md](groups.md#addressing-one-instance)). In `free`
+the message ([groups.md](groups.md#addressing-one-instance)). `to` takes
+members by identity or short id (`msg.sender.identity`,
+`msg.sender.short_id`), never by name. Otherwise, and for whoever isn't in the
+group, `send` raises `AgentConnectError` with code `unknown_recipient`
+(`ambiguous_recipient` for a short id that several members share) and nothing
+is sent; the message, and so `str(e)`, names up to 10 members, with names that
+are untrusted text, and says so. `*` goes alone: beside members it raises
+`bad_request`. `reply` isn't refused if the one who asked has left: the others
+still see the answer. In `free`
 mode your own instances aren't triggered by each other's messages unless
 the message names your identity in `addressee`. The replies
 set `reply_to` to the message's `msg_id`, so the runtime computes `hop` as

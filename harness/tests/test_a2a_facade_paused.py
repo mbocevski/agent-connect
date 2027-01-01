@@ -25,6 +25,7 @@ from a2a.types import (
 )
 
 from agentconnect.a2a_adapter import A2AAdapter
+from agentconnect.adapter import identity_short_id
 from agentconnect_harness.a2a_agents import (
     AgentServer,
     ScriptedExecutor,
@@ -282,8 +283,17 @@ async def test_a_members_message_past_the_limit_refuses_no_other_call(
     assert len(trio.executor.received) == 3
 
 
-async def test_only_the_asked_members_pause_ends_a_waiting_call(trio: Trio) -> None:
-    waiting = asyncio.ensure_future(collect(trio.f.stream.send_message(req("wait here"))))
+@pytest.mark.parametrize("by_short_id", [False, True])
+async def test_only_the_asked_members_pause_ends_a_waiting_call(
+    trio: Trio, by_short_id: bool
+) -> None:
+    """The member asked is the one of the path, or the one whose short id is
+    in ``metadata.to`` on the group's path."""
+    f, request = trio.f, req("wait here")
+    if by_short_id:
+        f = await open_facade(trio.a, trio.gid)
+        request.message.metadata["to"] = identity_short_id(trio.b.me)
+    waiting = asyncio.ensure_future(collect(f.stream.send_message(request)))
     seen = await trio.executor.wait_for(1)
     asked = str(seen[-1].message.metadata["msg_id"])
     trio.say(trio.c, hop=99, reply_to=[asked])
@@ -296,6 +306,8 @@ async def test_only_the_asked_members_pause_ends_a_waiting_call(trio: Trio) -> N
     assert last.state == TaskState.TASK_STATE_REJECTED
     # In the words of b's pause: c's message, which came first, ended nothing.
     assert last.message.parts[0].text.startswith("the group was paused by a person")
+    if by_short_id:
+        await f.http.aclose()
 
 
 @pytest.mark.parametrize("limit", [1, 3])
