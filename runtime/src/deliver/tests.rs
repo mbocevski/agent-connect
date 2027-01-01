@@ -136,8 +136,8 @@ impl Host for Fake {
     fn hold_if_gone(&self, _: &str, _: &Row) -> Result<Checked, Failure> {
         ok(self.checked)
     }
-    fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
-        ok(())
+    fn put_card(&self, _: &str, _: &Instance, _: i64, _: &Json) -> Result<bool, Failure> {
+        ok(true)
     }
     fn set_display_name(&self, _: &str, _: &str, _: &str) -> Result<(), Failure> {
         ok(())

@@ -313,6 +313,19 @@ pub fn set_held_status(tx: &mut dyn Tx, hold_id: &str, status: &str) -> Result<b
     Ok(changed.changes == 1)
 }
 
+/// A pending held item counts as held at `now`, to be decided until `until`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn renew(tx: &mut dyn Tx, hold_id: &str, now: i64, until: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE held SET created_at = ?, expires_at = ? WHERE hold_id = ? AND status = 'pending'",
+        &[SqlValue::Integer(now), SqlValue::Integer(until), t(hold_id)],
+    )
+    .map(drop)
+}
+
 /// A group's pending holds in one direction (`held_load`), for the held
 /// queue's limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

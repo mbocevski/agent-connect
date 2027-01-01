@@ -465,7 +465,7 @@ async fn a_vote_stays_or_is_told_to_be_void() {
 
 /// The tables whose rows of a group a return leaves alone. Those of an invite
 /// or a connection may end ([`crate::groups::rejoin::returned`]).
-const TABLES_KEPT: [&str; 36] = [
+const TABLES_KEPT: [&str; 37] = [
     "a2a_agent_tasks",
     "a2a_context",
     "adapter_events",
@@ -477,6 +477,7 @@ const TABLES_KEPT: [&str; 36] = [
     "audit",
     "audit_suppressed",
     "auto_connections",
+    "card_names",
     "events",
     "feed",
     "feed_restricted",
@@ -648,6 +649,7 @@ fn value(w: &Trip, table: &str, column: &str, kind: &str) -> String {
     let cat = w.cat.client.instance().identity();
     let text = match (table, column) {
         (_, "group_id") => &w.group,
+        ("card_names", "mailbox") => return format!("'{}'", w.cat.client.instance().mailbox_id()),
         (_, "identity" | "introducer" | "sender" | "peer" | "voter") => cat,
         ("auto_connections", "ended_at" | "ending" | "instances") => return "NULL".into(),
         ("invites" | "joins" | "inbox" | "knocks" | "knock_requests", "status" | "state") => "done",

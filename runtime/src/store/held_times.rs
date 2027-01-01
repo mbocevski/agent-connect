@@ -199,6 +199,16 @@ pub fn note(tx: &mut dyn Tx, hold_id: &str, ran: Ran, now: i64) -> Result<(), St
     Note::new(ran, false).save(tx, hold_id)
 }
 
+/// Note that `hold_id`, held before, counts as held at `now`.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn note_again(tx: &mut dyn Tx, hold_id: &str, ran: Ran, now: i64) -> Result<(), StorageError> {
+    kv::delete(tx, &format!("{FROM}{hold_id}"))?;
+    note(tx, hold_id, ran, now)
+}
+
 /// Note `item` anew, as held now, if its note is lost or can't be right.
 /// Whoever approves a message does this first, so that a window can't start
 /// again at every look: if the note can't be stored, neither can the approval.

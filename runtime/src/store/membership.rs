@@ -376,10 +376,11 @@ pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 20] = [
+const GROUP_TABLES: [&str; 21] = [
     "members",
     "admissions",
     "agent_cards",
+    "card_names",
     "group_safety",
     "task_decisions",
     "listed_peers",
@@ -807,6 +808,21 @@ fn before_return(group_id: &str, identity: &str) -> String {
     format!("{BEFORE_RETURN}/{group_id}/{identity}")
 }
 
+/// The last inbox row of `identity`'s earlier membership in `group_id`, or `0`
+/// if none waits from before its return.
+pub(super) fn before_return_seq(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<i64, StorageError> {
+    let rows = tx.query(
+        "SELECT CAST(value AS INTEGER) FROM kv WHERE key = ?",
+        &[t(&before_return(group_id, identity))],
+    )?;
+    rows.first()
+        .map_or(Ok(0), |r| super::int(&r[0], "kv.value"))
+}
+
 /// These are in the group again, or for the first time. What one had sent
 /// before and still waits here is of its earlier membership. Its place in the
 /// inbox tells: a message is read in its epoch or the next one
@@ -886,7 +902,8 @@ pub fn unverify(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
 
 /// Replace the group's member set with `members`, `(identity, role,
 /// instances)` in the order to write them (`Store.set_members`). Members
-/// that stay keep their display names and verified flags. The identities
+/// that stay keep their display names and verified flags, but a card of a
+/// device that is gone counts no more ([`super::cards`]). The identities
 /// that joined and that are gone, each sorted.
 ///
 /// # Errors
@@ -912,14 +929,12 @@ pub fn set_members(
             .collect();
         gone.sort();
         for identity in &gone {
-            tx.execute(
-                "DELETE FROM members WHERE group_id = ? AND identity = ?",
-                &[t(group_id), t(identity)],
-            )?;
-            tx.execute(
-                "DELETE FROM agent_cards WHERE group_id = ? AND identity = ?",
-                &[t(group_id), t(identity)],
-            )?;
+            for table in ["members", "agent_cards", "card_names"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE group_id = ? AND identity = ?"),
+                    &[t(group_id), t(identity)],
+                )?;
+            }
         }
         for (identity, role, instances) in members {
             tx.execute(
@@ -928,6 +943,7 @@ pub fn set_members(
              instances = excluded.instances",
                 &[t(group_id), t(identity), t(role), dumped(instances)],
             )?;
+            super::cards::only_of(tx, group_id, identity, instances)?;
         }
         let mut joined: Vec<String> = members
             .iter()

@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value};
 
-use super::{bad, int, t, text};
+use super::{bad, int, opt_text, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::{self, Json};
 
@@ -96,7 +96,7 @@ const SECURITY_DROPS: [&str; 7] = [
 ];
 
 /// An audit row: metadata only, never a body (`Safety.audit`'s arguments).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct AuditRow<'a> {
     /// The group, or `""` (a knock, a rule).
     pub group_id: &'a str,
@@ -116,7 +116,15 @@ pub struct AuditRow<'a> {
     pub decision: &'a str,
     /// Why.
     pub reason: &'a str,
+    /// What a name card did to the name that is shown.
+    pub names: Option<&'a super::cards::Named>,
 }
+
+// The names are a peer's words: for the human's reads, never for a log.
+crate::redact::redacting_debug!(AuditRow<'a> {
+    shown: [group_id, at, direction, sender, msg_id, kind, size, decision, reason],
+    hidden: [names],
+});
 
 /// How many audit rows to keep (`audit_add`'s `keep`, `keep_group` and
 /// `keep_sender`); `None` trims nothing that way.
@@ -241,7 +249,7 @@ fn add_and_trim_audit(
     let class = audit_class(row.group_id, row.decision, row.kind, row.reason);
     tx.execute(
         "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
-         reason, class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         reason, class, names) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             t(row.group_id),
             SqlValue::Integer(row.at),
@@ -253,6 +261,9 @@ fn add_and_trim_audit(
             t(row.decision),
             t(row.reason),
             t(class),
+            row.names.map_or(SqlValue::Null, |names| {
+                SqlValue::Text(crate::pyjson::dumps(&names.to_json()))
+            }),
         ],
     )?;
     if class == "security" {
@@ -754,7 +765,8 @@ pub fn transcript(
 }
 
 /// The audit's rows after `after`, of `group_id` or of every group, up to
-/// `limit`, oldest first (`audit`): each row's columns but its class.
+/// `limit`, oldest first (`audit`): each row's columns but its class, and
+/// `names` only where there are some.
 ///
 /// # Errors
 ///
@@ -779,8 +791,8 @@ pub fn audit(
     ];
     let group = group_id.map_or(SqlValue::Null, t);
     let rows = tx.query(
-        "SELECT seq, group_id, at, direction, sender, msg_id, kind, size, decision, reason \
-         FROM audit WHERE seq > ? AND (? IS NULL OR group_id = ?) ORDER BY seq LIMIT ?",
+        "SELECT seq, group_id, at, direction, sender, msg_id, kind, size, decision, reason, \
+         names FROM audit WHERE seq > ? AND (? IS NULL OR group_id = ?) ORDER BY seq LIMIT ?",
         &[
             SqlValue::Integer(after),
             group.clone(),
@@ -798,7 +810,12 @@ pub fn audit(
                 };
                 Ok(((*name).to_owned(), value))
             });
-            Ok(Json::Object(cells.collect::<Result<_, StorageError>>()?))
+            let mut cells = cells.collect::<Result<Vec<_>, StorageError>>()?;
+            if let Some(names) = opt_text(&r[COLUMNS.len()], "audit.names")? {
+                let names = crate::pyjson::loads(names.as_bytes(), 2).map_err(|_| bad("audit"))?;
+                cells.push(("names".to_owned(), names));
+            }
+            Ok(Json::Object(cells))
         })
         .collect()
 }

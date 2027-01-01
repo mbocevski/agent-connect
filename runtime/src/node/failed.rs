@@ -298,6 +298,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     size: i64::try_from(labels.size).unwrap_or(i64::MAX),
                     decision: "drop",
                     reason: PROCESSING_FAILED,
+                    names: None,
                 },
                 self.kept.audit,
             )?;

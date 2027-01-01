@@ -346,6 +346,7 @@ mod tests {
             size: 1,
             decision,
             reason,
+            names: None,
         };
         let keep = AuditKeep {
             total: Some(8),

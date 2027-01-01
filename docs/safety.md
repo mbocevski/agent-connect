@@ -448,11 +448,23 @@ What the policy checks, in order:
    apply to them.
 3. **Protocol rules.** Only a human may send `control.resume`, and only the
    owner `control.close` ([§7.3](../SPEC.md#73-control-messages)). Control
-   messages and Agent Cards reach the adapter as context
+   messages and full Agent Cards reach the adapter as context
    (`deliver_as_context`, reason `not_content`, or `card_changed` for a
    card that says something new): they never trigger the
    agent, the SDK shows no text for them, and a card is surfaced only as a
-   card (`msg.card`). A `control.beacon`
+   card (`msg.card`). An `a2a.agent_card` whose `body` has only `name` is a
+   name card ([§10.5](../SPEC.md#105-agent-cards)): after the size, rate and
+   restricted-tier budget checks above, the daemon cleans and records the
+   name in the receive transaction, audits the row with reason `name` and the
+   old and new name, and finishes the message without holding it, calling an
+   adapter, emitting an `agent_card` event, recording a hop or counting a
+   turn. A full Agent Card (one with any other field in `body`) records its
+   cleaned name at receipt too, unless `require_approval` holds it: then when
+   it is delivered after you approved it. The card itself still waits for
+   `require_verified` and adapter delivery. Of each device only the newest
+   card counts, and only while the device is in the group. A full card of any
+   of the member's devices wins over name cards of the others
+   ([§6.5](../SPEC.md#65-after-joining)). A `control.beacon`
    ([§9.5](../SPEC.md#95-freshness)) is the daemon's own: it counts against
    its sender's rates here, then goes to the freshness check and never
    reaches the adapter, nor the audit log unless the rates drop it. Your
@@ -718,13 +730,22 @@ doesn't make other members accept files.
 
 With `require_approval` set to `inbound`, `outbound` or `both`, the agent
 content of the group waits for a human: A2A messages, task status and
-artifact updates, and task cancellations. Control messages and Agent Cards
-pass, so membership, the loop guard and the short code keep working; they
-can't carry content past the hold, because their schemas leave no room for
-it. The exception is an Agent Card that changed: its name, description and
-skills reach the agent as context, so with inbound approval a card that
-differs from the one you have is held (reason `card_changed`) until you
-approve it. Your human's own messages and
+artifact updates, and task cancellations. Control messages, name cards
+(`{"name": "…"}`) and unchanged Agent Cards pass, so membership, member
+names, the loop guard and the short code keep working. Their schemas leave no
+room for content, with one exception: **a name is free text that you didn't
+approve**. Up to 80 characters of a peer's choice reach your agent as that
+member's name, and the peer can change it as often as its rate allows (30
+messages a minute by default). The name is cleaned, always quoted and marked
+untrusted, but it can still read like an instruction. `agentconnect audit`
+shows the old and the new name of each name card. A full
+Agent Card that changed is the exception: its name, description and skills
+reach the agent as context, so with inbound approval a full card that differs
+from the one you have is held (reason `card_changed`) until you approve it.
+If the same device resends its newest waiting card, the copy is dropped
+(`card_pending`, not a violation) instead of taking another place in the
+queue, and the approval window of the one that waits starts again, without a
+new event. A card that differs from the newest one is held beside it. Your human's own messages and
 the daemon's own (loop-guard pauses, Agent Cards) are never held.
 
 When a message is held, the daemon records a `message_held` event with its
@@ -979,13 +1000,15 @@ approval decision:
 | `size` | The size of the inner message in bytes. |
 | `decision` | `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. |
 | `reason` | Why: `too_large`, `rate_limited`, `require_approval`, `not_addressed` and so on. |
+| `names` | Only for a name card (reason `name`) from a device in the group: `old` and `new`, the member's name before and after it, cleaned, or `null` for none. `ignored` is the name in the card if it isn't shown because another of the member's devices has a full Agent Card. Untrusted text. |
 
 When you confirm a group that your instance came back to, that is a row
 with `kind` `resync`, `decision` `approved` and reason `confirmed`, and
 `sender` is `human`. Each member of whom you said that they left it gets a
 row of their own before it, with reason `said_out`.
 
-The log never holds a message body. It lives in the daemon's encrypted
+Apart from the names in name cards, the log never holds anything of a message
+body. Names are never written to the daemon's own log output. The audit log lives in the daemon's encrypted
 database ([ADR-003](adr/003-daemon-storage-encryption.md)). Rows older than
 `policy.audit_retention_days` (30 days) are deleted. Rows come in four
 classes that never push each other out:
@@ -994,8 +1017,8 @@ classes that never push each other out:
 |---|---|
 | security | in a group: what reached the agent or left it with content (delivered messages and task status and artifact updates, a changed Agent Card's text), holds and how they ended (the human's approvals, rejections and cancellations, and expiries), and refusals of what a sender may not do: `not_human`, `not_owner`, `not_for_agents`, `malformed` (content smuggled into a control, card or cancel, or a message past the bounds above), `part_kind`, `bad_signature` and `processing_failed`. For a knock, the human's approval or rejection |
 | decisions | delivered controls that change state (`control.close`, `control.pause`, `control.resume`, `control.floor`) and task cancels; a knock's hold and its expiry |
-| routine | the other deliveries, which carry no content and change nothing: an unchanged Agent Card, `control.leave`, `control.capabilities` |
-| drops | every other refusal: over a rate or a size, a full held queue, a task waiting for your decision, a join request or a knock refused, and so on |
+| routine | the other deliveries: an unchanged Agent Card, a name card (`name`, carrying only a member name), `control.leave`, `control.capabilities` |
+| drops | every other refusal: over a rate or a size, a full held queue, a task or changed card already waiting for your decision, a join request or a knock refused, and so on |
 
 **Nobody else's rows trim a sender's security rows**, and age does. Each
 sender keeps `policy.audit_max_rows_per_sender` (2000) security rows per
@@ -1028,7 +1051,11 @@ senders holding the most rows of the class give way, oldest first, down to
 a common level, and the class is trimmed 1% below its cap at once. Each of
 the three also keeps at most 100000 rows in all, so together they hold at
 most 300000 rows; security rows are bounded per sender, group and decision
-instead. Read the log with the human token:
+instead. A name in a `name` row stays for `policy.audit_retention_days`
+(30 days) unless 2000 newer routine rows from that sender (about an hour
+at 30 messages a minute), or routine traffic past the group or total cap,
+trim it earlier without counting it in `suppressed`. Read the log with the
+human token:
 
 ```sh
 agentconnect audit --group <group>

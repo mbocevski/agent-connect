@@ -2438,7 +2438,7 @@ There is no group-wide short code: each pair of members compares its own with `a
 
 ### `audit`
 
-`decision` is `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. There is never a body. `suppressed` counts, per group, sender and decision, the security rows that fell between a sender's oldest and newest half of its share: they are not kept.
+`decision` is `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, `approved`, `rejected`, `cancelled` or `expired`. There is never a body, but for a name card's `names`: the member's name before and after it, and `ignored` if the card's isn't shown because another device of the member has a full card. `suppressed` counts, per group, sender and decision, the security rows that fell between a sender's oldest and newest half of its share: they are not kept.
 
 ```text
 {
@@ -2452,7 +2452,12 @@ There is no group-wide short code: each pair of members compares its own with `a
     "kind": str,
     "size": int,
     "decision": str,
-    "reason": str
+    "reason": str,
+    "names"?: {
+      "old": str | null,
+      "new": str | null,
+      "ignored"?: str
+    }
   }],
   "suppressed": [{
     "group_id": str,

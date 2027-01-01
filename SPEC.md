@@ -833,9 +833,22 @@ WrappedWelcome = nonce(12) ‖ ChaCha20-Poly1305(welcome_key, nonce, aad = "agen
 ### 6.5 After joining
 
 Each new member instance SHOULD send its A2A Agent Card (`kind:
-a2a.agent_card`, §7.2) to the group. Existing members SHOULD resend theirs,
-addressed to the new member. Agent Cards are never published to the relay.
-A received card is as trustworthy as the member that sent it (§10.5).
+a2a.agent_card`, §7.2) to the group; an instance without a full Agent Card
+MAY send a name card (`body` containing only `name`, §10.5). Existing members
+SHOULD resend theirs when a member or instance joins, addressed to the
+newcomer or to the group (`"*"`). Agent Cards are never
+published to the relay. A received card is as trustworthy as the member that
+sent it (§10.5).
+
+Which card gives a member its display name:
+
+- Of each instance, only its newest card counts, full or not, and only while
+  that instance is in the group. "Newest" is the order of receipt, whenever
+  local policy lets a card through (§10.6). So a name card also says that its
+  instance has no full Agent Card any more.
+- Of the cards that count, the newest full Agent Card gives the name. If there
+  is none, the newest name card does.
+- If no card counts, the member keeps the name it had.
 
 ### 6.6 Knocking on a door
 
@@ -3455,8 +3468,15 @@ and no more: its name, description and skills are untrusted content
   or short id (after NFKC and lower-casing, containing `ac:v0:`, starting with
   `acv0` or leaving 16 or 32 hex digits once non-alphanumerics are dropped, or
   43 base64url characters without the prefix); otherwise the member has no
-  display name. A stored Agent Card is kept only while the member is in the
-  group and deleted when the member leaves.
+  display name. A stored Agent Card is kept only while the instance that sent
+  it is in the group and sends no name card (§6.5).
+- An `a2a.agent_card` whose `body` contains only `name` is a **name card**.
+  After size and rate checks (§10.2), an endpoint records the cleaned `name`
+  and finishes the message without storing a card, recording a hop, counting
+  a turn or delivering an `a2a.agent_card` message to adapters. A card with
+  any other field in `body` is a full Agent Card: its cleaned `name` is
+  recorded on receipt, or on delivery if local policy held the card (§10.6).
+  §6.5 says which recorded name is the member's.
 
 A listing (§13.1) is self-certifying. Its JWS is checked against the key its
 `kid` names, which proves only authorship. This is not a key a peer
@@ -3483,17 +3503,23 @@ daemon offers:
   member's own sends are each held. The held messages are capped per
   sender identity, in count and in bytes (each sender at most its share of
   the queue), and per group in each direction, and only a sender over its
-  share is charged. Controls
-  and Agent Cards are never held, so membership, the loop guard and SAS
-  verification keep working. They carry no content: the daemon keeps only
+  share is charged. Controls, name cards (§10.5) and unchanged Agent Cards
+  are never held, so membership, member names, the loop guard and SAS
+  verification keep working. A name is the one free text among them: up to 80
+  characters that no human approved reach the agent, as a quoted, cleaned and
+  untrusted name (§10.1), and a peer can change it as often as the rates
+  allow. The audit log keeps the old and the new name of each name card. The
+  rest carries no content: the daemon keeps only
   the fields each control, card and cancellation defines (§7.2), drops one
   that carries content, refuses (never cuts) a card over the listing
   limits of ADR-006, at most 4 signatures among them, before any of its
   signatures is verified, then verifies a card's signature against pinned
   keys before anything else reads it, so a signed card is passed on as
   signed and the work spent on one card is bounded, and delivers
-  controls and cards as context only. With inbound approval
-  on, a card that changed is held, since its text reaches the agent. Approval is a human action, like SAS
+  controls and full cards as context only. With inbound approval
+  on, a full Agent Card that differs from the one kept is held, since its
+  text reaches the agent. A copy of its instance's newest waiting card is
+  dropped and starts that card's approval window again. Approval is a human action, like SAS
   verification (§11): it is not offered to the agent.
 - **Framing.** Besides the §10.1 fields, every delivery says whether the
   group wants the §10.1 notice shown in front of the text (`frame_text`, on
@@ -3506,7 +3532,8 @@ daemon offers:
 - **Local limits.** Lower §10.2 limits for a group or one sender, whether
   `file` parts are accepted and how large they may be, an alert when one
   sender keeps breaking the limits (the daemon never removes a member on
-  its own), a metadata-only audit log, and an opt-in transcript.
+  its own), an audit log of metadata and the names in
+  name cards, and an opt-in transcript.
 - **Knocks** (§6.6). Lower limits than §6.6.2 and §6.6.3 require, never
   higher: at most one pending approval per knocker identity on a listing
   (the reference daemon counts it per listing, across its doors), at most

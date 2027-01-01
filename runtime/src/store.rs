@@ -259,6 +259,7 @@ pub mod admissions;
 pub mod asking;
 pub mod attempts;
 pub mod budgets;
+pub mod cards;
 pub mod clocks;
 pub mod doors;
 pub mod events;

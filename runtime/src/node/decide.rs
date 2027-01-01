@@ -43,6 +43,7 @@ use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
 use crate::pyjson::{self, Json};
 use crate::rules::connections::auto_instances;
 use crate::send::{Admission, Admitted, MAX_REPLY_TO, Stop};
+use crate::store::cards::Named;
 use crate::store::{
     self, GroupRow, MemberRow, admissions, groups, inbox, members, membership, tasks, trust,
 };
@@ -387,6 +388,33 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
             .and_then(|(_, card)| serde_json::from_str::<Value>(&pyjson::dumps(&card)).ok());
         Ok(kept != Some(Value::Object(shaped)))
     }
+
+    /// The newest Agent Card of `sender` that waits for the human's approval,
+    /// if it says the same as `target`, a normalized one. Not this message
+    /// itself, held before it was replayed.
+    fn card_held_in(
+        &self,
+        tx: &dyn Tx,
+        sender: &Instance,
+        msg_id: &str,
+        target: &Value,
+    ) -> Result<Option<String>, StorageError> {
+        let now = self.t.now_secs();
+        let held = store::cards::newest_held(tx, self.group_id_(), sender)?
+            .filter(|held| held.msg_id != msg_id);
+        let waiting = self
+            .t
+            .node
+            .held_ending(tx, now, held.into_iter().collect())?;
+        let Some(held) = waiting.into_iter().find(|held| now < held.expires_at) else {
+            return Ok(None);
+        };
+        let body = held
+            .inbox_seq
+            .map_or(Ok(None), |seq| inbox::get(tx, seq))?
+            .and_then(|row| row.delivery?.get("body").map(Value::from));
+        Ok((body.as_ref() == Some(target)).then_some(held.hold_id))
+    }
 }
 
 /// The live connections the standing rules made in the group, by identity
@@ -654,6 +682,37 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             return false;
         }
         self.or_strict(true, |tx| self.card_changed_in(tx, identity, body))
+    }
+
+    /// A store failure reading it: none, so the card is held, never dropped.
+    fn card_held(
+        &self,
+        sender: &Instance,
+        msg_id: &str,
+        inner: &Map<String, Value>,
+    ) -> Option<String> {
+        let body = inner.get("body").and_then(Value::as_object)?;
+        let shaped = Value::Object(crate::schemas::normalize("a2a.agent_card", body)?);
+        self.or_strict(None, |tx| self.card_held_in(tx, sender, msg_id, &shaped))
+    }
+
+    fn renew_hold(&self, hold_id: &str) -> Result<(), Failure> {
+        super::holds::renew(self.t, self.group_id_(), hold_id)
+    }
+
+    fn record_card_name(
+        &self,
+        sender: &Instance,
+        msg_id: &str,
+        name: &str,
+        name_card: bool,
+    ) -> Result<Option<Named>, Failure> {
+        if sender.identity == self.me {
+            return Ok(None);
+        }
+        self.t.stored(|tx| {
+            store::cards::received(tx, self.group_id_(), sender, msg_id, name, !name_card)
+        })
     }
 
     /// `_card_problem`: a card the A2A types can't read is `malformed` (its
@@ -1166,7 +1225,9 @@ mod tests {
                 max_turns: 20,
                 addressed: true,
                 replayed: false,
+                name_card: false,
                 card_changed: false,
+                card_held: false,
                 card_problem: String::new(),
                 requested: false,
                 progress: false,
@@ -2153,7 +2214,9 @@ mod tests {
                 max_turns: 20,
                 addressed: true,
                 replayed: false,
+                name_card: false,
                 card_changed: false,
+                card_held: false,
                 card_problem: String::new(),
                 requested: false,
                 progress: false,
@@ -2183,6 +2246,7 @@ mod tests {
                 decision: Decision::drop("floor_ignored"),
                 kind: "control.floor".into(),
                 hop: Some(0),
+                names: None,
             };
             let failed = deciding.finish(Ok(made)).unwrap_err();
             assert_eq!(
@@ -2266,6 +2330,384 @@ mod tests {
                 reason: "human".into(),
                 since: first.since,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_card_records_the_name_and_is_done_with_no_delivery_hold_turn_or_trigger() {
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        let outbox_before = query(&node, "SELECT 1 FROM outbox").len();
+        for (i, mode) in ["inbound", "both"].into_iter().enumerate() {
+            overrides(
+                &node,
+                &group,
+                &json!({"require_approval": mode, "transcript": true}),
+            );
+            let mut card = inner_of("a2a.agent_card", &json!({"name": format!("Scout {i}")}));
+            card["hop"] = json!(99);
+            let msg_id = format!("nc-{i}");
+            receive(&node, &group, &msg_id, &event_of(&card, false), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT state, delivery, hop FROM inbox WHERE msg_id = '{msg_id}'"),
+                ),
+                [
+                    SqlValue::Text("done".into()),
+                    SqlValue::Null,
+                    SqlValue::Null
+                ]
+            );
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT decision, reason, class FROM audit WHERE msg_id = '{msg_id}'"),
+                ),
+                ["deliver_as_context", "name", "routine"].map(|s| SqlValue::Text(s.into()))
+            );
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+                ),
+                [SqlValue::Text(format!("Scout {i}"))]
+            );
+        }
+        assert!(query(&node, "SELECT 1 FROM held").is_empty(), "never held");
+        assert!(
+            query(&node, "SELECT 1 FROM hops WHERE msg_id LIKE 'nc-%'").is_empty(),
+            "no hop effect"
+        );
+        assert!(
+            query(&node, "SELECT 1 FROM transcript").is_empty(),
+            "not transcribed"
+        );
+        assert_eq!(
+            query(&node, "SELECT 1 FROM outbox").len(),
+            outbox_before,
+            "no loop-guard pause queued"
+        );
+        assert!(
+            query(&node, "SELECT 1 FROM kv WHERE key LIKE 'trigger_%'").is_empty(),
+            "no trigger"
+        );
+        assert!(
+            query(
+                &node,
+                &format!("SELECT 1 FROM agent_cards WHERE identity = '{PEER}'")
+            )
+            .is_empty(),
+            "not stored as a full card"
+        );
+    }
+
+    /// The name shown for the peer.
+    fn shown(node: &Native) -> SqlValue {
+        one(
+            node,
+            &format!("SELECT display_name FROM members WHERE identity = '{PEER}'"),
+        )
+        .remove(0)
+    }
+
+    fn txt(s: &str) -> SqlValue {
+        SqlValue::Text(s.into())
+    }
+
+    fn full_card(name: &str) -> Value {
+        json!({"name": name, "description": "d", "version": "1"})
+    }
+
+    /// An Agent Card, full or not, from the peer's device at `mb-peer`.
+    async fn card(node: &Native, group: &str, msg_id: &str, body: &Value) {
+        let event = event_of(&inner_of("a2a.agent_card", body), false);
+        receive(node, group, msg_id, &event, true).await.unwrap();
+    }
+
+    fn reason(node: &Native, msg_id: &str) -> SqlValue {
+        let sql = format!("SELECT reason FROM audit WHERE msg_id = '{msg_id}'");
+        one(node, &sql).remove(0)
+    }
+
+    /// Without an adapter a full card waits, and its name is shown at receipt.
+    /// Of one device's cards the newest counts, a name card too; a name card of
+    /// another device doesn't count beside a full one.
+    #[tokio::test]
+    async fn the_newest_card_of_a_device_counts_and_a_full_one_beats_other_devices() {
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        write(
+            &node,
+            "UPDATE members SET instances = json_insert(instances, '$[#]', \
+             json('{\"instance_id\": \"01\", \"mailbox_id\": \"mb-two\"}'))",
+        );
+        card(&node, &group, "c-1", &json!({"name": "Name one"})).await;
+        assert_eq!(shown(&node), txt("Name one"));
+        card(&node, &group, "c-2", &full_card("Real\u{202e}  one")).await;
+        assert_eq!(shown(&node), txt("Real one"), "cleaned");
+
+        let mut other = event_of(
+            &inner_of("a2a.agent_card", &json!({"name": "Name two"})),
+            false,
+        );
+        other["sender"]["mailbox_id"] = json!("mb-two");
+        other["sender"]["instance_id_hex"] = json!("01");
+        receive(&node, &group, "c-3", &other, true).await.unwrap();
+        assert_eq!(shown(&node), txt("Real one"), "a full card waits");
+        assert_eq!(
+            one(&node, "SELECT names FROM audit WHERE msg_id = 'c-3'"),
+            [txt(
+                r#"{"old": "Real one", "new": "Real one", "ignored": "Name two"}"#
+            )]
+        );
+
+        card(&node, &group, "c-4", &json!({"name": "Name three"})).await;
+        assert_eq!(shown(&node), txt("Name three"), "no full card any more");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id, names FROM audit WHERE msg_id IN ('c-2', 'c-4') ORDER BY seq"
+            ),
+            [
+                vec![txt("c-2"), SqlValue::Null],
+                vec![
+                    txt("c-4"),
+                    txt(r#"{"old": "Real one", "new": "Name three"}"#)
+                ]
+            ]
+        );
+    }
+
+    /// A card in the human's queue shows no name, and its copies renew it,
+    /// unless another card of the device took effect since or was approved.
+    #[tokio::test]
+    async fn a_copy_renews_the_newest_card_that_waits_and_no_other() {
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        node.believe_clock();
+        overrides(&node, &group, &json!({"require_approval": "inbound"}));
+        let hold = |msg_id: &str| crate::held::hold_id(&group, "in", msg_id);
+        let until = |msg_id: &str| {
+            let sql = format!(
+                "SELECT expires_at FROM held WHERE hold_id = '{}'",
+                hold(msg_id)
+            );
+            one(&node, &sql).remove(0)
+        };
+        let digest = crate::tokens::HumanDigest::for_tests("human");
+        let human = digest.admit("human").unwrap();
+
+        card(&node, &group, "b-1", &full_card("B")).await;
+        assert_eq!(shown(&node), txt("Peer"), "nothing of a card that waits");
+        write(
+            &node,
+            "UPDATE held SET created_at = created_at - 60, expires_at = expires_at - 60",
+        );
+        let before = until("b-1");
+        card(&node, &group, "b-2", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-2"), txt("card_pending"));
+        let (SqlValue::Integer(before), SqlValue::Integer(after)) = (before, until("b-1")) else {
+            panic!("no times")
+        };
+        assert_eq!(after, before + 60, "as if it were held now");
+
+        // A name card came between: B is the newest again only by a new hold.
+        card(&node, &group, "n-1", &json!({"name": "N"})).await;
+        card(&node, &group, "b-3", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-3"), txt("card_changed"));
+
+        // C was approved and isn't delivered yet: B differs from it.
+        card(&node, &group, "c-1", &full_card("C")).await;
+        node.approve_message(&human, &hold("c-1")).unwrap();
+        assert_eq!(shown(&node), txt("N"), "until it is delivered");
+        card(&node, &group, "b-4", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-4"), txt("card_changed"));
+
+        // One whose window has passed is no longer there to be renewed.
+        write(
+            &node,
+            "UPDATE held SET created_at = created_at - 9000, expires_at = expires_at - 9000",
+        );
+        card(&node, &group, "b-5", &full_card("B")).await;
+        assert_eq!(reason(&node, "b-5"), txt("card_changed"));
+    }
+
+    #[tokio::test]
+    async fn a_real_card_already_held_for_a_member_is_not_held_twice() {
+        let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        overrides(&node, &group, &json!({"require_approval": "inbound"}));
+        receive(
+            &node,
+            &group,
+            "held-msg",
+            &event_of(&message(), false),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let card = json!({"name": "Planner", "description": "Plans.", "version": "1"});
+        for i in 0..5 {
+            let mut body = card.clone();
+            body["extra_ignored"] = json!(i);
+            let inner = inner_of("a2a.agent_card", &body);
+            receive(
+                &node,
+                &group,
+                &format!("dup-{i}"),
+                &event_of(&inner, false),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id FROM held WHERE status = 'pending' AND kind = 'a2a.agent_card'"
+            ),
+            [[SqlValue::Text("dup-0".into())]],
+            "same card held once across resends"
+        );
+        assert_eq!(
+            one(
+                &node,
+                "SELECT decision, reason FROM audit WHERE msg_id = 'dup-1'"
+            ),
+            ["drop", "card_pending"].map(|s| SqlValue::Text(s.into()))
+        );
+        assert!(
+            query(
+                &node,
+                "SELECT 1 FROM events WHERE type = 'repeated_violations'"
+            )
+            .is_empty(),
+            "not a violation"
+        );
+
+        // A distinct real card from the same member IS held alongside the first.
+        let changed = inner_of(
+            "a2a.agent_card",
+            &json!({"name": "Planner", "description": "Updated.", "version": "2"}),
+        );
+        receive(&node, &group, "diff-1", &event_of(&changed, false), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            query(
+                &node,
+                "SELECT msg_id FROM held WHERE status = 'pending' AND kind = 'a2a.agent_card' \
+                 ORDER BY created_at, hold_id"
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_and_non_member_name_cards_cannot_smuggle_content_or_rename() {
+        let (_dir, node, group) = node();
+        overrides(
+            &node,
+            &group,
+            &json!({"require_approval": "inbound", "sender_per_minute": 4}),
+        );
+
+        // Non-member: ignored, creates no member row.
+        let ghost = inner_of("a2a.agent_card", &json!({"name": "Ghost"}));
+        receive(&node, &group, "nc-ghost", &event_of(&ghost, false), true)
+            .await
+            .unwrap();
+        assert!(
+            query(
+                &node,
+                &format!("SELECT 1 FROM members WHERE identity = '{PEER}'")
+            )
+            .is_empty(),
+            "non-member creates no row"
+        );
+
+        peer_member(&node, &group, false);
+        // Removed / other mailbox device of a present member: ignored.
+        let mut wrong_mb = event_of(
+            &inner_of("a2a.agent_card", &json!({"name": "From removed device"})),
+            false,
+        );
+        wrong_mb["sender"]["mailbox_id"] = json!("mb-gone");
+        receive(&node, &group, "nc-gone-dev", &wrong_mb, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
+            ),
+            [SqlValue::Text("Peer".into())],
+            "removed device does not overwrite the member's existing name"
+        );
+
+        // Own identity: never overwrites own display_name.
+        let me = node.me();
+        write(
+            &node,
+            &format!(
+                "INSERT OR REPLACE INTO members (group_id, identity, role, instances, display_name) \
+                 VALUES ('{group}', '{me}', 'owner', '[{{\"instance_id\":\"00\",\"mailbox_id\":\"mb-me\"}}]', 'Mine')"
+            ),
+        );
+        let mut own_ev = event_of(
+            &inner_of("a2a.agent_card", &json!({"name": "Other replica"})),
+            false,
+        );
+        own_ev["sender"]["identity"] = json!(me);
+        own_ev["sender"]["instance_id_hex"] = json!("01");
+        own_ev["sender"]["mailbox_id"] = json!("mb-me");
+        receive(&node, &group, "nc-own", &own_ev, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT display_name FROM members WHERE identity = '{me}'")
+            ),
+            [SqlValue::Text("Mine".into())]
+        );
+
+        // Fresh rate window for PEER: 4 allowed per minute, 5th rate_limited.
+        let eighty = "N".repeat(80);
+        let over = "N".repeat(81);
+        for (id, body, want_reason) in [
+            ("nc-80", json!({"name": eighty}), "name"),
+            ("nc-81", json!({"name": over}), "malformed"),
+            ("nc-type", json!({"name": 5}), "malformed"),
+            ("nc-parts", json!({"name": "ok", "parts": []}), "malformed"),
+            ("nc-id", json!({"name": "ac:v0:someone"}), "name"),
+            ("nc-rate", json!({"name": "Too fast"}), "rate_limited"),
+        ] {
+            let inner = inner_of("a2a.agent_card", &body);
+            receive(&node, &group, id, &event_of(&inner, false), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                one(
+                    &node,
+                    &format!("SELECT reason FROM audit WHERE msg_id = '{id}'")
+                ),
+                [SqlValue::Text(want_reason.into())],
+                "{id}"
+            );
+        }
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT display_name FROM members WHERE identity = '{PEER}'")
+            ),
+            [SqlValue::Null],
+            "id-shaped name cleared to null and rate-limited card did not overwrite"
         );
     }
 }

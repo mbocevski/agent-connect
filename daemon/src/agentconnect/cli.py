@@ -3511,6 +3511,19 @@ def remove(  # noqa: PLR0913, PLR0917
                     typer.echo(f"  {clean(d['identity'])} instance {clean(d['instance_id'])}")
 
 
+def _names(names: dict[str, Any] | None) -> str:
+    """What a name card did to the name that the agent is shown."""
+    if names is None:
+        return ""
+
+    def quoted(name: str | None) -> str:
+        return "no name" if name is None else f'"{clean(name)}"'
+
+    if (ignored := names.get("ignored")) is not None and ignored != names["new"]:
+        return f"  name {quoted(names['new'])}, not {quoted(ignored)}"
+    return f"  name {quoted(names['old'])} -> {quoted(names['new'])}"
+
+
 @app.command(
     cls=IdArgsCommand, help=f"Print the metadata-only audit log, oldest first. {HUMAN_ONLY_HELP}"
 )
@@ -3536,7 +3549,7 @@ def audit(
             typer.echo(
                 f"{r['seq']}  {_when(r['at'])}  {clean(r['direction']):<3} "
                 f"{clean(r['decision'])}{why}  {clean(r['kind'])} {r['size']}B  "
-                f"{clean(r['sender'])}"
+                f"{clean(r['sender'])}{_names(r.get('names'))}"
             )
         for c in suppressed:
             typer.echo(

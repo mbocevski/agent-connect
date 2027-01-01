@@ -87,18 +87,12 @@ pub trait Effects {
     /// The store's failure.
     fn agent_is_out(&self) -> Result<bool, Failure>;
 
-    /// Audit the decision.
+    /// Audit the decision, with what a name card did to the name shown.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn audit(
-        &self,
-        identity: &str,
-        kind: &str,
-        size: usize,
-        decision: &Decision,
-    ) -> Result<(), Failure>;
+    fn audit(&self, identity: &str, size: usize, made: &Made) -> Result<(), Failure>;
 
     /// The most agent turns the group allows (SPEC §10.3).
     fn max_turns(&self) -> u64;
@@ -270,7 +264,7 @@ async fn application<E: Effects + ?Sized>(
         made.delivery = None;
         made.decision = Decision::drop(crate::store::leaves::LEAVING);
     }
-    e.audit(identity, &made.kind, size, &made.decision)?;
+    e.audit(identity, size, &made)?;
     // SPEC §10.3 on the hop alone, before and whatever the policy decided:
     // a pause only for what passed would tell a peer which probes passed.
     if let Some(hop) = made.hop
@@ -284,6 +278,10 @@ async fn application<E: Effects + ?Sized>(
         e.accept_floor(event, grant).await?;
     }
     let Some(delivery) = made.delivery else {
+        if made.decision.verdict != Verdict::Drop {
+            e.record("done", None, None)?;
+            return Ok("done".into());
+        }
         e.record("dropped", None, None)?;
         // A replay counts too: it follows an attempt that rolled back, whose
         // count was given back (or a restart, which kept none).

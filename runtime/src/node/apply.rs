@@ -48,7 +48,7 @@ use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::make::Made;
 use crate::platform::{StorageError, Tx};
 use crate::platform::{Timer, Transport};
-use crate::policy::{Decision, Settings};
+use crate::policy::Settings;
 use crate::pyjson;
 use crate::pyjson::Json;
 use crate::sas::SAS_KINDS;
@@ -267,23 +267,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
 
     /// One metadata-only audit row, never the body (`SafetyPolicy.audit`),
     /// written with its trims in the transaction.
-    fn audit(
-        &self,
-        identity: &str,
-        kind: &str,
-        size: usize,
-        decision: &Decision,
-    ) -> Result<(), Failure> {
+    fn audit(&self, identity: &str, size: usize, made: &Made) -> Result<(), Failure> {
         let row = AuditRow {
             group_id: self.group_id,
             at: self.t.now_secs(),
             direction: "in",
             sender: identity,
             msg_id: self.msg_id,
-            kind,
+            kind: &made.kind,
             size: i64::try_from(size).unwrap_or(i64::MAX),
-            decision: decision.verdict.as_str(),
-            reason: &decision.reason,
+            decision: made.decision.verdict.as_str(),
+            reason: &made.decision.reason,
+            names: made.names.as_ref(),
         };
         let keep = self.t.node.kept.audit;
         self.t.stored(|tx| audit_add(tx, &row, keep))

@@ -345,6 +345,7 @@ pub(in crate::node) fn by_hand<T: Transport + 'static, M: Timer + 'static>(
             size: 0,
             decision: "approved",
             reason,
+            names: None,
         };
         t.stored(|tx| audit_add(tx, &row, t.node.kept.audit))?;
     }

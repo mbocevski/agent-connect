@@ -817,6 +817,7 @@ fn the_policy_purges_are_all_or_nothing() {
         size: 1,
         decision: "allowed",
         reason: "",
+        names: None,
     };
     all_or_nothing(
         "audit_purge",
@@ -1053,6 +1054,7 @@ fn audit_row<'a>(sender: &'a str, decision: &'a str, at: i64) -> AuditRow<'a> {
         size: 0,
         decision,
         reason: "why",
+        names: None,
     }
 }
 

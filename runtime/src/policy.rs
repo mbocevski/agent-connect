@@ -704,8 +704,12 @@ pub struct Inbound {
     pub addressed: bool,
     /// A journal replay: counted when first received.
     pub replayed: bool,
+    /// A name card ([`is_name_card`]).
+    pub name_card: bool,
     /// An Agent Card that differs from the one kept.
     pub card_changed: bool,
+    /// A copy of the newest one of its device that waits for approval.
+    pub card_held: bool,
     /// An unusable card: `malformed`, `bad_signature`.
     pub card_problem: String,
     /// A task update answering a message this instance sent.
@@ -731,7 +735,9 @@ crate::redact::redacting_debug!(Inbound {
         max_turns,
         addressed,
         replayed,
+        name_card,
         card_changed,
+        card_held,
         card_problem,
         requested,
         progress,
@@ -752,6 +758,21 @@ impl Inbound {
     fn human(&self) -> bool {
         self.inner.get("origin") == Some(&Value::from("human"))
     }
+}
+
+/// Whether `inner` is a minimal name card: an `a2a.agent_card` whose `body`
+/// has only `name` and passes the card schema.
+#[must_use]
+pub fn is_name_card(inner: &Map<String, Value>) -> bool {
+    inner.get("kind").and_then(Value::as_str) == Some("a2a.agent_card")
+        && inner
+            .get("body")
+            .and_then(Value::as_object)
+            .is_some_and(|body| {
+                body.len() == 1
+                    && body.get("name").is_some_and(Value::is_string)
+                    && crate::schemas::schema_ok("a2a.agent_card", body)
+            })
 }
 
 /// One inner message this instance is about to queue.
@@ -1036,6 +1057,9 @@ impl Policy<'_> {
         if kind == "control.close" && Some(&m.sender) != m.owner.as_ref() {
             return Decision::drop("not_owner");
         }
+        if m.name_card {
+            return Decision::as_context("name");
+        }
         let request = |trigger: bool| HoldRequest {
             group_id: &m.group_id,
             sender: &m.sender,
@@ -1048,6 +1072,9 @@ impl Policy<'_> {
         };
         if kind == "a2a.agent_card" && m.card_changed {
             if settings.approve_inbound() {
+                if m.card_held {
+                    return Decision::drop("card_pending");
+                }
                 match self.held(hold, &request(false), Budgeted::In(m), !m.replayed) {
                     Some(d) if d.verdict != Verdict::HoldForApproval => return d,
                     Some(_) => return Decision::hold("card_changed"),

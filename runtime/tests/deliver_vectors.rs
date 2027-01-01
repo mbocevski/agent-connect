@@ -271,9 +271,16 @@ impl Host for Fake<'_> {
         Ok(Checked::Passes) // no recorded group has a sender that is gone
     }
 
-    fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
-        let body = pyjson::dumps(body);
-        self.call(format!("put_card:{group}:{identity}:{body}"))
+    fn put_card(
+        &self,
+        group: &str,
+        sender: &Instance,
+        _: i64,
+        body: &Json,
+    ) -> Result<bool, Failure> {
+        let (identity, body) = (&sender.identity, pyjson::dumps(body));
+        self.call(format!("put_card:{group}:{identity}:{body}"))?;
+        Ok(true) // no recorded card waited behind a newer one
     }
 
     fn set_display_name(&self, group: &str, identity: &str, name: &str) -> Result<(), Failure> {

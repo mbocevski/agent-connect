@@ -362,6 +362,7 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
                 size: i64::try_from(a.size).unwrap_or(i64::MAX),
                 decision: a.decision,
                 reason: a.reason,
+                names: None,
             },
             self.node
                 .get()

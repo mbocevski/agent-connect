@@ -13,7 +13,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TABLES: [(&str, &str); 2] = [
-    ("audit", "SELECT * FROM audit ORDER BY seq"),
+    (
+        "audit",
+        "SELECT seq, group_id, at, direction, sender, msg_id, kind, size, decision, \
+         reason, class FROM audit ORDER BY seq",
+    ),
     (
         "audit_suppressed",
         "SELECT * FROM audit_suppressed ORDER BY group_id, sender, decision",
@@ -137,6 +141,7 @@ fn the_audit_log_is_the_pythons_after_every_row() {
                 size: c["size"].as_i64().unwrap(),
                 decision: s("decision"),
                 reason: s("reason"),
+                names: None,
             };
             let got = store
                 .transaction(|tx| {

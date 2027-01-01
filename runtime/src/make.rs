@@ -28,6 +28,7 @@ use crate::limits::{self, KNOWN_KINDS, MAX_DEPTH, MAX_TASK_ID};
 use crate::policy::{Decision, HUMAN_ONLY_KINDS, Inbound, TERMINAL_STATES, Verdict};
 use crate::pyjson::{self, Json};
 use crate::schemas;
+use crate::store::cards::Named;
 
 /// The kinds that ask this instance for something (`REQUEST_KINDS`).
 pub const REQUEST_KINDS: [&str; 2] = ["a2a.message", "a2a.task_cancel"];
@@ -59,11 +60,13 @@ pub struct Made {
     pub kind: String,
     /// The hop the loop guard acts on; `None` for a human's message.
     pub hop: Option<u64>,
+    /// What a name card did to the name that is shown, for the audit.
+    pub names: Option<Named>,
 }
 
 crate::redact::redacting_debug!(Made {
     shown: [decision, kind, hop],
-    hidden: [delivery],
+    hidden: [delivery, names],
 });
 
 /// The runtime's side of [`make`].
@@ -99,6 +102,34 @@ pub trait Making {
     fn inbound(&self, m: &Inbound) -> Decision;
     /// Whether an Agent Card differs from the one kept.
     fn card_changed(&self, identity: &str, inner: &Map<String, Value>) -> bool;
+    /// The hold of which this Agent Card is a copy: the newest of `sender`'s
+    /// that waits for approval.
+    fn card_held(
+        &self,
+        sender: &Instance,
+        msg_id: &str,
+        inner: &Map<String, Value>,
+    ) -> Option<String>;
+    /// A copy of the card in `hold_id` came: its approval window starts again.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn renew_hold(&self, hold_id: &str) -> Result<(), Failure>;
+    /// The name in a card of `sender` that nobody has to approve
+    /// ([`crate::store::cards::received`]). What it did to the name shown;
+    /// `None` if it isn't of a device in the group.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn record_card_name(
+        &self,
+        sender: &Instance,
+        msg_id: &str,
+        name: &str,
+        name_card: bool,
+    ) -> Result<Option<Named>, Failure>;
     /// An unusable card's problem, or empty. `plaintext` is the message as
     /// received, so the card's body is read in its keys' order.
     fn card_problem(&self, inner: &Map<String, Value>, plaintext: &[u8]) -> String;
@@ -216,6 +247,7 @@ pub fn make<M: Making + ?Sized>(
             decision: drop("malformed"),
             kind: String::new(),
             hop: None,
+            names: None,
         });
     };
     let Some(raw_kind) = inner.get("kind").and_then(Value::as_str) else {
@@ -224,6 +256,7 @@ pub fn make<M: Making + ?Sized>(
             decision: drop("malformed"),
             kind: String::new(),
             hop: None,
+            names: None,
         });
     };
     // The kind is peer text: only the ones the protocol defines are kept.
@@ -240,6 +273,7 @@ pub fn make<M: Making + ?Sized>(
             decision: drop("malformed"),
             kind,
             hop,
+            names: None,
         });
     }
     let identity = event["sender"]["identity"].as_str().unwrap_or_default();
@@ -262,8 +296,9 @@ pub fn make<M: Making + ?Sized>(
         ),
     };
     let requested = facts.granting.is_some();
-    let guard_hop =
-        (inner.get("origin").and_then(Value::as_str) != Some("human")).then_some(facts.hop);
+    let name_card = crate::policy::is_name_card(&inner);
+    let guard_hop = (!name_card && inner.get("origin").and_then(Value::as_str) != Some("human"))
+        .then_some(facts.hop);
     let mut message = Inbound {
         group_id: m.group_id().to_owned(),
         sender: identity.to_owned(),
@@ -275,7 +310,9 @@ pub fn make<M: Making + ?Sized>(
         max_turns: m.max_turns(),
         addressed: facts.addressed,
         replayed,
+        name_card,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested,
         progress: requested && !facts.trigger,
@@ -291,13 +328,29 @@ pub fn make<M: Making + ?Sized>(
             decision: refused,
             kind,
             hop: guard_hop,
+            names: None,
         });
     }
     if let Some(failure) = failure {
         return Err(failure);
     }
-    message.card_changed = m.card_changed(identity, &inner);
-    message.card_problem = m.card_problem(&inner, plaintext);
+    let sender = Instance {
+        identity: identity.to_owned(),
+        instance_id: instance.to_owned(),
+        mailbox_id: event["sender"]["mailbox_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let mut copy_of = None;
+    if !name_card {
+        message.card_changed = m.card_changed(identity, &inner);
+        if message.card_changed {
+            copy_of = m.card_held(&sender, msg_id, &inner);
+        }
+        message.card_held = copy_of.is_some();
+        message.card_problem = m.card_problem(&inner, plaintext);
+    }
     message.admitted = true;
     let mut decision = m.inbound(&message);
     if decision.verdict != Verdict::Drop
@@ -316,20 +369,36 @@ pub fn make<M: Making + ?Sized>(
     if decision.verdict == Verdict::Drop {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %decision.reason, "message_dropped");
+        if decision.reason == "card_pending"
+            && let Some(hold_id) = &copy_of
+        {
+            m.renew_hold(hold_id)?;
+        }
         return Ok(Made {
             delivery: None,
             decision,
             kind,
             hop: guard_hop,
+            names: None,
         });
     }
-    let hop = facts.hop;
-    m.record_hop(msg_id, hop)?;
     let empty = Map::new();
     let body = inner
         .get("body")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
+    if name_card {
+        let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+        return Ok(Made {
+            delivery: None,
+            decision,
+            kind,
+            hop: None,
+            names: m.record_card_name(&sender, msg_id, name, true)?,
+        });
+    }
+    let hop = facts.hop;
+    m.record_hop(msg_id, hop)?;
     if REQUEST_KINDS.contains(&raw_kind) && facts.addressed && identity != m.me() {
         m.record_asked(msg_id, request_task(raw_kind, body), identity)?;
     }
@@ -355,6 +424,12 @@ pub fn make<M: Making + ?Sized>(
         let terminal = TERMINAL_STATES.contains(&state.as_str());
         m.task_entered(granting, identity, &state, terminal)?;
     }
+    if raw_kind == "a2a.agent_card"
+        && decision.delivered()
+        && let Some(name) = body.get("name").and_then(Value::as_str)
+    {
+        m.record_card_name(&sender, msg_id, name, false)?;
+    }
     // The inner message as received, keys in order; a schema's reshaped
     // body in its place.
     let mut ordered = pyjson::loads(plaintext, MAX_DEPTH).unwrap_or(Json::Null);
@@ -377,14 +452,6 @@ pub fn make<M: Making + ?Sized>(
             }
         }
     }
-    let sender = Instance {
-        identity: identity.to_owned(),
-        instance_id: instance.to_owned(),
-        mailbox_id: event["sender"]["mailbox_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-    };
     let verified = m.verified(&sender);
     let (trust, anchor) = m.trust_of(identity, verified);
     let to = match inner.get("to") {
@@ -439,5 +506,6 @@ pub fn make<M: Making + ?Sized>(
         decision,
         kind,
         hop: guard_hop,
+        names: None,
     })
 }

@@ -12,10 +12,15 @@ use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::make::{Made, Making, TaskFacts, make};
 use agentconnect_runtime::policy::{Decision, Inbound, Verdict};
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::store::cards::Named;
 use serde_json::{Map, Value};
 
 #[path = "common/log_hygiene.rs"]
 mod log_hygiene;
+#[path = "common/replay.rs"]
+mod replay;
+
+const FILE: &str = "runtime-make.json";
 
 fn decision(answer: &Value) -> Option<Decision> {
     let a = answer.as_array()?;
@@ -61,6 +66,7 @@ fn fields(m: &Inbound) -> String {
 
 struct Runtime<'a> {
     a: &'a Value,
+    named: bool,
     calls: Mutex<Vec<String>>,
     /// How many times the card was checked (`card_problem`).
     card_checks: Mutex<usize>,
@@ -128,6 +134,39 @@ impl Making for Runtime<'_> {
     }
     fn card_changed(&self, _: &str, _: &Map<String, Value>) -> bool {
         self.a["card_changed"].as_bool().unwrap()
+    }
+    fn card_held(&self, _: &Instance, _: &str, _: &Map<String, Value>) -> Option<String> {
+        self.a["card_held"].as_str().map(Into::into)
+    }
+    fn renew_hold(&self, hold_id: &str) -> Result<(), Failure> {
+        self.call(format!("renew_hold:{hold_id}"));
+        Ok(())
+    }
+    fn record_card_name(
+        &self,
+        sender: &Instance,
+        _: &str,
+        name: &str,
+        name_card: bool,
+    ) -> Result<Option<Named>, Failure> {
+        if self.a["fail_card_name"].as_bool() == Some(true) {
+            return Err(Failure {
+                kind: Kind::Transient,
+                group_id: None,
+                reason: "card_name".into(),
+            });
+        }
+        if self.named {
+            self.call(format!(
+                "record_card_name:{}:{name}:{}",
+                sender.identity,
+                py_bool(name_card)
+            ));
+        }
+        Ok(name_card.then(|| Named {
+            new: Some(name.to_owned()),
+            ..Named::default()
+        }))
     }
     fn card_problem(&self, _: &Map<String, Value>, _: &[u8]) -> String {
         *self.card_checks.lock().unwrap() += 1;
@@ -204,11 +243,11 @@ fn messages_are_made_into_the_pythons_deliveries() {
     log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-make.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() > 400);
-    for case in cases {
+    assert!(v["cases"].as_array().unwrap().len() > 400);
+    replay::check(FILE, &["made"], |case| {
         let rt = Runtime {
             a: &case["answers"],
+            named: case.get("name").is_some(),
             calls: Mutex::new(Vec::new()),
             card_checks: Mutex::new(0),
         };
@@ -224,28 +263,19 @@ fn messages_are_made_into_the_pythons_deliveries() {
             plaintext.as_bytes(),
             case["replayed"].as_bool().unwrap(),
         );
-        let want = &case["made"];
-        let calls: Vec<String> = want["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(*rt.calls.lock().unwrap(), calls, "{case}");
+        let calls = rt.calls.lock().unwrap().clone();
         let Ok(Made {
             delivery,
             decision,
             kind,
             hop,
+            ..
         }) = got
         else {
-            assert_eq!(want["raised"], Value::Bool(true), "{case}");
-            continue;
+            return serde_json::json!({
+                "made": {"calls": calls, "raised": true}
+            });
         };
-        assert_eq!(decision.verdict.as_str(), want["verdict"], "{case}");
-        assert_eq!(decision.reason, want["reason"].as_str().unwrap(), "{case}");
-        assert_eq!(kind, want["kind"].as_str().unwrap(), "{case}");
-        assert_eq!(hop, want["hop"].as_u64(), "{case}");
         // The delivery's text, byte for byte: a reshaped body's keys come in
         // the order the Python schema lays them out, not sorted. The sender's
         // `new_since_verified` is newer than the recording.
@@ -254,8 +284,17 @@ fn messages_are_made_into_the_pythons_deliveries() {
                 .replacen(", \"new_since_verified\": false", "", 1)
                 .replacen(", \"short_id\": \"\"", "", 1)
         });
-        assert_eq!(text.as_deref(), want["delivery"].as_str(), "{case}");
-    }
+        serde_json::json!({
+            "made": {
+                "calls": calls,
+                "delivery": text,
+                "verdict": decision.verdict.as_str(),
+                "reason": decision.reason,
+                "kind": kind,
+                "hop": hop,
+            }
+        })
+    });
     log_hygiene::check(&v, &["message_dropped"]);
 }
 
@@ -275,6 +314,7 @@ fn a_message_refused_before_the_policy_is_never_card_checked() {
         }
         let rt = Runtime {
             a: answers,
+            named: false,
             calls: Mutex::new(Vec::new()),
             card_checks: Mutex::new(0),
         };
@@ -288,4 +328,124 @@ fn a_message_refused_before_the_policy_is_never_card_checked() {
         refused_cards += usize::from(plaintext.contains("a2a.agent_card"));
     }
     assert!(refused_cards > 0, "a refused card is among the cases");
+}
+
+/// A copy of a card that waits renews its hold only if it is dropped for
+/// being one.
+#[test]
+fn only_a_copy_that_is_dropped_renews_the_hold() {
+    for (inbound, renews) in [
+        (["drop", "card_pending"], true),
+        (["drop", "bad_signature"], false),
+        (["deliver_as_context", "card_changed"], false),
+    ] {
+        let answers = serde_json::json!({
+            "facts": {"hop": 0, "addressed": false, "granting": null, "state": null, "trigger": false},
+            "admit": null,
+            "inbound": inbound,
+            "ending": null,
+            "floor_ignores": false,
+            "dropped_hop": null,
+            "card_changed": true,
+            "card_held": "hold-1",
+            "card_problem": "",
+            "frame_text": true,
+            "verified": false,
+            "display_name": null,
+            "trust_of": ["unverified", null],
+            "max_turns": 20
+        });
+        let rt = Runtime {
+            a: &answers,
+            named: false,
+            calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
+        };
+        let event = serde_json::json!({"epoch": 3, "sender": {"identity": "ac:v0:p", "instance_id_hex": "0a"}});
+        let plaintext = r#"{"kind": "a2a.agent_card", "body": {"name": "N", "version": "1"}}"#;
+        make(&rt, "m1", &event, plaintext.as_bytes(), false).unwrap();
+        let calls = rt.calls.lock().unwrap();
+        let renewed = calls.contains(&"renew_hold:hold-1".to_owned());
+        assert_eq!(renewed, renews, "{inbound:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn a_name_card_is_checked_at_80_characters_and_leaves_no_delivery_or_hop() {
+    for (len, is_name) in [(79usize, true), (80, true), (81, false)] {
+        let name = "N".repeat(len);
+        let plaintext =
+            serde_json::json!({"kind": "a2a.agent_card", "hop": 30, "body": {"name": name}})
+                .to_string();
+        let answers = serde_json::json!({
+            "facts": {"hop": 30, "addressed": true, "granting": null, "state": null, "trigger": false},
+            "admit": if is_name { Value::Null } else { serde_json::json!(["drop", "malformed"]) },
+            "inbound": ["deliver_as_context", "name"],
+            "ending": null,
+            "floor_ignores": false,
+            "dropped_hop": null,
+            "card_changed": true,
+            "card_problem": "",
+            "frame_text": true,
+            "verified": false,
+            "display_name": null,
+            "trust_of": ["unverified", null],
+            "max_turns": 20
+        });
+        let rt = Runtime {
+            a: &answers,
+            named: true,
+            calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
+        };
+        let event = serde_json::json!({"epoch": 3, "sender": {"identity": "ac:v0:p", "instance_id_hex": "0a"}});
+        let made = make(&rt, "m1", &event, plaintext.as_bytes(), false).unwrap();
+        assert_eq!(*rt.card_checks.lock().unwrap(), 0, "len {len}");
+        assert!(made.delivery.is_none());
+        if is_name {
+            assert_eq!(made.decision, Decision::as_context("name"));
+            assert_eq!(made.hop, None);
+            assert_eq!(made.names.unwrap().new, Some(name.clone()), "for the audit");
+            assert!(
+                rt.calls
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("record_card_name:ac:v0:p:{name}:True"))
+            );
+        } else {
+            assert_eq!(made.decision, Decision::drop("malformed"));
+            assert_eq!(made.hop, Some(30));
+        }
+    }
+    let fail_answers = serde_json::json!({
+        "facts": {"hop": 0, "addressed": false, "granting": null, "state": null, "trigger": false},
+        "admit": null,
+        "inbound": ["deliver_as_context", "name"],
+        "ending": null,
+        "floor_ignores": false,
+        "dropped_hop": null,
+        "card_changed": false,
+        "card_problem": "",
+        "fail_card_name": true,
+        "frame_text": true,
+        "verified": false,
+        "display_name": null,
+        "trust_of": ["unverified", null],
+        "max_turns": 20
+    });
+    let event =
+        serde_json::json!({"epoch": 3, "sender": {"identity": "ac:v0:p", "instance_id_hex": "0a"}});
+    for body in [
+        serde_json::json!({"name": "Scout"}),
+        serde_json::json!({"name": "Scout", "description": "d"}),
+    ] {
+        let rt = Runtime {
+            a: &fail_answers,
+            named: true,
+            calls: Mutex::new(Vec::new()),
+            card_checks: Mutex::new(0),
+        };
+        let plaintext = serde_json::json!({"kind": "a2a.agent_card", "body": body}).to_string();
+        assert!(make(&rt, "m1", &event, plaintext.as_bytes(), false).is_err());
+    }
 }

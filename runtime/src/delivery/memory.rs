@@ -454,8 +454,14 @@ where
         ok(Checked::Passes) // no group of this host asks for verified members
     }
 
-    fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
-        ok(())
+    fn put_card(
+        &self,
+        _: &str,
+        _: &crate::admissions::Instance,
+        _: i64,
+        _: &Json,
+    ) -> Result<bool, Failure> {
+        ok(false)
     }
 
     fn set_display_name(&self, _: &str, _: &str, _: &str) -> Result<(), Failure> {

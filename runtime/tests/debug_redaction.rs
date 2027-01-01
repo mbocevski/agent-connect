@@ -19,6 +19,7 @@ use agentconnect_runtime::notify::Row as NotifyRow;
 use agentconnect_runtime::policy::{Decision, HoldRequest, Inbound, Outbound, Settings};
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::send::Message;
+use agentconnect_runtime::store::cards::Named;
 use agentconnect_runtime::store::events::Event as StoredEvent;
 use agentconnect_runtime::store::held::{HeldPartial, HeldRow};
 use agentconnect_runtime::store::inbox::InboxRow;
@@ -110,7 +111,9 @@ fn the_policy_messages_hide_their_inner_message() {
         max_turns: 1,
         addressed: true,
         replayed: false,
+        name_card: false,
         card_changed: false,
+        card_held: false,
         card_problem: String::new(),
         requested: false,
         progress: false,
@@ -345,6 +348,10 @@ fn a_stored_delivery_hides_its_json_wherever_it_is_kept_or_made() {
         decision: Decision::drop(SHOWN),
         kind: "a2a.message".into(),
         hop: None,
+        names: Some(Named {
+            new: Some(SECRET.into()),
+            ..Named::default()
+        }),
     };
     redacted(&format!("{made:?}"), "delivery");
 }

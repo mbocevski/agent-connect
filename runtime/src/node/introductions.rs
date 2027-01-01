@@ -162,6 +162,7 @@ impl<T: Transport + 'static, M: Timer + 'static> IntroductionsHost for IntroHost
             size: 0,
             decision: "drop",
             reason,
+            names: None,
         };
         audit_add(tx, &row, self.t.node.kept.audit)
     }

@@ -1751,3 +1751,59 @@ async fn an_adapter_stuck_in_an_event_still_gets_its_messages() {
     assert_eq!(a.msg_ids(), hole.msg_ids());
     assert_eq!(hole.events.load(Ordering::SeqCst), 1, "and still is");
 }
+
+/// A card delivered after a newer one of its device doesn't come back, nor
+/// does one that a name card replaced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_older_card_is_delivered_and_not_kept() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    let kept = || {
+        let rows = query(
+            &node,
+            "SELECT json_extract(card, '$.name') FROM agent_cards",
+        );
+        let named = format!("SELECT display_name FROM members WHERE identity = '{PEER}'");
+        (rows, query(&node, &named).remove(0).remove(0))
+    };
+    let card = |msg_id: &str, state: &str, name: &str| {
+        let body = format!(r#"{{"name": "{name}"}}"#);
+        record(&node, &group, (msg_id, state), "a2a.agent_card", &body, &[]);
+    };
+    let release = || {
+        write(
+            &node,
+            "UPDATE inbox SET state = 'pending' WHERE state = 'held'",
+            &[],
+        );
+        node.transact(None, |t| {
+            t.rewind_delivery(&group);
+            Ok(())
+        })
+        .unwrap();
+        crate::settle::Settle::wake_delivery(&*node);
+    };
+    card("old", "held", "Old");
+    card("new", "pending", "New");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(kept(), (vec![vec![text("New")]], text("New")));
+    release();
+    settle().await;
+    assert_eq!(a.msg_ids(), ["new", "old"]);
+    assert_eq!(kept(), (vec![vec![text("New")]], text("New")));
+
+    card("newest", "held", "Newest");
+    let sender = crate::admissions::Instance {
+        identity: PEER.into(),
+        instance_id: "00".into(),
+        mailbox_id: PEER.into(),
+    };
+    node.tx(|tx| crate::store::cards::received(tx, &group, &sender, "n", "Name", false))
+        .unwrap();
+    release();
+    settle().await;
+    assert_eq!(a.msg_ids(), ["new", "old", "newest"]);
+    assert_eq!(kept(), (vec![], text("Name")));
+}

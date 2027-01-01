@@ -130,20 +130,16 @@ impl Effects for Runtime<'_> {
             },
             kind: made["kind"].as_str().unwrap().into(),
             hop: made["hop"].as_u64(),
+            names: None,
         })
     }
 
-    fn audit(
-        &self,
-        identity: &str,
-        kind: &str,
-        size: usize,
-        decision: &Decision,
-    ) -> Result<(), Failure> {
+    fn audit(&self, identity: &str, size: usize, made: &Made) -> Result<(), Failure> {
         self.record_call(format!(
-            "audit:{identity}:{kind}:{size}:{}:{}",
-            decision.verdict.as_str(),
-            decision.reason
+            "audit:{identity}:{}:{size}:{}:{}",
+            made.kind,
+            made.decision.verdict.as_str(),
+            made.decision.reason
         ));
         Ok(())
     }
