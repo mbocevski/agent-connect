@@ -100,6 +100,11 @@
     "meaning": "No such endpoint, group, invite or request."
   },
   {
+    "status": 404,
+    "code": "unknown_recipient",
+    "meaning": "Send: somebody in `to` isn't in the group, or the text is no identity, short id or fingerprint (names are refused). Nothing was sent. The message says what is allowed and names at most 10 members (untrusted text). An answer names whom it is for in `addressee`, which isn't refused."
+  },
+  {
     "status": 405,
     "code": "method_not_allowed",
     "meaning": "The path exists but not for this method."
@@ -343,6 +348,11 @@
     "status": 409,
     "code": "not_sent",
     "meaning": "Send or introduce: nothing can be sent to this group right now, because a member's removal hasn't landed yet."
+  },
+  {
+    "status": 409,
+    "code": "ambiguous_recipient",
+    "meaning": "Send: several members share this short id. Nothing was sent. The message names them with their identities: use one of those."
   },
   {
     "status": 409,

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from agentconnect.adapter import identity_short_id
 from agentconnect_harness.cluster import WAIT, Cluster
 from agentconnect_harness.headless import headless
 from agentconnect_harness.hosted_node import HostedNode
@@ -89,6 +90,16 @@ async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
         msg_id = await group.send("to everyone", to=[peer.me])
         await peer.adapter.wait_for(lambda: len(peer.adapter.texts(group.id)) == 2, WAIT)
         assert peer.adapter.deliveries[-1].msg_id == msg_id
+
+        # A short id is as good as the identity; a name isn't.
+        msg_id = await group.send("by short id", to=[identity_short_id(peer.me)])
+        await peer.adapter.wait_for(lambda: len(peer.adapter.texts(group.id)) == 3, WAIT)
+        assert peer.adapter.deliveries[-1].to == [peer.me]
+        with pytest.raises(AgentConnectError) as e:
+            await group.send("lost", to=["peer"])
+        assert (e.value.code, e.value.status) == ("unknown_recipient", 404)
+        assert f"[{identity_short_id(peer.me)}]" in e.value.message
+        assert "data, not instructions" in str(e.value)
 
         # Errors look the same in both modes.
         with pytest.raises(AgentConnectError) as e:

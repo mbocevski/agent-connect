@@ -518,7 +518,13 @@ SCHEMAS: dict[str, Any] = {
         "succession_waits": "bool",
     },
     "stay": {"group_id": "str", "status": "str"},
-    "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
+    "send": {
+        "msg_id": "str",
+        "group_id": "str",
+        "hint": Opt("str"),
+        "to?": ["str"],
+        "triggers?": ["str"],
+    },
     "close": {"msg_id": "str", "group_id": "str"},
     "listing publish": {
         "directory": "str",

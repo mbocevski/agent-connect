@@ -19,7 +19,7 @@ from agentconnect.keystore import (
     SchemaTooNewError,
     SchemaTooOldError,
 )
-from agentconnect.runtime.errors import ApiError, error_reply
+from agentconnect.runtime.errors import RECIPIENT_CODES, ApiError, error_reply
 from agentconnect.runtime.options import STOP_FLUSH_SECS, Options, host_options
 from agentconnect.runtime.registry import AdapterRegistry
 
@@ -27,6 +27,7 @@ from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.node import AgentApi, Runtime  # isort: skip
 
 __all__ = [
+    "RECIPIENT_CODES",
     "STOP_FLUSH_SECS",
     "Adapter",
     "AdapterRegistry",

@@ -11,12 +11,13 @@ use std::fmt;
 
 /// The HTTP status of each operation error code (`ERROR_STATUS`); any
 /// other code is 409.
-const ERROR_STATUS: [(&str, u16); 15] = [
+const ERROR_STATUS: [(&str, u16); 16] = [
     ("bad_request", 400),
     ("wrong_relay", 400),
     ("forbidden", 403),
     ("not_permitted", 403),
     ("not_found", 404),
+    ("unknown_recipient", 404),
     ("group_full", 409),
     ("removal_pending", 409),
     ("expired", 409),

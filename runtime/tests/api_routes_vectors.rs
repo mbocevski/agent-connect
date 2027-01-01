@@ -479,7 +479,8 @@ fn check_written(name: &str) {
     let (_dir, node, tokens) = runtime.block_on(async { node(&file) });
     let router = Router::new(node);
     replay::check(name, &["answer"], |case| {
-        let got = runtime.block_on(answer(&router, case, &head_text(case, &tokens)));
+        let mut got = runtime.block_on(answer(&router, case, &head_text(case, &tokens)));
+        undraw(&mut got.payload, case, name);
         serde_json::json!({
             "answer": {"status": got.status, "body": pyjson::dumps(&got.payload)}
         })
@@ -489,6 +490,11 @@ fn check_written(name: &str) {
 #[test]
 fn the_waiting_route_answers_as_written() {
     check_written("runtime-api-routes-deliveries-waiting.json");
+}
+
+#[test]
+fn a_groups_messages_are_answered_as_written() {
+    check_written("runtime-api-routes-messages.json");
 }
 
 #[test]

@@ -117,7 +117,9 @@ export interface MessageSender {
 }
 
 export interface SendOptions {
-  /** Whom it addresses; without it, everyone. Every member can read it. */
+  /** Whom it addresses: only `*`, or members by `identity` or `shortId`, never by
+   * name. Without it, everyone. Every member can read it. Somebody who has left
+   * is refused (`unknown_recipient`): send an answer without `to` then. */
   readonly to?: readonly string[];
   readonly replyTo?: readonly string[];
 }

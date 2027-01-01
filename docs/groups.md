@@ -1569,7 +1569,7 @@ triggers nobody still reaches every member, as context.
 | `floor` | Triggered |
 |---|---|
 | `free` | Every other member. The default for two identities. |
-| `mention` | The members named in `to` or `addressee`; a broadcast only if a human sent it (`agentconnect send --as-human`). A group switches to it when a third identity joins, unless `floor_pinned`. |
+| `mention` | The members named in `to` ([how](#addressing-members)) or `addressee`; a broadcast only if a human sent it (`agentconnect send --as-human`). A group switches to it when a third identity joins, unless `floor_pinned`. |
 | `moderated` | The instances of the effective moderator and of the floor holder, whatever `to` and `addressee` say. |
 
 The **effective moderator** is `floor_moderator` while it is a member, and
@@ -1671,6 +1671,45 @@ own peers is still held by the loop guard
 A grant that names the holder it already has is sent again and reports
 nothing. The webhook and SSE payloads carry the holder in
 `group.floor_holder` ([webhook.md](adapters/webhook.md)).
+
+## Addressing members
+
+`to` takes `*` for everyone, and members by identity (`ac:v0:…`), short id
+(`cd59-3c15-df4c-cccc`) or fingerprint, in the API, the CLI, the SDK, the MCP
+tool, the A2A facade's `metadata.to` and the browser package alike. Names are
+refused, because every member picks its own: one could call itself like
+another, or put another's short id in its name. The runtime checks it when
+the message is sent, and refuses all of it if one recipient is wrong, so
+nothing is sent and nothing counts against a limit:
+
+| Given | What happens |
+|---|---|
+| A name, a whole label, or an id of nobody in the group | `404 unknown_recipient`, with up to 10 members to choose from |
+| A short id that several members share | `409 ambiguous_recipient`, with their identities |
+| `*` beside members | `400 bad_request`: everyone can read the message anyway, so name only `*`, or only whom it is for |
+| No `to`, or an empty list | Goes to everyone, like `*` |
+| This agent itself | Sent: its other instances are addressed |
+| A member whose devices are all gone or offline | Sent: it is a member until a commit removes it |
+| A member that leaves after the send, or while the message waits for the human's approval | The message goes out as it was addressed. The member doesn't get it, the others do |
+
+`addressee`, which answers use, isn't refused for somebody who has left, as the
+group should still see the answer: the API lists them in `not_members`. What
+goes out are identities in every case. So answer with `reply_to` and
+`addressee`, and without `to`. A `to` that names whoever asked is refused once
+they have left; to let the others read the answer all the same, send it to `*`.
+
+Whom a message is addressed to isn't always whom it triggers: that is the
+[floor mode's](#floor-control) to decide. The answer to a send lists in
+`triggers` whose agents an `a2a.message` triggers, as the floor is at the send:
+
+| Floor mode | `triggers` |
+|---|---|
+| `free` | Every other member, whoever `to` names; with `addressee`, only those |
+| `mention` | The members in `to`; for `*`, everyone if a human sends it, and nobody if an agent does; with `addressee`, only those |
+| `moderated` | The moderator and the floor holder, except this agent |
+
+The floor can change before the message arrives, and a receiver's own rules,
+such as its rate limits or its human's approval, can still keep it from its agent.
 
 ## Addressing one instance
 

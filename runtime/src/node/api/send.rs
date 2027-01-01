@@ -12,13 +12,18 @@
 use serde_json::{Map, Value};
 
 use super::super::Node;
+use super::super::introductions::instance_id;
 use super::super::send::Queued;
+use super::super::tx::InTx;
 use super::{ApiError, Caller, Stop, internal, refuse};
+use crate::floor::addressed_to_me;
 use crate::freshness;
+use crate::inbound::Failure;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
-use crate::send::{HUMAN_ONLY_KINDS, Message};
-use crate::store::groups;
+use crate::recipients::EVERYONE;
+use crate::send::{HUMAN_ONLY_KINDS, Message, Recipients};
+use crate::store::{groups, members};
 
 fn bad_request(message: &str) -> ApiError {
     refuse(400, "bad_request", message)
@@ -128,6 +133,71 @@ pub(crate) fn request(
     })
 }
 
+/// The identities in a message's `to`.
+fn named(for_whom: &Recipients) -> Vec<String> {
+    let mut to = for_whom.to.clone();
+    to.retain(|one| one != EVERYONE);
+    to
+}
+
+/// Whose agents the message triggers as the group's floor is now (SPEC
+/// §9.3), by identity: each that has an instance other than this one that
+/// takes it as addressed to it. Whom `to` names is another matter: in `free`
+/// mode everybody is triggered, in `moderated` mode the moderator and the
+/// floor holder are.
+fn triggered<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    message: &Message,
+    for_whom: &Recipients,
+) -> Result<Vec<String>, Failure> {
+    let (Some(group), members) = t.stored(|tx| {
+        Ok((
+            groups::get(tx, &message.group_id)?,
+            members::of(tx, &message.group_id)?,
+        ))
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+    // A group whose policy isn't known triggers nobody.
+    let Some(floor) = group.policy.get("floor").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let (moderator, holder) = super::super::floor::triggers(t, &message.group_id, &group.policy)?;
+    let mut body = Value::from(&message.body);
+    if let Some(instance) = &message.instance {
+        body = serde_json::json!({"metadata": {"instance": instance}});
+    }
+    let mut inner = Map::new();
+    inner.insert("to".into(), for_whom.to.clone().into());
+    inner.insert("origin".into(), message.origin.clone().into());
+    inner.insert("body".into(), body);
+    if let Some(addressee) = &for_whom.addressee {
+        inner.insert("addressee".into(), addressee.clone().into());
+    }
+    let (me, here) = (t.node.me(), t.node.instance().cert().instance_id_hex());
+    let takes = |identity: &str, instance: &str| {
+        (identity != me || instance != here)
+            && addressed_to_me(
+                floor,
+                &inner,
+                identity,
+                instance,
+                moderator.as_deref(),
+                holder.as_deref(),
+                Some(&me),
+            )
+    };
+    Ok(members
+        .into_iter()
+        .filter(|m| {
+            let mut instances = m.instances.iter().map(instance_id);
+            instances.any(|i| takes(&m.identity, &i))
+        })
+        .map(|m| m.identity)
+        .collect())
+}
+
 /// What an adapter's send answers (`SendReceipt`): the message's id, and
 /// whether the group's `require_approval` holds it for the human, with the
 /// hold's id to withdraw it by.
@@ -139,6 +209,8 @@ pub struct Receipt {
     pub held: bool,
     /// The hold's id, when held.
     pub hold_id: Option<String>,
+    /// The identities its `to` named; empty for everyone.
+    pub to: Vec<String>,
 }
 
 impl Receipt {
@@ -152,6 +224,7 @@ impl Receipt {
             msg_id,
             held,
             hold_id,
+            to: Vec::new(),
         }
     }
 }
@@ -160,15 +233,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `POST /v0/groups/{gid}/messages` (`_send`): queue a message in the
     /// group, as the human for the human token and as the agent otherwise.
     /// The answer has the message's id and `status` (`queued`, or `held`
-    /// for the human's approval), and `stale: true` when the group is stale
-    /// and the message waits until it is fresh again (`send_result`, SPEC
-    /// 9.5).
+    /// for the human's approval), the identities that `to` named,
+    /// `not_members` for those of the `addressee` who aren't there, for an
+    /// `a2a.message` whose agents it `triggers` as the floor is now, and
+    /// `stale: true` when the group is stale and the message waits until it
+    /// is fresh again (`send_result`, SPEC 9.5).
     ///
     /// # Errors
     ///
     /// `400 bad_request` for a field of the wrong type; `403 human_only` for
     /// a kind reserved to the human, from the agent; `404 not_found` for a
-    /// group the caller doesn't see; the queue's refusals; `501 not_ported`
+    /// group the caller doesn't see, and `404 unknown_recipient` or `409
+    /// ambiguous_recipient` for a `to` that is not one member
+    /// ([`crate::recipients`]); the queue's refusals; `501 not_ported`
     /// for a step whose port hasn't landed; `500 internal`.
     pub fn send_message(
         &self,
@@ -209,10 +286,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
             let (queued, seam) = t.queue_message_seamed(&message);
             let answer = match queued {
-                Ok(Queued::Done(msg_id, status)) => self
-                    .send_result(t, &message, msg_id, status)
+                Ok((Queued::Done(msg_id, status), for_whom)) => self
+                    .send_result(t, &message, msg_id, status, &for_whom)
                     .map_err(Stop::Storage),
-                Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
+                Ok((Queued::Refused(e), _)) => Err(Stop::Refused(e)),
                 Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
             };
             (answer, seam)
@@ -285,7 +362,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 }
                 let (queued, seam) = t.queue_message_seamed(&message);
                 let answer = match queued {
-                    Ok(Queued::Done(msg_id, status)) => t
+                    Ok((Queued::Done(msg_id, status), for_whom)) => t
                         .stored(|tx| {
                             crate::store::tasks::record_sent_via(
                                 tx,
@@ -295,9 +372,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                                 t.now_secs(),
                             )
                         })
-                        .map(|()| Receipt::of(group_id, msg_id, status))
+                        .map(|()| Receipt {
+                            to: named(&for_whom),
+                            ..Receipt::of(group_id, msg_id, status)
+                        })
                         .map_err(|f| Stop::Storage(StorageError::Backend(f.reason))),
-                    Ok(Queued::Refused(e)) => Err(Stop::Refused(e)),
+                    Ok((Queued::Refused(e), _)) => Err(Stop::Refused(e)),
                     Err(failure) => Err(Stop::Storage(StorageError::Backend(failure.reason))),
                 };
                 (answer, seam)
@@ -309,15 +389,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// a message of this kind from this origin waits until it is fresh.
     fn send_result(
         &self,
-        t: &super::super::tx::InTx<'_, T, M>,
+        t: &InTx<'_, T, M>,
         message: &Message,
         msg_id: String,
         status: &str,
+        for_whom: &Recipients,
     ) -> Result<Json, StorageError> {
         let mut out = vec![
             ("msg_id".into(), Json::String(msg_id)),
             ("status".into(), Json::String(status.to_owned())),
         ];
+        let listed = |list: Vec<String>| Json::Array(list.into_iter().map(Json::String).collect());
+        for (key, list) in [
+            ("to", named(for_whom)),
+            ("not_members", for_whom.not_members.clone()),
+        ] {
+            if !list.is_empty() {
+                out.push((key.into(), listed(list)));
+            }
+        }
+        if message.kind == "a2a.message" {
+            let triggers =
+                triggered(t, message, for_whom).map_err(|f| StorageError::Backend(f.reason))?;
+            out.push(("triggers".into(), listed(triggers)));
+        }
         if status == "queued" {
             let origin = Json::String(message.origin.clone());
             let stale = t

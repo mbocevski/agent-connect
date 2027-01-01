@@ -39,6 +39,9 @@ export type CallCode =
   | "interrupted"
   /** There is no such group. */
   | "not_found"
+  /** `to` has somebody who isn't in the group, a name, or a short id that two
+   * members share. Nothing was sent: take an `identity` of the group's `people`. */
+  | "unknown_recipient"
   /** The group's rules or a browser's limits don't allow it. */
   | "not_permitted"
   /** Something else has to end first: try again later. */
@@ -78,6 +81,8 @@ const TEXTS: Readonly<Record<CallCode | "other", string>> = {
   not_running: "The member isn't running, so nothing was done.",
   interrupted: "The member ended during this. It may or may not have been done.",
   not_found: "There is no such group.",
+  unknown_recipient:
+    "Nothing was sent: somebody whom this is for isn't in the group, or can't be told from another member by the short id.",
   not_permitted: "The group's rules, or the limits of a browser, don't allow this.",
   conflict: "This can't be done now. Something else has to end first: try again later.",
   invite_over: "This invite can't be used any more. Ask for a new one.",
@@ -98,6 +103,8 @@ const CODES: Readonly<Record<string, CallCode>> = {
   not_running: "not_running",
   interrupted: "interrupted",
   not_found: "not_found",
+  unknown_recipient: "unknown_recipient",
+  ambiguous_recipient: "unknown_recipient",
   not_permitted: "not_permitted",
   forbidden: "not_permitted",
   conflict: "conflict",

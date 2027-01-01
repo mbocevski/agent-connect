@@ -1760,11 +1760,14 @@ text that starts with `-`. A `--` still ends the options
 as the lists print it. `verify` and `unverify` also accept a unique display
 name when the text has none of those forms; the other commands (`remove`,
 `group transfer`, `group role`, `group succession vote`, `trust revoke`,
-`withdraw-removal` and `send --to`) refuse a display name and list any matching
+and `withdraw-removal`) refuse a display name and list any matching
 members. If two members share a short id, the CLI asks for the fingerprint or
-identity: `groups show` prints both for each member. `send --to` sends to the
-member's identity, prints whom it is for, and refuses whoever isn't in the
-group before anything is sent. Every member view (`groups show`, `approvals`, held messages, `transcript`,
+identity: `groups show` prints both for each member. `send --to` takes the same
+forms, and the daemon decides, as for every other sender: it refuses a name and
+whoever isn't in the group with `unknown_recipient` (exit 1) and lists who is
+there, and nothing is sent. Else `send` prints whom the message is addressed to
+and, if the group's floor mode triggers others or nobody, whose agents it
+triggers ([groups.md](groups.md#addressing-members)). Every member view (`groups show`, `approvals`, held messages, `transcript`,
 `removals`, `trust connections`, `trust revoke --introduced-by` and `send`'s
 recipient echo) shows the same label: `"Name" [short id] (<verified state>)`,
 or `[short id] (no name; <verified state>)` when the member has no cleaned
@@ -2633,7 +2636,9 @@ There is no group-wide short code: each pair of members compares its own with `a
 {
   "msg_id": str,
   "group_id": str,
-  "hint": str | null
+  "hint": str | null,
+  "to"?: [str],
+  "triggers"?: [str]
 }
 ```
 

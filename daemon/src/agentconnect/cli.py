@@ -2204,18 +2204,31 @@ def _resolve_member(  # noqa: PLR0913
     return str(_pick_member(members, ref, other_only=other_only, names=names)["identity"])
 
 
-def _recipients(api: ApiClient, gid: str, refs: Sequence[str]) -> tuple[list[str], list[str]]:
-    """`--to` as the identities to send to, and the labels of those members.
-    The daemon takes any text as a recipient and triggers only an identity of
-    the group, so whoever isn't a member is refused here."""
-    if all(r == "*" for r in refs):
-        return list(refs), []
-    info = api.request("GET", f"/v0/groups/{gid}")
-    if info["status"] != "active":
-        return list(refs), []  # the daemon refuses the message
-    found = {r: _pick_member(info["members"], r) for r in refs if r != "*"}
-    to = [str(found[r]["identity"]) if r in found else r for r in refs]
-    return list(dict.fromkeys(to)), list(dict.fromkeys(map(_member_label, found.values())))
+def _sent_to(identities: Sequence[str], info: Mapping[str, Any] | None) -> list[str]:
+    """The labels of whom a message went to, as the group's view has them, or
+    the identities without it."""
+    members = {m["identity"]: m for m in info["members"]} if info is not None else {}
+    return [_member_label(members[i]) if i in members else clean(i) for i in identities]
+
+
+def _echo_triggers(sent: Mapping[str, Any], info: Mapping[str, Any] | None) -> None:
+    """Whose agents a message triggers, where that isn't who it is addressed
+    to: the group's floor mode decides it."""
+    if info is None or not isinstance(triggers := sent.get("triggers"), list):
+        return
+    others = {m["identity"] for m in info["members"] if not m["self"]}
+    if set(triggers) == (set(sent.get("to") or ()) or others):
+        return
+    named = []
+    if not triggers:
+        whom = "nobody's agent"
+    elif set(triggers) == others:
+        whom = "every other member's agent"
+    else:
+        named = _sent_to(triggers, info)
+        whom = f"the agent of {', '.join(named)}"
+    mode = clean((info.get("floor") or {}).get("mode") or "unknown")
+    typer.echo(_wrapped(f"It triggers {whom} (floor mode: {mode}).", *named))
 
 
 def _start_run(
@@ -3270,8 +3283,7 @@ def send(  # noqa: PLR0913, PLR0917
             raise CliError("bad_args", "--context-id goes with --task-id", EXIT_USAGE)
         api = connect(config, human=as_human)
         gid = resolve_group(api, group)
-        recipients, named = _recipients(api, gid, to or ["*"])
-        message: dict[str, Any] = {"to": recipients}
+        message: dict[str, Any] = {"to": to or ["*"]}
         if task_id is None:
             message["text"] = text
         else:
@@ -3287,15 +3299,19 @@ def send(  # noqa: PLR0913, PLR0917
         if instance is not None:
             message["instance"] = instance
         sent = api.request("POST", f"/v0/groups/{gid}/messages", message)
-        hint = None
-        # The message is sent: a hint that can't be read now changes nothing.
+        info = None
+        # The message is sent: a group that can't be read now changes nothing.
         with contextlib.suppress(ApiClientError):
-            hint = unverified_hint(api.request("GET", f"/v0/groups/{gid}"))
+            info = api.request("GET", f"/v0/groups/{gid}")
+        hint = None if info is None else unverified_hint(info)
         if as_json:
-            emit_json({"msg_id": sent["msg_id"], "group_id": gid, "hint": hint})
+            out = {"msg_id": sent["msg_id"], "group_id": gid, "hint": hint}
+            emit_json(out | {k: sent[k] for k in ("to", "triggers") if k in sent})
         else:
-            sent_to = f" to {', '.join(named)}" if named else ""
+            named = _sent_to(sent.get("to", []), info)
+            sent_to = f", addressed to {', '.join(named)}" if named else ""
             typer.echo(_wrapped(f"Sent {sent['msg_id']}{sent_to}.", *named))
+            _echo_triggers(sent, info)
             if hint is not None:
                 typer.echo(f"Note: {hint}")
 

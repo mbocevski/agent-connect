@@ -1527,6 +1527,12 @@ pub trait QueueHost {
     ///
     /// The store's.
     fn next_seq(&self) -> Result<i64, Stop>;
+    /// The members that `m`, which isn't the daemon's own, is for.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a recipient that is no member, or the store's.
+    fn recipients(&self, m: &Message) -> Result<Recipients, QueueError>;
 
     /// Whether the message is a trigger of this instance's own
     /// (`_own_trigger`).
@@ -1595,6 +1601,17 @@ pub trait QueueHost {
     fn wake_outbox(&self);
 }
 
+/// Whom a message is for, as identities ([`crate::recipients`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recipients {
+    /// Its `to`, each once; empty for everyone.
+    pub to: Vec<String>,
+    /// Its `addressee`.
+    pub addressee: Option<Vec<String>>,
+    /// Those of the `addressee` that aren't in the group.
+    pub not_members: Vec<String>,
+}
+
 /// What the agent is told about a send to a group that it is leaving.
 pub const LEAVING_MESSAGE: &str =
     "this instance is leaving the group, so your agent can't send to it any more";
@@ -1648,6 +1665,15 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         ));
     }
     check_kind(&m.kind, &m.origin, internal, m.floor_grant)?;
+    let for_whom = if internal {
+        Recipients {
+            to: m.to.clone().unwrap_or_default(),
+            addressee: m.addressee.clone(),
+            not_members: Vec::new(),
+        }
+    } else {
+        host.recipients(m)?
+    };
     let mut body = with_instance(&m.kind, &m.body, m.instance.as_deref())?;
     let (hop, refs, task_refs) = if m.daemon_control {
         (0, Vec::new(), Vec::new())
@@ -1666,7 +1692,7 @@ pub fn queue_message<H: QueueHost + ?Sized>(
             &m.kind,
             &body,
             m.reply_to.as_deref(),
-            m.addressee.as_deref(),
+            for_whom.addressee.as_deref(),
         )?
     };
     // A control or cancel goes out in its schema's shape only; a card as
@@ -1676,10 +1702,11 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     {
         body = shaped;
     }
-    let to =
-        m.to.clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| vec!["*".into()]);
+    let to = if for_whom.to.is_empty() {
+        vec![crate::recipients::EVERYONE.to_owned()]
+    } else {
+        for_whom.to
+    };
     let strings = |v: &[String]| Json::Array(v.iter().map(|s| Json::String(s.clone())).collect());
     let mut fields: Vec<(String, Json)> = vec![
         ("v".into(), Json::Number(0.into())),
@@ -1698,7 +1725,7 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     if !refs.is_empty() {
         fields.push(("reply_to".into(), strings(&refs)));
     }
-    if let Some(addressee) = &m.addressee {
+    if let Some(addressee) = &for_whom.addressee {
         fields.push(("addressee".into(), strings(addressee)));
     }
     // The policy's view of it, as serde's map of the same fields.

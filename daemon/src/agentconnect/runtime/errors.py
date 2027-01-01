@@ -5,6 +5,10 @@ whichever host it uses. The node says which status a code has
 
 from __future__ import annotations
 
+# A send's ``to`` is no one member. The message says who is there, with names
+# that the members chose: untrusted text.
+RECIPIENT_CODES = frozenset({"unknown_recipient", "ambiguous_recipient"})
+
 
 class ApiError(Exception):
     """A refused request: an HTTP ``status`` and a short ``code``."""

@@ -28,6 +28,7 @@ from agentconnect import log
 from agentconnect.adapter import (
     enrich_event_data,
     identity_short_id,
+    looks_like_id,
     new_since_verified,
     safe_handle,
     short_id_from_fingerprint,
@@ -319,11 +320,17 @@ async def _accept(b: Session, a: Args) -> dict[str, Any]:
 
 async def _send(b: Session, a: Args) -> dict[str, Any]:
     reply_to = a.get("reply_to")
+    addressee = [str(one) for one in a.get("addressee") or ()]
+    if not all(looks_like_id(one) for one in addressee):
+        # The runtime takes it, as of somebody who left: it triggers nobody.
+        msg = "addressee takes short ids and identities, never * or a name; without it, `to` counts"
+        raise ToolError("bad_request", msg)
     return await b.send(
         str(a["group"]),
         str(a["text"]),
         list(a.get("to") or ["*"]),
         None if reply_to is None else [str(reply_to)],
+        addressee or None,
     )
 
 
@@ -499,15 +506,30 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         "agentconnect_send",
-        "Send a text message to a group. `to` lists the identities to address "
-        "(default everyone); in a `mention` group only they are triggered. "
-        "`reply_to` is the msg_id you answer. The group's safety policy may hold the "
-        "message for your human (`status: held`).",
+        "Send a text message to a group. `to` lists the members to address, each by "
+        "its short id (like cd59-3c15-df4c-cccc) or its identity (ac:v0:...), never by "
+        "name; default everyone. In a `mention` group only they are triggered. If one "
+        "isn't a member, nothing is sent and the error lists who is there. To answer a "
+        "message, set `reply_to` to its msg_id and `addressee` to its sender, without "
+        "`to`: everyone reads it, only the sender is triggered, and it goes out also if "
+        "the sender has left (`not_members`). `triggers` in the result lists whose agents "
+        "the message triggers; the group's floor mode decides that, not always `to`. The "
+        "group's safety policy may hold the message for your human (`status: held`).",
         _object(
             {
                 "group": _GROUP,
                 "text": {"type": "string", "minLength": 1, "maxLength": 65_536},
-                "to": _strings("Identities to address; default everyone."),
+                "to": _strings(
+                    "Members to address: short ids or identities from agentconnect_groups "
+                    "or a message's sender, or only * for everyone. Default everyone.",
+                    max_items=50,
+                ),
+                "addressee": _strings(
+                    "Whom an answer is for: short ids or identities. Only they are "
+                    "triggered (the floor decides in a `moderated` group), and one who has "
+                    "left isn't refused.",
+                    max_items=50,
+                ),
                 "reply_to": {
                     "type": "string",
                     "minLength": 1,

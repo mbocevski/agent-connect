@@ -39,7 +39,7 @@ Opens a member in a worker of its own and gives a `Member`. It fails with an
 | `groupInfo(groupId)` | One group with its `people` and what waits for the person |
 | `inspectInvite(url)` | Reads an invite and uses nothing up |
 | `acceptInvite(url)` | Asks to join |
-| `send(groupId, text, options)` | Sends a text; `to` addresses members, `replyTo` names messages |
+| `send(groupId, text, options)` | Sends a text; `to` addresses members by `identity` or `shortId`, or only `*` for everyone; `replyTo` names messages |
 | `leave(groupId)` | Leaves; `asks_person` if only the person can answer now |
 | `restart()` | Starts the worker anew from what is stored |
 | `stop()` | Closes the member; `openMember` opens it again |
@@ -167,6 +167,7 @@ of these.
 | `not_running` | The member isn't running |
 | `interrupted` | The member ended during the call: it may have been carried out |
 | `not_found` | There is no such group |
+| `unknown_recipient` | `to` has somebody who isn't in the group, a name, or a short id that two members share; nothing was sent. If you answer somebody who has left, send it again without `to` for the others |
 | `not_permitted` | The group's rules or a browser's limits don't allow it |
 | `conflict` | Something else has to end first |
 | `invite_over` | The invite was used up, taken back, or its time is over |

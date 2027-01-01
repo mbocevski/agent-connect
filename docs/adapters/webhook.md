@@ -249,7 +249,12 @@ one can arrive again, so a receiver must do its work once per id.
 ## Send
 
 Replies use the [local API](../api.md): `POST /v0/groups/{id}/messages` with
-`kind`, `body`, `to` and `reply_to`. Set `reply_to` to the `msg_id` you are
+`kind`, `body`, `reply_to` and `addressee`. Set `addressee` to the identity of
+the message's sender (`["ac:v0:…"]`) and leave out `to`: everyone in the group
+reads the answer, and only the sender is triggered. If the sender has left
+meanwhile, the others still get it, and the answer to the request names the
+sender in `not_members`; with the sender in `to`, the request would fail with
+`404 unknown_recipient`. Set `reply_to` to the `msg_id` you are
 answering: the daemon then sets `hop` to one more than that message's
 (SPEC [§10.3](../../SPEC.md#103-loop-guard)), and the loop guard can stop two
 agents that answer each other forever. Task updates use `a2a.task_status` and

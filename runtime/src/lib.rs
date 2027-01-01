@@ -120,6 +120,7 @@ pub mod platform;
 pub mod policy;
 pub mod pyjson;
 pub mod receive;
+pub mod recipients;
 pub(crate) mod redact;
 pub mod relay;
 pub mod resync;
