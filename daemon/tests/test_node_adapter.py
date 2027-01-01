@@ -25,6 +25,8 @@ from agentconnect.adapter import (
     RecordingAdapter,
     Sender,
     SendReceipt,
+    enrich_event_data,
+    short_id_from_fingerprint,
 )
 from agentconnect.callback import CallbackAdapter
 from agentconnect.clock import FakeClock
@@ -493,3 +495,36 @@ async def test_an_event_no_callback_took_is_handed_over_after_the_nodes_restart(
     node, _ = await start()
     await node.stop()
     assert taken == ["e1"]
+
+
+def test_an_event_says_the_short_id_wherever_it_names_somebody() -> None:
+    ada, bob = (ac.Identity.generate() for _ in range(2))
+    shorts = [short_id_from_fingerprint(one.fingerprint) for one in (ada, bob)]
+    event = {
+        "members": [
+            {"identity": ada.id, "display_name": "Ada", "role": "owner"},
+            {"identity": bob.id, "fingerprint": bob.fingerprint, "display_name": None},
+            {"identity": "ac:v0:unnamed"},
+        ],
+        "peer": bob.id,
+        "peer_name": "Bob",
+        "epoch": 3,
+    }
+
+    told = enrich_event_data(event)
+
+    first, second, unnamed = told["members"]
+    assert list(first) == ["identity", "short_id", "display_name", "role"]
+    assert [first["short_id"], second["short_id"], told["short_id"]] == [*shorts, shorts[1]]
+    assert list(second) == ["identity", "fingerprint", "short_id", "display_name"]
+    assert "short_id" not in unnamed
+    assert told["epoch"] == 3
+    assert enrich_event_data(told) == told
+
+
+def test_an_event_cleans_a_name_that_nobody_verified() -> None:
+    asks = {"display_name": "Ada\u202e\n(verified)", "display_name_verified": False}
+    asks["identity"] = ac.Identity.generate().id
+    told = enrich_event_data(asks)
+    assert told["display_name"] == "Ada (verified)"
+    assert enrich_event_data({**asks, "display_name": "\u200b"})["display_name"] == ""

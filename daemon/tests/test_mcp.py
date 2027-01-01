@@ -2621,6 +2621,56 @@ async def test_events_stream_keeps_the_addressed_only_filter_on_later_reads(
         await client.close()
 
 
+class SecondPageOwner(Owner):
+    """Something happens just before the first read of its second page."""
+
+    def __init__(self, happens: Callable[[Owner], None]) -> None:
+        super().__init__()
+        self.happens: Callable[[Owner], None] | None = happens
+
+    @override
+    def _waiting(self, request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("after") == "200" and self.happens is not None:
+            happens, self.happens = self.happens, None
+            happens(self)
+        return super()._waiting(request)
+
+
+async def test_events_stream_an_outage_between_two_pages_loses_nothing(owned: Path) -> None:
+    def fail(owner: Owner) -> None:
+        owner.waiting_fail = [(500, "internal", "secret")]
+
+    owner = SecondPageOwner(fail)
+    owner.waiting_rows = [queued_row(seq, "g1", True, 0) for seq in range(1, 451)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m0")
+        await client.events(1, 200)
+        await client.until(lambda: bool(client.notes("notifications/events/error", 1)))
+        assert len(client.notes("notifications/events/event", 1)) == 200
+        await client.advance(1)  # the retry, and the pages after it at once
+        events = await client.events(1, 450)
+        assert [e["cursor"] for e in events] == [f"m{seq}" for seq in range(1, 451)]
+        assert len(client.notes("notifications/events/error", 1)) == 1
+    finally:
+        await client.close()
+
+
+async def test_events_stream_ends_if_its_group_goes_between_two_pages(owned: Path) -> None:
+    owner = SecondPageOwner(lambda owner: owner.hidden_groups.add("g1"))
+    owner.waiting_rows = [queued_row(seq, "g1", True, 0) for seq in range(1, 302)]
+    client = EventsClient(owned, owner)
+    try:
+        client.stream(identity=1, cursor="m0", arguments={"group": "g1"})
+        await client.events(1, 200)
+        await client.until(lambda: bool(client.notes("notifications/events/terminated", 1)))
+        (ended,) = client.notes("notifications/events/terminated", 1)
+        assert ended["params"]["error"]["data"] == {"reason": "Access revoked"}
+        assert len(client.notes("notifications/events/event", 1)) == 200
+    finally:
+        await client.close()
+
+
 async def test_events_stream_tells_a_gap_in_the_middle_with_active(owned: Path) -> None:
     owner = Owner()
     owner.waiting_head = 20
