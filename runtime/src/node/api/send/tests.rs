@@ -460,6 +460,7 @@ async fn a_recipient_goes_out_as_its_identity() {
         json!({"text": "hi"}),
         json!({"text": "hi", "to": []}),
         json!({"text": "hi", "to": ["*"]}),
+        json!({"text": "hi", "to": ["*", "*"]}),
     ] {
         let answer = post(&node, &group, &body).unwrap();
         assert!(answer.get("to").is_none(), "{answer}");

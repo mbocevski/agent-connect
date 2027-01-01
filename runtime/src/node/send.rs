@@ -629,7 +629,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
             to: to.to_vec(),
             ..Recipients::default()
         };
-        if !to.iter().all(everyone) || m.addressee.is_some() {
+        if to.len() > 1 || !to.iter().all(everyone) || m.addressee.is_some() {
             let rows = self.stored(|tx| members::of(tx, &m.group_id))?;
             let members: Vec<String> = rows.iter().map(|r| r.identity.clone()).collect();
             let fingerprint = |identity: &str| crate::trust::identity_fingerprint(identity).ok();
