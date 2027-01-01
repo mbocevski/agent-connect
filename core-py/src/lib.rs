@@ -2309,6 +2309,30 @@ fn is_one_line_text(value: &str, max: usize) -> bool {
     core::listing::is_one_line_text(value, max)
 }
 
+/// An exceeded Agent Card limit: `(limit, value, max)`.
+type OverLimit = (&'static str, usize, usize);
+
+/// Why the runtime won't send an Agent Card, given as JSON text
+/// (`agentconnect_runtime::capabilities::card_refusal`): the warning for its
+/// owner and, when it is over a limit, `(limit, value, max)`. `None` if it
+/// can be sent.
+#[pyfunction]
+fn card_refusal(card_json: &str) -> Option<(String, Option<OverLimit>)> {
+    use agentconnect_runtime::capabilities::CardRefusal;
+    let refusal = agentconnect_runtime::pyjson::loads(
+        card_json.as_bytes(),
+        agentconnect_runtime::limits::MAX_PAYLOAD_DEPTH,
+    )
+    .map_or(Some(CardRefusal::Malformed), |card| {
+        agentconnect_runtime::capabilities::card_refusal(&card)
+    })?;
+    let over = match refusal {
+        CardRefusal::Limit(over) => Some((over.limit, over.value, over.max)),
+        CardRefusal::Malformed => None,
+    };
+    Some((refusal.warning(), over))
+}
+
 /// Parses an introduction and runs checks 2 to 6 of ADR-007 Decision 5
 /// against what the recipient knows: its group, the inner message's
 /// `sender`, `instance_id` and `origin`, this identity `me`, the sender
@@ -2699,6 +2723,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(is_one_line_text, m)?,
         wrap_pyfunction!(json::load_json, m)?,
         wrap_pyfunction!(json::part_kind, m)?,
+        wrap_pyfunction!(card_refusal, m)?,
     ] {
         m.add_function(f)?;
     }

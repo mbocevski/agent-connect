@@ -68,6 +68,21 @@ configured endpoint. The adapter ignores `HTTP_PROXY`,
 `HTTPS_PROXY` and `ALL_PROXY` and never follows a redirect, so neither the
 token nor a message leaves through a proxy or to another address.
 
+### Your agent's card
+
+Every member checks the cards it gets ([safety.md](../safety.md)), so yours
+has to fit these limits: name 80 characters, description 500, version 32,
+at most 16 skills (id and name 80, description 500, 8 tags of 32, 4 examples
+of 200), 8 input or output modes of 128 per list, 8 extensions with `params`
+of at most 4 KiB, 8 interfaces and provider fields of 512, 4 signatures,
+4 KiB for each security object, and 32 KiB in all. Nothing is cut from the
+card: one with too many skills, or past another limit, isn't sent to groups,
+and neither is a malformed one, such as one with a blank name or with a field
+named `parts`. Messages to your agent still run. The daemon says so when it
+reads the card (`a2a_card_over_limit` with the limit, the value and the
+maximum, or `a2a_card_malformed`) and in `agentconnect status`. Change the
+card in your agent, then restart the daemon: it reads the card once.
+
 ### On a Unix socket
 
 On a loopback port, another local user who listens there while the agent is

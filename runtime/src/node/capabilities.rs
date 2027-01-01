@@ -121,10 +121,21 @@ impl<T: Transport + 'static, M: Timer + 'static> CardHost for Cards<'_, '_, T, M
                 tracing::warn!(adapter = %value, "capability_word_dropped");
             }
             ("capabilities_not_sent", _) => tracing::warn!(code = %value, "capabilities_not_sent"),
-            ("own_card_refused", _) => tracing::warn!(code = %value, "own_card_refused"),
+            ("own_card_refused", _) => log_own_card_refused(value, None),
             _ => tracing::warn!(event, "capabilities_warning"),
         }
     }
+
+    fn warn_card_limit(&self, over: crate::schemas::CardLimit) {
+        log_own_card_refused("bad_request", Some(over));
+    }
+}
+
+fn log_own_card_refused(code: &str, over: Option<crate::schemas::CardLimit>) {
+    let limit = over.map(|o| o.limit);
+    let value = over.map(|o| o.value);
+    let max = over.map(|o| o.max);
+    tracing::warn!(code = %code, limit, value, max, "own_card_refused");
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {

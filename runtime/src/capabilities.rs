@@ -80,6 +80,52 @@ pub trait CardHost {
 
     /// A warning: `event`, with one field (an adapter's name or a code).
     fn warn(&self, event: &'static str, field: (&'static str, &str));
+
+    /// `own_card_refused` when the card exceeds a limit (`limit`,
+    /// `value`, `max`, never text from the card).
+    fn warn_card_limit(&self, over: crate::schemas::CardLimit) {
+        let _ = over;
+        self.warn("own_card_refused", ("code", "bad_request"));
+    }
+}
+
+/// Why an own Agent Card can't be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardRefusal {
+    /// It is over a limit.
+    Limit(crate::schemas::CardLimit),
+    /// Anything else a receiver would refuse it for.
+    Malformed,
+}
+
+impl CardRefusal {
+    /// What its owner is told, with no text from the card.
+    #[must_use]
+    pub fn warning(self) -> String {
+        match self {
+            Self::Limit(over) => format!(
+                "own Agent Card won't be sent ({}); shorten it in your agent, then restart \
+                 AgentConnect",
+                over.summary()
+            ),
+            Self::Malformed => "own Agent Card won't be sent: it is malformed (for example a \
+                                blank name, or a field named `parts`); correct it in your agent, \
+                                then restart AgentConnect"
+                .to_owned(),
+        }
+    }
+}
+
+/// Why `card` can't be sent, or `None` if it can: what [`queue_card`] and the
+/// send path refuse.
+#[must_use]
+pub fn card_refusal(card: &Json) -> Option<CardRefusal> {
+    if let Some(over) = crate::schemas::card_limit(card) {
+        return Some(CardRefusal::Limit(over));
+    }
+    let fits = crate::agent_card::parse_card(card).is_some()
+        && crate::schemas::normalize_ordered(AGENT_CARD, card).is_some();
+    (!fits).then_some(CardRefusal::Malformed)
 }
 
 /// Where a card kept back while a connection in `group_id` ends is marked.
@@ -147,6 +193,10 @@ pub fn queue_card<H: CardHost + ?Sized>(
     };
     if crate::agent_card::parse_card(&card).is_none() {
         host.warn("own_card_refused", ("code", "malformed"));
+        return Ok(());
+    }
+    if let Some(over) = crate::schemas::card_limit(&card) {
+        host.warn_card_limit(over);
         return Ok(());
     }
     match host.queue(group_id, AGENT_CARD, &card, Some(to))? {

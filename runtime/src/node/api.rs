@@ -44,6 +44,19 @@ use serde_json::Value;
 
 use crate::pyjson::Json;
 
+fn own_card_refused_view(refusal: crate::capabilities::CardRefusal) -> Json {
+    let mut fields = Vec::new();
+    if let crate::capabilities::CardRefusal::Limit(over) = refusal {
+        fields.extend([
+            ("limit".into(), Json::String(over.limit.into())),
+            ("value".into(), Json::Number(over.value.into())),
+            ("max".into(), Json::Number(over.max.into())),
+        ]);
+    }
+    fields.push(("warning".into(), Json::String(refusal.warning())));
+    Json::Object(fields)
+}
+
 use crate::errors::ApiError;
 use crate::inbound::{Failure, Kind};
 #[cfg(feature = "native")]
@@ -598,6 +611,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 "databases_unusable".into(),
                 crate::pyjson::Json::Array(unusable),
             ));
+        }
+        if let (Some(running), crate::pyjson::Json::Object(fields)) =
+            (self.adapters.running.get(), &mut status)
+            && let Some(refusal) = running
+                .registry
+                .own_card_refusal(matches!(caller, Caller::Human(_)))
+        {
+            fields.push(("own_card_refused".into(), own_card_refused_view(refusal)));
         }
         Ok(status)
     }
