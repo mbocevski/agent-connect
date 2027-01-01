@@ -17,7 +17,7 @@ use crate::delivery_queue::{
     Taken, WAITING_LIMIT, WaitingRead,
 };
 use crate::node::api::Caller;
-use crate::node::test_support::{node_on, open_at, without_instance_mark};
+use crate::node::test_support::{node_on, open_at};
 use crate::platform::{FakeClock, ManualTimer, NativeTransport, SqlValue};
 use crate::pyjson::Json;
 
@@ -245,12 +245,8 @@ async fn the_queue_keeps_its_rows_as_the_python_queue_does() {
             }
             other => panic!("{label}: {other}"),
         };
-        assert_eq!(without_instance_mark(got), step["result"], "{label}");
-        assert_eq!(
-            without_instance_mark(snapshot(&node)),
-            step["after"],
-            "{label}: the queue after"
-        );
+        assert_eq!(got, step["result"], "{label}");
+        assert_eq!(snapshot(&node), step["after"], "{label}: the queue after");
     }
 }
 

@@ -602,7 +602,9 @@ your identity with a KeyPackage it saw (in a join request or a knock) and
 keep the Welcome to itself. Nobody runs that instance, but it counts as one
 of yours: while it is in the group, your last real instance can leave even
 if it is the owner's, and the group is left with an owner nobody runs.
-Remove an instance you don't know with `remove --instance`.
+Remove an instance you don't know with `remove --instance`. It takes the
+instance's id within that member: an instance of somebody else with the same id
+stays.
 
 ## Replicas
 

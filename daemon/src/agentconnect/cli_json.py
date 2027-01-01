@@ -65,6 +65,7 @@ GROUP_VIEW: dict[str, Any] = {
         {
             "identity": "str",
             "fingerprint": "str",
+            "short_id": "str",
             "display_name": Opt("str"),
             "display_name_verified": "bool",
             "role": "str",
@@ -104,6 +105,14 @@ HELD: dict[str, Any] = {
     "clock_unsure?": "bool",
     "group_ended?": "bool",
     "reason?": "str",
+    "display_name?": Opt("str"),
+    "short_id?": "str",
+    "self?": "bool",
+    "verified?": "bool",
+    "trust?": "str",
+    "anchor?": Opt("str"),
+    "new_since_verified?": Opt("bool"),
+    "device_gone?": "bool",
 }
 # The runtime's listing (`GET /v0/listing`, `listing status`).
 LISTING: dict[str, Any] = {
@@ -141,6 +150,7 @@ KNOCK_INSPECT: dict[str, Any] = {
         "name": "str",
         "identity": "str",
         "fingerprint": "str",
+        "short_id": "str",
         "display_name": "str",
         "description": "str",
         "version": "str",
@@ -188,6 +198,7 @@ APPROVAL: dict[str, Any] = {
     "received_at": "int",
     "display_name_verified": "bool",
     "fingerprint": "str",
+    "short_id": "str",
     "identity_requests?": "int",
     "instance_id?": Opt("str"),
     "mailbox_id?": "str",
@@ -260,6 +271,7 @@ AUTOMATIC = {
     "group_id": "str",
     "identity": "str",
     "fingerprint": "str",
+    "short_id": "str",
     "display_name": "str",
     "note": Opt("str"),
     "display_name_verified": "bool",
@@ -382,6 +394,7 @@ SCHEMAS: dict[str, Any] = {
                 "display_name_verified": "bool",
                 "identity": "str",
                 "fingerprint": "str",
+                "short_id": "str",
                 "received_at": "int",
                 "device_key?": Opt("str"),
                 "claims?": "str",
@@ -491,6 +504,7 @@ SCHEMAS: dict[str, Any] = {
         "removals": [
             {
                 "identity": "str",
+                "short_id": "str",
                 "display_name": Opt("str"),
                 "mailbox_id": Opt("str"),
                 "instance_id": Opt("str"),

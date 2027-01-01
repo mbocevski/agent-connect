@@ -39,12 +39,19 @@ impl Names {
     }
 
     pub(in crate::node) fn person(&self, identity: &str) -> Json {
-        json_object! {"identity": identity, "display_name": self.of(identity)}
+        let short_id = crate::names::identity_short_id(identity).unwrap_or_default();
+        json_object! {
+            "identity": identity,
+            "short_id": short_id,
+            "display_name": self.of(identity),
+        }
     }
 
     fn device(&self, m: &MemberInfo) -> Json {
+        let short_id = crate::names::identity_short_id(&m.identity).unwrap_or_default();
         json_object! {
             "identity": m.identity.as_str(),
+            "short_id": short_id,
             "display_name": self.of(&m.identity),
             "instance_id": m.instance_id_hex(),
         }
@@ -85,8 +92,10 @@ fn shown(view: &View, names: &Names) -> Json {
     let answered = last.map_or("", |l| &l.answered_by.identity);
     let here = |identity: &str| view.members.iter().any(|m| m.identity == identity);
     let open = view.open.iter().map(|identity| {
+        let short_id = crate::names::identity_short_id(identity).unwrap_or_default();
         json_object! {
             "identity": identity.as_str(),
+            "short_id": short_id,
             "display_name": names.of(identity),
             "in_group": here(identity),
             "answered": identity == answered,

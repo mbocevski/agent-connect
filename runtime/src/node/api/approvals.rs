@@ -87,7 +87,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     .filter(|g| !crate::store::groups::hidden(Some((g.hidden, g.tier))))
                     .map(|g| g.group_id)
                     .collect();
-                let messages = self.held_list(|h| held::own_held_sends(h, |g| seen.contains(g)))?;
+                let messages = self.held_list(|h| {
+                    let mut shown = held::own_held_sends(h, |g| seen.contains(g))?;
+                    h.with_senders(&mut shown)?;
+                    Ok(shown)
+                })?;
                 Ok(Json::Object(vec![
                     ("approvals".into(), Json::Array(Vec::new())),
                     ("messages".into(), Json::Array(messages)),
@@ -124,11 +128,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Json::Array(knocks) => waiting.extend(knocks),
             _ => return Err(internal("knock approvals")),
         }
-        let automatic = self.route(|t| {
+        for item in &mut waiting {
+            crate::names::enrich_named_object(item, true);
+        }
+        let mut automatic = self.route(|t| {
             let host = ApiHost::new(t);
             let answer = connections::automatic(&host).map_err(Stop::Storage);
             (answer, host.seam())
         })?;
+        for item in &mut automatic {
+            crate::names::enrich_named_object(item, true);
+        }
         Ok(Json::Object(vec![
             ("approvals".into(), Json::Array(waiting)),
             ("messages".into(), Json::Array(messages)),
@@ -245,5 +255,44 @@ mod tests {
         let refused = node.approvals_list(&Caller::Restricted).unwrap_err();
         assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
         assert!(node.approvals_list(&Caller::Agent).is_ok());
+    }
+
+    #[tokio::test]
+    async fn approvals_and_connections_include_short_id_and_clean_id_lookalike_names() {
+        let (_dir, node, group) = crate::node::test_support::node();
+        let node = Arc::new(node);
+        node.start_knocks();
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = || proof.admit("human token").unwrap();
+        let me = node.me();
+        let want_short = crate::names::identity_short_id(&me).unwrap();
+        let now = SqlValue::Integer(node.now_secs());
+        let txt = |s: &str| SqlValue::Text(s.to_owned());
+        node.tx(|tx| {
+            tx.execute("DELETE FROM approvals", &[])?;
+            tx.execute(
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at) VALUES ('r-lookalike', 'i', ?, '', ?, ?, 'mb', ?)",
+                &[txt(&group), txt(&me), txt(&me), now.clone()],
+            )?;
+            tx.execute(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, display_name) VALUES (?, ?, 'pinned', 'pinned', 'join', \
+                 'r-auto', 'h', ?, 'cd59-3c15-df4c-cccc')",
+                &[txt(&group), txt(&me), now],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let listed =
+            serde_json::Value::from(&node.approvals_list(&Caller::Human(human())).unwrap());
+        assert_eq!(listed["approvals"][0]["short_id"], want_short);
+        assert_eq!(listed["approvals"][0]["display_name"], "");
+        assert_eq!(listed["automatic"][0]["short_id"], want_short);
+        assert_eq!(listed["automatic"][0]["display_name"], "");
+
+        let conns = serde_json::Value::from(&node.trust_connections(&human()).unwrap());
+        assert_eq!(conns["connections"][0]["short_id"], want_short);
+        assert_eq!(conns["connections"][0]["display_name"], "");
     }
 }

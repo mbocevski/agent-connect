@@ -765,6 +765,8 @@ class Facade:
         meta: dict[str, Any] = {
             "untrusted": True,
             "sender": d.sender.identity,
+            "short_id": d.sender.short_id,
+            "sender_label": d.sender.label,
             "sender_name": d.sender.display_name or "",
             "sender_verified": d.sender.verified,
             "scope": d.scope,

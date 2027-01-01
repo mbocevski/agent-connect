@@ -1,14 +1,213 @@
 {
-"about": "What a message says of the instance that sent it. member lists the instances that the sender's identity has in the group (null: it is no longer a member), and whether each is confirmed (SPEC 11.5). mailbox_id is the mailbox of the instance that sent the message, which names its signing key. sender is the message's sender as every surface gives it: verified is about that one instance, and new_since_verified is true for one that isn't confirmed though another of its identity is, null for one that is gone while another is confirmed, and false otherwise. Written by hand.",
-"cases": [
-{"name": "the instance the codes were compared with", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}, {"instance_id": "00000000000000bb", "mailbox_id": "mb-bb", "confirmed": false}], "mailbox_id": "mb-aa", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa", "display_name": "Peer", "verified": true, "trust": "verified", "anchor": null, "new_since_verified": false}},
-{"name": "another one of the same identity", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}, {"instance_id": "00000000000000bb", "mailbox_id": "mb-bb", "confirmed": false}], "mailbox_id": "mb-bb", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000bb", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": true}},
-{"name": "every instance is confirmed", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}, {"instance_id": "00000000000000bb", "mailbox_id": "mb-bb", "confirmed": true}], "mailbox_id": "mb-bb", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000bb", "display_name": "Peer", "verified": true, "trust": "verified", "anchor": null, "new_since_verified": false}},
-{"name": "a confirmed one's id with another signing key", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}, {"instance_id": "00000000000000aa", "mailbox_id": "mb-cc", "confirmed": false}], "mailbox_id": "mb-cc", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": true}},
-{"name": "nobody has compared codes with it", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": false}, {"instance_id": "00000000000000bb", "mailbox_id": "mb-bb", "confirmed": false}], "mailbox_id": "mb-bb", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000bb", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": false}},
-{"name": "an instance that has left since, beside a confirmed one", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}], "mailbox_id": "mb-bb", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000bb", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": null}},
-{"name": "an instance that has left since, with a confirmed one's id", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": true}], "mailbox_id": "mb-cc", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": null}},
-{"name": "an instance that has left since, beside none that is confirmed", "member": [{"instance_id": "00000000000000aa", "mailbox_id": "mb-aa", "confirmed": false}], "mailbox_id": "mb-bb", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000bb", "display_name": "Peer", "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": false}},
-{"name": "no longer a member", "member": null, "mailbox_id": "mb-aa", "sender": {"identity": "ac:v0:peer", "instance_id": "00000000000000aa", "display_name": null, "verified": false, "trust": "unverified", "anchor": null, "new_since_verified": false}}
-]
+  "about": "What a message says of the instance that sent it. member lists the instances that the sender's identity has in the group (null: it is no longer a member), and whether each is confirmed (SPEC 11.5). mailbox_id is the mailbox of the instance that sent the message, which names its signing key. sender is the message's sender as every surface gives it: verified is about that one instance, and new_since_verified is true for one that isn't confirmed though another of its identity is, null for one that is gone while another is confirmed, and false otherwise. Written by hand.",
+  "cases": [
+    {
+      "name": "the instance the codes were compared with",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        },
+        {
+          "instance_id": "00000000000000bb",
+          "mailbox_id": "mb-bb",
+          "confirmed": false
+        }
+      ],
+      "mailbox_id": "mb-aa",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000aa",
+        "display_name": "Peer",
+        "verified": true,
+        "trust": "verified",
+        "anchor": null,
+        "new_since_verified": false,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "another one of the same identity",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        },
+        {
+          "instance_id": "00000000000000bb",
+          "mailbox_id": "mb-bb",
+          "confirmed": false
+        }
+      ],
+      "mailbox_id": "mb-bb",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000bb",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": true,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "every instance is confirmed",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        },
+        {
+          "instance_id": "00000000000000bb",
+          "mailbox_id": "mb-bb",
+          "confirmed": true
+        }
+      ],
+      "mailbox_id": "mb-bb",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000bb",
+        "display_name": "Peer",
+        "verified": true,
+        "trust": "verified",
+        "anchor": null,
+        "new_since_verified": false,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "a confirmed one's id with another signing key",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        },
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-cc",
+          "confirmed": false
+        }
+      ],
+      "mailbox_id": "mb-cc",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000aa",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": true,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "nobody has compared codes with it",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": false
+        },
+        {
+          "instance_id": "00000000000000bb",
+          "mailbox_id": "mb-bb",
+          "confirmed": false
+        }
+      ],
+      "mailbox_id": "mb-bb",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000bb",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": false,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "an instance that has left since, beside a confirmed one",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        }
+      ],
+      "mailbox_id": "mb-bb",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000bb",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": null,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "an instance that has left since, with a confirmed one's id",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": true
+        }
+      ],
+      "mailbox_id": "mb-cc",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000aa",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": null,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "an instance that has left since, beside none that is confirmed",
+      "member": [
+        {
+          "instance_id": "00000000000000aa",
+          "mailbox_id": "mb-aa",
+          "confirmed": false
+        }
+      ],
+      "mailbox_id": "mb-bb",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000bb",
+        "display_name": "Peer",
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": false,
+        "short_id": ""
+      }
+    },
+    {
+      "name": "no longer a member",
+      "member": null,
+      "mailbox_id": "mb-aa",
+      "sender": {
+        "identity": "ac:v0:peer",
+        "instance_id": "00000000000000aa",
+        "display_name": null,
+        "verified": false,
+        "trust": "unverified",
+        "anchor": null,
+        "new_since_verified": false,
+        "short_id": ""
+      }
+    }
+  ]
 }

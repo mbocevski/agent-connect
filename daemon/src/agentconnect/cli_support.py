@@ -19,6 +19,7 @@ from typing import Any, override
 import typer
 from typer.core import TyperCommand
 
+from agentconnect.adapter import identity_short_id, short_id_from_fingerprint
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.config import Config, ConfigError, load_config, named_data_dir
 from agentconnect.sas_emoji import describe_emoji, render_emoji
@@ -535,6 +536,9 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
             {
                 "identity": m["identity"],
                 "fingerprint": m["fingerprint"],
+                "short_id": m.get("short_id")
+                or short_id_from_fingerprint(str(m.get("fingerprint") or ""))
+                or identity_short_id(str(m["identity"])),
                 "display_name": m["display_name"],
                 "display_name_verified": m["display_name_verified"],
                 "role": m["role"],

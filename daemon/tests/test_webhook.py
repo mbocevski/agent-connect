@@ -106,6 +106,7 @@ async def test_a_2xx_response_acks_and_the_body_has_the_framing(
         "trust": "unverified",
         "anchor": None,
         "new_since_verified": False,
+        "short_id": "",
     }
     assert body["to"] == ["*"]
     assert body["addressed_to_me"] is True

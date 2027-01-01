@@ -222,6 +222,7 @@
         {
           "identity": "str",
           "fingerprint": "str",
+          "short_id": "str",
           "display_name": {
             "$opt": "str"
           },
@@ -611,6 +612,7 @@
           "received_at": "int",
           "display_name_verified": "bool",
           "fingerprint": "str",
+          "short_id": "str",
           "identity_requests?": "int",
           "instance_id?": {
             "$opt": "str"
@@ -665,6 +667,20 @@
           "clock_unsure?": "bool",
           "group_ended?": "bool",
           "reason?": "str",
+          "display_name?": {
+            "$opt": "str"
+          },
+          "short_id?": "str",
+          "self?": "bool",
+          "verified?": "bool",
+          "trust?": "str",
+          "anchor?": {
+            "$opt": "str"
+          },
+          "new_since_verified?": {
+            "$opt": "bool"
+          },
+          "device_gone?": "bool",
           "approvable?": "bool"
         }
       ],
@@ -683,6 +699,7 @@
           "group_id": "str",
           "identity": "str",
           "fingerprint": "str",
+          "short_id": "str",
           "display_name": "str",
           "note": {
             "$opt": "str"
@@ -708,7 +725,7 @@
     "method": "GET",
     "path": "/v0/approvals/messages/{hid}",
     "handler": "_held_message",
-    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: nobody can tell whether its window has passed, as the computer's clock may be wrong, or was when the message was held. `group_ended: true`, here and in the list, says that this instance is no longer in the group; a received message can still be decided on.",
+    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: nobody can tell whether its window has passed, as the computer's clock may be wrong, or was when the message was held. `group_ended: true`, here and in the list, says that this instance is no longer in the group; a received message can still be decided on. Both say of the device that sent it what its delivery will say (`verified`, `trust`, `anchor`, `new_since_verified`, the member's `display_name`) and, in `device_gone`, whether it is gone from the group. Go by these: another device of the member can have the `instance` of one that is gone.",
     "request": null,
     "response": {
       "hold_id": "str",
@@ -727,6 +744,20 @@
       "clock_unsure?": "bool",
       "group_ended?": "bool",
       "reason?": "str",
+      "display_name?": {
+        "$opt": "str"
+      },
+      "short_id?": "str",
+      "self?": "bool",
+      "verified?": "bool",
+      "trust?": "str",
+      "anchor?": {
+        "$opt": "str"
+      },
+      "new_since_verified?": {
+        "$opt": "bool"
+      },
+      "device_gone?": "bool",
       "untrusted": "bool",
       "to": {
         "$opt": [
@@ -822,6 +853,7 @@
       "run": "str",
       "group_id": "str",
       "peer": "str",
+      "short_id": "str",
       "peer_name": {
         "$opt": "str"
       },
@@ -877,6 +909,7 @@
       "run": "str",
       "group_id": "str",
       "peer": "str",
+      "short_id": "str",
       "peer_name": {
         "$opt": "str"
       },
@@ -932,6 +965,7 @@
       "run": "str",
       "group_id": "str",
       "peer": "str",
+      "short_id": "str",
       "peer_name": {
         "$opt": "str"
       },
@@ -987,6 +1021,7 @@
       "run": "str",
       "group_id": "str",
       "peer": "str",
+      "short_id": "str",
       "peer_name": {
         "$opt": "str"
       },
@@ -1162,6 +1197,7 @@
       "removals": [
         {
           "identity": "str",
+          "short_id": "str",
           "display_name": {
             "$opt": "str"
           },
@@ -1207,6 +1243,7 @@
       "since?": "int",
       "answered_by?": {
         "identity": "str",
+        "short_id": "str",
         "display_name": {
           "$opt": "str"
         }
@@ -1224,6 +1261,7 @@
       "any_of?": [
         {
           "identity": "str",
+          "short_id": "str",
           "display_name": {
             "$opt": "str"
           }
@@ -1235,6 +1273,7 @@
       "removing?": [
         {
           "identity": "str",
+          "short_id": "str",
           "display_name": {
             "$opt": "str"
           }
@@ -1243,6 +1282,7 @@
       "to_account_for?": [
         {
           "identity": "str",
+          "short_id": "str",
           "display_name": {
             "$opt": "str"
           },
@@ -1256,6 +1296,7 @@
         "joined": [
           {
             "identity": "str",
+            "short_id": "str",
             "display_name": {
               "$opt": "str"
             },
@@ -1265,6 +1306,7 @@
         "gone": [
           {
             "identity": "str",
+            "short_id": "str",
             "display_name": {
               "$opt": "str"
             }
@@ -1273,6 +1315,7 @@
         "devices": [
           {
             "identity": "str",
+            "short_id": "str",
             "display_name": {
               "$opt": "str"
             },
@@ -1839,6 +1882,7 @@
           "group_id": "str",
           "identity": "str",
           "fingerprint": "str",
+          "short_id": "str",
           "display_name": "str",
           "note": {
             "$opt": "str"
@@ -2103,6 +2147,7 @@
           "listing": "str",
           "identity": "str",
           "fingerprint": "str",
+          "short_id": "str",
           "door": "str",
           "display_name": "str",
           "description": "str",
@@ -2137,6 +2182,7 @@
         "name": "str",
         "identity": "str",
         "fingerprint": "str",
+        "short_id": "str",
         "display_name": "str",
         "description": "str",
         "version": "str",

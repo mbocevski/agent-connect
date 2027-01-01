@@ -383,6 +383,15 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 // Newer than the recording.
                 if let Some(answer) = answer.as_object_mut() {
                     unknown += usize::from(answer.remove("unknown_here").is_some());
+                    answer.remove("short_id");
+                    if let Some(conns) = answer.get_mut("connections").and_then(Value::as_array_mut)
+                    {
+                        for item in conns {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.remove("short_id");
+                            }
+                        }
+                    }
                 }
                 json!({"result": answer})
             }

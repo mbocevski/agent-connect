@@ -300,6 +300,7 @@ function message(payload: Record<string, unknown>, attempt: number): Message {
     groupId,
     sender: {
       identity,
+      shortId: text(sender["short_id"]),
       verified: sender["verified"] === true,
       newSinceVerified: sender["new_since_verified"] === true,
     },

@@ -121,10 +121,11 @@ async fn a_removal_that_waits_is_taken_back() {
             }
         }
         let instance = (!whole).then(|| w.instance.clone());
+        let short_id = crate::names::identity_short_id(&w.peer).unwrap();
         assert_eq!(
             w.listed(),
             json!([{
-                "identity": w.peer, "display_name": null,
+                "identity": w.peer, "short_id": short_id, "display_name": null,
                 "mailbox_id": mailbox, "instance_id": instance,
             }])
         );

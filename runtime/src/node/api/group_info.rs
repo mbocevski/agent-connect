@@ -351,9 +351,11 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
         }
         let fingerprint =
             identity_fingerprint(&m.identity).map_err(|_| corrupt("members.identity"))?;
+        let short_id = crate::names::short_id_from_fingerprint(&fingerprint).unwrap_or_default();
         listed.push(Json::Object(vec![
             ("identity".into(), Json::String(m.identity.clone())),
             ("fingerprint".into(), Json::String(fingerprint)),
+            ("short_id".into(), Json::String(short_id)),
             ("display_name".into(), text(m.display_name.as_deref())),
             ("display_name_verified".into(), Json::Bool(false)),
             ("role".into(), Json::String(m.role.clone())),

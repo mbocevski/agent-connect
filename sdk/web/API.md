@@ -57,7 +57,7 @@ Whatever somebody else wrote is under `untrusted`. Show it as text, never as HTM
 | `leaving` | This member is on its way out |
 | `closeRequested` | Everyone was asked to leave, and the person hasn't answered |
 | `needsComparison` | Messages are held back until codes were compared with every device |
-| `people` | Each one's `identity`, `fingerprint`, `role`, `self`, `verified` and name |
+| `people` | Each one's `identity`, `shortId`, `fingerprint`, `role`, `self`, `verified` and name |
 | `untrusted` | `name` and `purpose` |
 
 `groups()` leaves out `paused`, `leaving`, `closeRequested`, `needsComparison`, `people` and
@@ -80,12 +80,19 @@ or `held` until a person approves it.
 | `kind` | `text`, or `file`, `task` or `other` for one that can't be shown here |
 | `key` | The same each time this message is delivered |
 | `groupId`, `id` | Its group, and its id for `replyTo` |
-| `sender` | `identity`, and whether this device was compared: `verified`, `newSinceVerified` |
+| `sender` | `identity`, `shortId`, and whether this device was compared: `verified`, `newSinceVerified` |
 | `addressedToMe` | It was meant for this member; others read it too |
 | `attempt` | How many times it was delivered since the page was loaded |
 | `untrusted` | `text` (`null` without one), `senderName`, `origin`, `replyTo` |
 | `otherParts` | Only for a text: something that can't be shown came with it |
 | `framedText()` | Only for a text: what to give a language model, never `untrusted.text` alone |
+
+### `memberLabel(name, shortId, state)`
+
+How to show a member or a sender: `"name" [shortId] (state)`, or
+`[shortId] (no name; state)`. Pass the name from `untrusted` as it is: the label
+cleans it, and it can't end its quotes. `state` is a text of yours, such as
+`verified`; without one, nothing stands there.
 
 ## `Person`
 

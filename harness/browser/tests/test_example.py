@@ -141,9 +141,9 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         # Shown when the page hears that the comparison is over: that must not
         # take the place of what the answer said.
         await expect(page.locator("#again")).to_be_visible(timeout=SOON)
-        await expect(people).to_contain_text("compared", timeout=SOON)
+        await expect(people).to_contain_text("(no name; verified)", timeout=SOON)
         await expect(page.locator("#step")).to_contain_text("Confirmed.")
-        await expect(people).not_to_contain_text("nobody has compared")
+        await expect(people).not_to_contain_text("not verified")
 
         # The codes differ: the member leaves, and the page says so once it's done.
         await code(await join("Cafe"))

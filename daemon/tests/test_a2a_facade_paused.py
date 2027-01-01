@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from random import Random
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -29,7 +30,8 @@ from typer.testing import CliRunner
 
 from agentconnect import cli
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
-from agentconnect.adapter import Delivery, Event, GroupView, Sender
+from agentconnect.adapter import Delivery, Event, GroupView, Sender, identity_short_id
+from agentconnect.base64url import b64
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.shapes import conforms
 
@@ -335,7 +337,7 @@ def _mock_cli_api(
     return group_data, sent_calls
 
 
-def test_groups_show_paused_output(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_groups_show_paused_output(monkeypatch: pytest.MonkeyPatch, rng: Random) -> None:
     group_data, _ = _mock_cli_api(monkeypatch)
     runner = CliRunner()
 
@@ -353,12 +355,16 @@ def test_groups_show_paused_output(monkeypatch: pytest.MonkeyPatch) -> None:
     assert conforms(parsed, SCHEMAS["groups show"])
     assert parsed["paused"] == {"by": "self", "reason": "loop_guard", "since": 1_740_000_000}
 
-    # A member's pause: its identity if it isn't in the list, else its name (cleaned
-    # and quoted, so that it can't pass for the short id) and its short id. Only when
-    # another member besides the one that paused is in the group do other calls work.
-    group_data["paused"] = {"by": PEER, "reason": "human", "since": None}
+    # A member's pause: its name (cleaned and quoted, so that it can't pass for the
+    # short id) and its short id, or only the short id if it isn't in the list. No
+    # state: nobody knows any more which device it was. Only when another member
+    # besides the one that paused is in the group do other calls work.
+    gone = "ac:v0:" + b64(rng.randbytes(32))
+    group_data["paused"] = {"by": gone, "reason": "human", "since": None}
     peer_plain = runner.invoke(cli.app, ["groups", "show", GID])
-    assert f"Paused    reported by {PEER} (by a person)" in peer_plain.output
+    short = identity_short_id(gone)
+    assert f"Paused    reported by [{short}] (no name) (by a person)" in peer_plain.output
+    group_data["paused"]["by"] = PEER
     assert "Your calls to other members still work." not in peer_plain.output
     fingerprint = "-".join(["cd59", "3c15", "df4c", "cccc", "0011", "2233", "4455", "6677"])
     member = {
@@ -374,12 +380,17 @@ def test_groups_show_paused_output(monkeypatch: pytest.MonkeyPatch) -> None:
     self_member = {**member, "identity": "ac:v0:me", "display_name": "Me", "self": True}
     group_data["members"] = [self_member, member]
     named = runner.invoke(cli.app, ["groups", "show", GID])
-    assert """Paused    reported by "Bo'b?" [cd59-3c15-df4c-cccc] (by a person)""" in named.output
+    assert """Paused    reported by "Bo'b" [cd59-3c15-df4c-cccc] (by a person)""" in named.output
     assert "Your calls to other members still work." not in named.output
+    # A long line is wrapped, and never inside the name.
+    member["display_name"] = long = " ".join(["Reviewer"] * 8)
+    wrapped = runner.invoke(cli.app, ["groups", "show", GID]).output.splitlines()
+    at = wrapped.index(f'Paused    reported by "{long}"')
+    assert wrapped[at + 1].strip() == "[cd59-3c15-df4c-cccc] (by a person)"
     member["display_name"] = None
     group_data["members"] = [self_member, member, {**member, "identity": OTHER_PEER}]
     unnamed = runner.invoke(cli.app, ["groups", "show", GID])
-    assert "Paused    reported by [cd59-3c15-df4c-cccc] (by a person)" in unnamed.output
+    assert "Paused    reported by [cd59-3c15-df4c-cccc] (no name) (by a person)" in unnamed.output
     assert "Your calls to other members still work." in unnamed.output
     assert (
         "A new conversation whose turn count is within the limit still works." not in unnamed.output

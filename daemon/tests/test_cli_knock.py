@@ -439,7 +439,7 @@ def test_knocks_lists_this_agents_knocks(fake: Fake) -> None:
 def test_a_knock_approval_is_shown_and_approved_with_the_human_token(fake: Fake) -> None:
     out = fake.run("approvals").output
     assert "Knock kn-AAAAAAAAAAAAAAAA on release-planner (directory.example.org)" in out
-    assert '"Bob\'s agent?" (a claimed name, not verified)' in out
+    assert '"Bob\'s agent" [1a2b 3c4d] (not verified)' in out
     assert '"About the release?" (written by the knocker, not verified)' in out
     assert 'member of 1 group(s) with you, verified in "Deploy review"' in out
     assert BIDI not in out

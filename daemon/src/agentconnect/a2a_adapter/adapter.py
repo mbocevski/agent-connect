@@ -573,6 +573,7 @@ class A2AAdapter:
         entry: dict[str, Any] = {
             "msg_id": d.msg_id,
             "sender": d.sender.identity,
+            "short_id": d.sender.short_id,
             "sender_name": d.sender.display_name or "",
             "to": d.to,
             "hop": d.hop,
@@ -624,6 +625,7 @@ class A2AAdapter:
                 "trust": d.sender.trust,
                 "anchor": d.sender.anchor,
                 "new_since_verified": d.sender.new_since_verified,
+                "short_id": d.sender.short_id,
             },
             "to": list(d.to),
             "addressed_to_me": d.addressed_to_me,

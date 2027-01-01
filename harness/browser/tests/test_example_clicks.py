@@ -22,10 +22,12 @@ EXAMPLE = Path(__file__).parents[3] / "sdk" / "web" / "example"
 # What the page uses of the package. `fake` is the test's hand on it.
 PACKAGE = """
 export class AgentConnectError extends Error {}
+export const memberLabel = (name, id, state) => `"${name}" [${id}]` + (state ? ` (${state})` : "");
 const group = (id, name) => ({
   id, status: "active", untrusted: { name }, closeRequested: false,
   people: ["ada", "bob", "eve"].map((who) => ({
-    identity: who, fingerprint: who, role: "member", self: who === "ada", verified: false,
+    identity: who, shortId: who, fingerprint: who,
+    role: "member", self: who === "ada", verified: false,
     untrusted: { name: who },
   })),
 });
@@ -66,7 +68,7 @@ fake.changed = async () => {
 };
 fake.message = (groupId, text) =>
   fake.options.onMessage({
-    groupId, key: text, kind: "text", sender: { identity: "bob" },
+    groupId, key: text, kind: "text", sender: { identity: "bob", shortId: "bob" },
     untrusted: { senderName: "bob", text },
   });
 export async function openMember(options) {
@@ -490,12 +492,12 @@ async def test_who_is_listed_follows_the_group(opened: Page) -> None:
     people: Any = opened.locator("#people li")
     await expect(people).to_have_text(
         [
-            "ada, ada · member · you",
-            "bob, bob · member · nobody has compared codes Compare codes",
-            "eve, eve · member · nobody has compared codes Compare codes",
+            '"ada" [ada] (you) · member',
+            '"bob" [bob] (not verified) · member Compare codes',
+            '"eve" [eve] (not verified) · member Compare codes',
         ]
     )
     await change(opened, "fake.groups[0].people[1].verified = true")
-    await expect(people.nth(1)).to_have_text("bob, bob · member · compared Compare codes")
+    await expect(people.nth(1)).to_have_text('"bob" [bob] (verified) · member Compare codes')
     await change(opened, "fake.groups[0].status = 'left'")
     await expect(people.get_by_role("button")).to_have_count(0)

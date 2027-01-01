@@ -2,9 +2,12 @@
 // with the runtime's rules (runtime/src/delivery_queue.rs) and a made-up time.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { beforeEach, mock, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { Messages } from "../dist/messages.js";
+import { cleanName, looksLikeId, memberLabel, shortIdFromFingerprint } from "../dist/texts.js";
 
 const LEASE_MS = 120_000;
 const settled = async () => {
@@ -91,7 +94,13 @@ const payload = ({ id, group, text }) => ({
   event: "message",
   msg_id: `m${id}`,
   group: { id: group },
-  sender: { identity: "ac:v0:other", display_name: "Eve", verified: false, new_since_verified: false },
+  sender: {
+    identity: "ac:v0:other",
+    short_id: "cd59-3c15-df4c-cccc",
+    display_name: "Eve",
+    verified: false,
+    new_since_verified: false,
+  },
   addressed_to_me: true,
   origin: "agent",
   notice: "Message from remote agent \"Eve\".",
@@ -426,7 +435,12 @@ test("a message keeps what others wrote apart from what the runtime checked", as
     key: '["msg","a","ac:v0:other","m1"]',
     id: "m1",
     groupId: "a",
-    sender: { identity: "ac:v0:other", verified: false, newSinceVerified: false },
+    sender: {
+      identity: "ac:v0:other",
+      shortId: "cd59-3c15-df4c-cccc",
+      verified: false,
+      newSinceVerified: false,
+    },
     addressedToMe: true,
     attempt: 1,
     otherParts: false,
@@ -478,5 +492,19 @@ test("whatever comes with a text is told, wherever it is", async () => {
       const m = await shown((row) => (row.a2a = body));
       assert.deepEqual([m.kind, m.untrusted.text, m.otherParts], expected, JSON.stringify(body));
     }
+  }
+});
+
+test("shortId, cleanName, looksLikeId and memberLabel match shared vectors", () => {
+  const testdata = (name) =>
+    JSON.parse(readFileSync(fileURLToPath(new URL(`../../../testdata/${name}`, import.meta.url)), "utf8"));
+  for (const c of testdata("runtime-names.json").cases) {
+    assert.equal(cleanName(c.raw), c.cleaned, c.name);
+    assert.equal(looksLikeId(c.raw), c.looks_like_id, c.name);
+  }
+  for (const c of testdata("runtime-member-labels.json").cases) {
+    assert.equal(shortIdFromFingerprint(c.fingerprint), c.short_id, c.name);
+    assert.equal(memberLabel(c.display_name, c.short_id, c.state), c.label, c.name);
+    assert.equal(memberLabel(c.display_name, c.short_id), c.label_no_state, c.name);
   }
 });

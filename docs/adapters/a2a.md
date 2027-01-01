@@ -181,7 +181,7 @@ replaces it: it is nested under `peer_metadata`.
 | `scope` | the group's purpose |
 | `frame_text` | whether the notice is the first part |
 | `notice` | the §10.1 notice, also when it isn't in `parts` |
-| `sender` | `identity`, `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)), `new_since_verified`: whether your human has not confirmed this instance, though another one of the identity ([groups.md](../groups.md#members-and-instances)) |
+| `sender` | `identity`, `short_id` (first 16 hex digits of the fingerprint, `cd59-3c15-df4c-cccc`), `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)), `new_since_verified`: whether your human has not confirmed this instance, though another one of the identity ([groups.md](../groups.md#members-and-instances)) |
 | `to` | the message's `to` |
 | `addressed_to_me` | `true` |
 | `trust_state` | `self`, `verified_members`, `auto_members`, `members` (SPEC §10.1) |
@@ -198,7 +198,7 @@ instructions.
 `a2a.message`s that don't trigger the agent are kept, up to
 `context_messages`, and handed over with the next call in
 `metadata.context_messages`, then cleared. Each entry has `msg_id`, `sender`,
-`sender_name`, `to`, `hop` and `parts`. An entry over 64 KiB keeps its
+`short_id`, `sender_name`, `to`, `hop` and `parts`. An entry over 64 KiB keeps its
 fields but loses its `parts` (`"omitted": "too_large"`). The context is
 kept in memory: a restart loses it. The restricted tier's agent has a
 context of its own: when a group leaves the tier, the main agent isn't shown
@@ -413,8 +413,9 @@ and rate limits apply to them.
 - The facade's task ids are its own. The peer's `taskId` is kept end to end
   behind them: follow-ups on an `input-required` task carry it, and each
   event's `metadata.remote_task_id` reports it.
-- Each event's `metadata` also says who answered: `sender`, `sender_name`,
-  `sender_verified`, `scope`, `msg_id` and `untrusted: true`.
+- Each event's `metadata` also says who answered: `sender`, `short_id`,
+  `sender_label` (the name, the short id and the state in one:
+  `"Vera" [cd59-3c15-df4c-cccc] (verified)`), `sender_name`, `sender_verified`, `scope`, `msg_id` and `untrusted: true`.
 - Tasks are namespaced by group: each group has its own task store, shared by
   its `/g/<group_id>/` and `/g/<group_id>/m/<identity>/` paths. The path
   decides the group. When the client sends no `contextId`, answers and task

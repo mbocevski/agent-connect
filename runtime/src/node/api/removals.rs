@@ -141,8 +141,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         .and_then(|m| m.display_name.as_deref())
                         .map_or(Json::Null, Json::from);
                     let instance = mailbox.as_deref().and_then(|m| known.instance(m));
+                    let short_id = crate::names::identity_short_id(identity).unwrap_or_default();
                     json_object! {
                         "identity": identity.as_str(),
+                        "short_id": short_id,
                         "display_name": name,
                         "mailbox_id": mailbox.as_deref().map_or(Json::Null, Json::from),
                         "instance_id": instance.map_or(Json::Null, Json::String),

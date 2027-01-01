@@ -296,12 +296,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let host = ApiHost::new(t);
             let answer = connections::automatic(&host)
                 .map(|all| {
-                    let live = all
+                    let mut live: Vec<Json> = all
                         .into_iter()
                         .filter(
                             |c| !matches!(c.get("state"), Some(Json::String(s)) if s == "ended"),
                         )
                         .collect();
+                    for item in &mut live {
+                        crate::names::enrich_named_object(item, true);
+                    }
                     Json::Object(vec![("connections".into(), Json::Array(live))])
                 })
                 .map_err(Stop::from);
@@ -807,7 +810,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         f: impl FnOnce(&mut dyn sas::Host, &mut sas::Runs) -> Result<Json, sas::RunError>,
     ) -> Result<Json, ApiError> {
-        self.route(|t| (self.sas_on_route(t, group_id, f), None))
+        let mut out = self.route(|t| (self.sas_on_route(t, group_id, f), None))?;
+        crate::names::enrich_named_object(&mut out, false);
+        Ok(out)
     }
 
     /// One step of a SAS route over the runs, through the node's SAS host

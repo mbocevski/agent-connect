@@ -90,7 +90,7 @@ test("an application can import the package, nothing else", () => {
 });
 
 test("the package exports the listed names and no others", async () => {
-  assert.deepEqual(Object.keys(await import(`${root}/dist/index.js`)).sort(), ["AgentConnectError", "openMember"]);
+  assert.deepEqual(Object.keys(await import(`${root}/dist/index.js`)).sort(), ["AgentConnectError", "memberLabel", "openMember"]);
 });
 
 // It can't be loaded here: it starts at once, and only in a worker.
@@ -108,7 +108,7 @@ test("the types that an application sees need only those written for it", () => 
       needed.add(from.slice(2, -3));
     }
   }
-  assert.deepEqual([...needed].sort(), ["errors", "index", "types", "worker"]);
+  assert.deepEqual([...needed].sort(), ["errors", "index", "texts", "types", "worker"]);
 });
 
 // Each name that an application can use, and each code: one that isn't in the API's

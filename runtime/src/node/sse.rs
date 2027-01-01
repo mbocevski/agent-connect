@@ -22,6 +22,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Arc::clone(hub)
     }
 
+    /// An SSE hub with custom retention and subscriber queue size, bound to
+    /// this node's store, for vector replay.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn sse_hub_for_testing(
+        self: &Arc<Self>,
+        restricted: bool,
+        retention_secs: i64,
+        subscriber_queue: usize,
+    ) -> Arc<SseHub> {
+        let hub = Arc::new(
+            SseHub::new(restricted, Arc::clone(&self.clock), retention_secs)
+                .with_subscriber_queue(subscriber_queue),
+        );
+        hub.bind_store(Arc::new(NodeStore(Arc::downgrade(self))));
+        hub
+    }
+
     /// Whether `adapter` is this node's SSE hub of that audience itself,
     /// not merely one named as it.
     pub(super) fn is_sse_hub(&self, adapter: &Arc<dyn Adapter>, restricted: bool) -> bool {

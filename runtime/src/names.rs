@@ -4,6 +4,8 @@ use agentconnect_core::listing::is_one_line_text;
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory as _};
 
+use crate::pyjson::Json;
+
 /// Maximum length of a cleaned member name, in Unicode scalar values.
 pub const MAX_NAME_CHARS: usize = 80;
 
@@ -89,13 +91,259 @@ pub fn clean(raw: &str) -> Option<String> {
     Some(cut.to_owned())
 }
 
+/// The short member id (`cd59-3c15-df4c-cccc`): the first 16 hex digits of a
+/// fingerprint (or of a short id itself).
+#[must_use]
+pub fn short_id_from_fingerprint(fingerprint: &str) -> Option<String> {
+    let mut hex = String::with_capacity(FINGERPRINT_HEX_DIGITS);
+    for c in fingerprint.chars() {
+        if c.is_ascii_whitespace() || c == '-' {
+            continue;
+        }
+        if !c.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(c.to_ascii_lowercase());
+    }
+    if hex.len() != SHORT_ID_HEX_DIGITS && hex.len() != FINGERPRINT_HEX_DIGITS {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}",
+        &hex[0..4],
+        &hex[4..8],
+        &hex[8..12],
+        &hex[12..16]
+    ))
+}
+
+/// The short member id (`cd59-3c15-df4c-cccc`) of a canonical `ac:v0:…`
+/// identity.
+#[must_use]
+pub fn identity_short_id(identity: &str) -> Option<String> {
+    crate::trust::identity_fingerprint(identity)
+        .ok()
+        .and_then(|fp| short_id_from_fingerprint(&fp))
+}
+
+/// Double quotes, the typographic ones too: a person could take one inside
+/// quoted peer text for its end.
+const DOUBLE_QUOTES: [char; 9] = [
+    '"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{2033}', '\u{ff02}', '\u{ab}', '\u{bb}',
+];
+
+/// `text` with every double quote, typographic or not, as `'`.
+#[must_use]
+pub fn without_double_quotes(text: &str) -> String {
+    text.replace(DOUBLE_QUOTES, "'")
+}
+
+/// The sender's verification state in the SPEC §10.1 notice and labels, from
+/// the sending instance (`verified`, `new_since_verified`) and, for a member
+/// that a standing rule connected (`trust` is `auto`), the rule's anchor.
+#[must_use]
+pub fn sender_state(
+    verified: bool,
+    new_since_verified: Option<bool>,
+    trust: &str,
+    anchor: Option<&str>,
+) -> &'static str {
+    if verified {
+        "verified"
+    } else if new_since_verified == Some(true) {
+        "new device, not verified"
+    } else if trust == "auto" {
+        match anchor {
+            Some("pinned") => "not verified, let in by a rule: pinned",
+            Some("owner_domain") => "not verified, let in by a rule: owner domain",
+            Some("introduction") => "not verified, let in by a rule: introduction",
+            Some("open") => "not verified, let in by a rule: open door",
+            _ => "not verified, let in by a rule",
+        }
+    } else {
+        "not verified"
+    }
+}
+
+/// Format a member's label: quoted cleaned name (double quotes as `'`),
+/// `[short_id]`, and optional state; `[short_id] (no name)` or
+/// `[short_id] (no name; <state>)` when the member has no name.
+#[must_use]
+pub fn member_label(display_name: Option<&str>, short_id: &str, state: Option<&str>) -> String {
+    let id = if short_id.is_empty() { "?" } else { short_id };
+    let name = display_name.and_then(clean);
+    match (name.as_deref().map(without_double_quotes), state) {
+        (Some(name), Some(s)) => format!("\"{name}\" [{id}] ({s})"),
+        (Some(name), None) => format!("\"{name}\" [{id}]"),
+        (None, Some(s)) => format!("[{id}] (no name; {s})"),
+        (None, None) => format!("[{id}] (no name)"),
+    }
+}
+
+fn insert_short_id(fields: &mut Vec<(String, Json)>, id_key: &str, short_id: String) {
+    if fields.iter().any(|(k, _)| k == "short_id") {
+        return;
+    }
+    let after = fields
+        .iter()
+        .position(|(k, _)| k == "fingerprint")
+        .or_else(|| fields.iter().position(|(k, _)| k == id_key));
+    match after {
+        Some(idx) => fields.insert(idx + 1, ("short_id".into(), Json::String(short_id))),
+        None => fields.push(("short_id".into(), Json::String(short_id))),
+    }
+}
+
+/// Add `short_id` to an object that carries `fingerprint` or `identity`
+/// (`listings/search`, `knocks/inspect`, `approvals`, `connections`), and
+/// clean `display_name` when `clean_display` is set.
+pub fn enrich_named_object(item: &mut Json, clean_display: bool) {
+    let Json::Object(fields) = item else {
+        return;
+    };
+    let fp_short = fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("fingerprint", Json::String(fp)) => short_id_from_fingerprint(fp),
+        _ => None,
+    });
+    let short_id = fp_short
+        .or_else(|| {
+            fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("identity" | "peer", Json::String(id)) => identity_short_id(id),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    let id_key = if fields.iter().any(|(k, _)| k == "peer") {
+        "peer"
+    } else {
+        "identity"
+    };
+    insert_short_id(fields, id_key, short_id);
+    if clean_display {
+        for (k, v) in fields.iter_mut() {
+            if k == "display_name"
+                && let Json::String(raw) = v
+            {
+                *v = Json::String(clean(raw).unwrap_or_default());
+            }
+        }
+    }
+}
+
+/// A directory's `answer` with a `short_id` in the listing, or in each of the
+/// listings, under `key`.
+#[must_use]
+pub fn with_short_ids(answer: &serde_json::Value, key: &str) -> Json {
+    let mut out = Json::from(answer);
+    if let Json::Object(fields) = &mut out {
+        for (_, held) in fields.iter_mut().filter(|(k, _)| k == key) {
+            match held {
+                Json::Array(listings) => listings
+                    .iter_mut()
+                    .for_each(|listing| enrich_named_object(listing, false)),
+                listing => enrich_named_object(listing, false),
+            }
+        }
+    }
+    out
+}
+
+/// Add `short_id` (and clean unverified `display_name` on `pending_approval`)
+/// wherever an event's `data` carries an identity with a name.
+#[must_use]
+pub fn enrich_event_data(data: &Json) -> Json {
+    match data {
+        Json::Array(items) => Json::Array(items.iter().map(enrich_event_data).collect()),
+        Json::Object(fields) => {
+            let next: Vec<(String, Json)> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), enrich_event_data(v)))
+                .collect();
+            let has_identity = next.iter().any(|(k, _)| k == "identity");
+            let has_display_name = next.iter().any(|(k, _)| k == "display_name");
+            let has_display_name_verified = next.iter().any(|(k, _)| k == "display_name_verified");
+            let has_peer = next.iter().any(|(k, _)| k == "peer");
+            let has_peer_name = next.iter().any(|(k, _)| k == "peer_name");
+            let mut out = Json::Object(next);
+            if has_identity && has_display_name {
+                enrich_named_object(&mut out, has_display_name_verified);
+            } else if has_peer && has_peer_name {
+                enrich_named_object(&mut out, false);
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use agentconnect_core::identity::Identity;
     use agentconnect_core::join::{JoinRequest, join_request_mac};
     use agentconnect_core::rng::Rng;
 
-    use super::{FINGERPRINT_HEX_DIGITS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean};
+    use serde_json::{Value, json};
+
+    use super::{
+        FINGERPRINT_HEX_DIGITS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean, enrich_event_data,
+        enrich_named_object, identity_short_id, short_id_from_fingerprint, with_short_ids,
+    };
+    use crate::pyjson::Json;
+
+    #[test]
+    fn only_a_fingerprint_or_a_short_id_gives_a_short_id() {
+        let fingerprint = "CD59 3c15 df4c cccc 0000 1111 2222 3333";
+        for good in [fingerprint, &fingerprint[..19], "cd59-3c15-df4c-cccc"] {
+            let short = short_id_from_fingerprint(good);
+            assert_eq!(short.as_deref(), Some("cd59-3c15-df4c-cccc"), "{good}");
+        }
+        for bad in ["", "cd59-3c15-df4c-ccc", "gd59-3c15-df4c-cccc", "ac:v0:x"] {
+            assert_eq!(short_id_from_fingerprint(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_short_id_is_added_wherever_an_identity_has_a_name() {
+        let id = Identity::generate(&Rng::for_test("names-short")).unwrap();
+        let (identity, short) = (id.id(), identity_short_id(&id.id()).unwrap());
+        let listing = |short: Option<&str>| {
+            let mut one = json!({"identity": &identity, "fingerprint": id.fingerprint()});
+            if let Some(short) = short {
+                one["short_id"] = json!(short);
+            }
+            one
+        };
+        let found = with_short_ids(
+            &json!({"results": [listing(None)], "listing": 1}),
+            "results",
+        );
+        let wanted = json!({"results": [listing(Some(&short))], "listing": 1});
+        assert_eq!(Value::from(&found), wanted);
+        let shown = with_short_ids(&json!({"listing": listing(None)}), "listing");
+        assert_eq!(
+            Value::from(&shown),
+            json!({"listing": listing(Some(&short))})
+        );
+        // One that is there stays, and what holds no identity gets an empty one.
+        let kept = with_short_ids(&json!({"listing": listing(Some("x"))}), "listing");
+        assert_eq!(Value::from(&kept), json!({"listing": listing(Some("x"))}));
+        assert_eq!(
+            Value::from(&with_short_ids(&json!([1]), "listing")),
+            json!([1])
+        );
+        let mut nobody = Json::from(&json!({"name": "a"}));
+        enrich_named_object(&mut nobody, false);
+        assert_eq!(Value::from(&nobody), json!({"name": "a", "short_id": ""}));
+        let mut text = Json::from("a");
+        enrich_named_object(&mut text, true);
+        assert_eq!(text, Json::from("a"));
+
+        let peer = json!([{"peer": &identity, "peer_name": "Ada"}, {"peer": &identity}]);
+        let wanted = json!([
+            {"peer": &identity, "short_id": &short, "peer_name": "Ada"}, {"peer": &identity}
+        ]);
+        assert_eq!(Value::from(&enrich_event_data(&Json::from(&peer))), wanted);
+    }
 
     #[test]
     fn limits_have_their_exact_bounds() {

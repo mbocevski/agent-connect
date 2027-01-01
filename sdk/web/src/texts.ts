@@ -94,3 +94,101 @@ export function notice(kind: string, data: Readonly<Record<string, unknown>>): s
   if (Object.hasOwn(KINDS, kind)) return KINDS[kind] as string;
   return "Something happened that this version of the app has no text for.";
 }
+
+const MAX_NAME_CHARS = 80;
+const SHORT_ID_HEX_DIGITS = 16;
+const FINGERPRINT_HEX_DIGITS = 32;
+const IDENTITY_BODY_CHARS = 43;
+const BECOMES_SPACE = /[\p{Cc}\p{Cf}\p{Z}]/u;
+const LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
+const COMBINING_MARK = /\p{M}/u;
+const EMOJI = /\p{Emoji}/u;
+const BAD_TEXT_CHAR = /[\p{Default_Ignorable_Code_Point}\u2800\p{C}\p{Zl}\p{Zp}]/u;
+const SPACE_SEPARATOR = /\p{Zs}/u;
+// The typographic ones too: a person could take one inside quoted text for its end.
+const DOUBLE_QUOTES = /["\u201C-\u201F\u2033\uFF02\u00AB\u00BB]/g;
+const B64URL_CHAR = /^[A-Za-z0-9_-]$/;
+
+/** First 16 hex digits of a fingerprint (or short id), `cd59-3c15-df4c-cccc`, or `""`. */
+export function shortIdFromFingerprint(fingerprint: string): string {
+  const flat = fingerprint.replace(/[\s-]/g, "").toLowerCase();
+  if ((flat.length !== SHORT_ID_HEX_DIGITS && flat.length !== FINGERPRINT_HEX_DIGITS) || !/^[0-9a-f]+$/.test(flat)) {
+    return "";
+  }
+  return `${flat.slice(0, 4)}-${flat.slice(4, 8)}-${flat.slice(8, 12)}-${flat.slice(12, 16)}`;
+}
+
+/** Whether `raw` has the form of an identity, fingerprint or short id. */
+export function looksLikeId(raw: string): boolean {
+  const nfkc = raw.normalize("NFKC");
+  const lower = nfkc.toLowerCase();
+  if (lower.includes("ac:v0:")) return true;
+  const alnum = [...lower].filter((c) => LETTER_OR_NUMBER.test(c)).join("");
+  if (alnum.startsWith("acv0")) return true;
+  if ((alnum.length === SHORT_ID_HEX_DIGITS || alnum.length === FINGERPRINT_HEX_DIGITS) && /^[0-9a-f]+$/.test(alnum)) {
+    return true;
+  }
+  const chars = [...nfkc];
+  let [start, end] = [0, chars.length];
+  while (start < end && !B64URL_CHAR.test(chars[start] ?? "")) start++;
+  while (end > start && !B64URL_CHAR.test(chars[end - 1] ?? "")) end--;
+  const bare = chars.slice(start, end);
+  return bare.length === IDENTITY_BODY_CHARS && bare.every((c) => B64URL_CHAR.test(c));
+}
+
+function isOneLineText(text: string): boolean {
+  if (!text || text.normalize("NFC") !== text) return false;
+  const chars = [...text];
+  if (chars.length > MAX_NAME_CHARS) return false;
+  let [run, first, prev] = [0, true, ""];
+  for (const c of chars) {
+    const selector = (c === "\uFE0E" || c === "\uFE0F") && prev !== "" && EMOJI.test(prev);
+    if (!selector && (BAD_TEXT_CHAR.test(c) || (SPACE_SEPARATOR.test(c) && c !== " "))) return false;
+    prev = c;
+    if (COMBINING_MARK.test(c)) {
+      run += 1;
+      if (first || run > 4) return false;
+    } else {
+      run = 0;
+      first = false;
+    }
+  }
+  return true;
+}
+
+/** Clean `raw` into a single-line member name (SPEC 10.5), or `null`. */
+export function cleanName(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  let [spaced, prevSpace] = ["", true];
+  for (const c of raw) {
+    if (BECOMES_SPACE.test(c)) {
+      if (!prevSpace) {
+        spaced += " ";
+        prevSpace = true;
+      }
+    } else {
+      spaced += c;
+      prevSpace = false;
+    }
+  }
+  const trimmed = spaced.replace(/ +$/, "");
+  const cut = [...trimmed.normalize("NFC")].slice(0, MAX_NAME_CHARS).join("").replace(/ +$/, "");
+  if (!isOneLineText(cut) || looksLikeId(cut)) return null;
+  return cut;
+}
+
+/** How to show a member: `"name" [shortId] (state)`, or `[shortId] (no name; state)`.
+ * The name is the one the member chose, cleaned, and can't end its quotes. */
+export function memberLabel(
+  displayName: string | null | undefined,
+  shortId: string,
+  state?: string | null,
+): string {
+  const id = shortId || "?";
+  const cleaned = cleanName(displayName);
+  if (cleaned !== null) {
+    const quoted = `"${cleaned.replace(DOUBLE_QUOTES, "'")}"`;
+    return state ? `${quoted} [${id}] (${state})` : `${quoted} [${id}]`;
+  }
+  return state ? `[${id}] (no name; ${state})` : `[${id}] (no name)`;
+}

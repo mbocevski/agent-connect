@@ -900,7 +900,7 @@ pub fn remove<H: PolicyHost + ?Sized>(
         .iter()
         .any(|m| m.identity == identity);
     match instances {
-        Some(ids) if member => remove_instances(host, group_id, identity, ids, mine),
+        Some(ids) if member => remove_instances(host, group_id, identity, ids, (me, mine)),
         Some(_) => Err(refused("not_found", "no such member").into()),
         None if member && identity != me => remove_member(host, group_id, identity),
         None => Err(refused("not_found", "no such other member").into()),
@@ -946,7 +946,7 @@ pub fn remove_instances<H: PolicyHost + ?Sized>(
     group_id: &str,
     identity: &str,
     instance_ids: &[String],
-    mine: &str,
+    (me, mine): (&str, &str),
 ) -> Result<(), GroupError> {
     let group = changeable(host, group_id)?;
     owners_only(host, &group, identity)?;
@@ -975,7 +975,8 @@ pub fn remove_instances<H: PolicyHost + ?Sized>(
     if !instance_ids.iter().all(|i| known.contains(i)) {
         return Err(refused("not_found", "no such instance of this member").into());
     }
-    if instance_ids.iter().any(|i| i == mine) {
+    // Another identity's instance may have the same id.
+    if identity == me && instance_ids.iter().any(|i| i == mine) {
         return Err(refused(
             "bad_request",
             "this instance can't remove itself: leave instead",
