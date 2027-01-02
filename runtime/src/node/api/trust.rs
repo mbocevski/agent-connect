@@ -32,6 +32,39 @@ use crate::floor::register as floor;
 use crate::platform::StorageError;
 use crate::succession;
 
+/// For a rule-approved connection whose member is `verified`, attach its
+/// current group `display_name` and any rename state (`name_when_verified`,
+/// `verified_name_recorded`) so `trust connections` and `approvals` match
+/// `groups show`.
+pub(super) fn enrich_verified_connection(
+    tx: &dyn Tx,
+    item: &mut Json,
+    me: &str,
+) -> Result<(), StorageError> {
+    if item.get("state") == Some(&Json::String("verified".into()))
+        && let (Some(Json::String(gid)), Some(Json::String(id))) =
+            (item.get("group_id").cloned(), item.get("identity").cloned())
+        && let Some(m) = crate::store::members::of(tx, &gid)?
+            .into_iter()
+            .find(|m| m.identity == id)
+        && let Json::Object(fields) = item
+    {
+        let nv = crate::store::names::view(tx, &gid, &id, me, m.display_name.as_deref(), true)?;
+        if let Some(ref cur) = m.display_name
+            && let Some((_, v)) = fields.iter_mut().find(|(k, _)| k == "display_name")
+        {
+            *v = Json::String(cur.clone());
+        }
+        if let Some(was) = nv.name_when_verified {
+            fields.push(("name_when_verified".into(), Json::String(was)));
+        }
+        if !nv.verified_name_recorded {
+            fields.push(("verified_name_recorded".into(), Json::Bool(false)));
+        }
+    }
+    Ok(())
+}
+
 /// A withdrawal after a disable that didn't finish: the manager's refusal
 /// is the answer, as the Python's; anything else leaves the rule off and
 /// the listing's state unknown.
@@ -292,22 +325,31 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// }
     /// ```
     pub fn trust_connections(&self, _human: &Human<'_>) -> Result<Json, ApiError> {
+        let me = self.me();
         self.route(|t| {
             let host = ApiHost::new(t);
             let answer = connections::automatic(&host)
-                .map(|all| {
+                .map_err(Stop::from)
+                .and_then(|all| {
                     let mut live: Vec<Json> = all
                         .into_iter()
                         .filter(
                             |c| !matches!(c.get("state"), Some(Json::String(s)) if s == "ended"),
                         )
                         .collect();
-                    for item in &mut live {
-                        crate::names::enrich_named_object(item, true);
-                    }
-                    Json::Object(vec![("connections".into(), Json::Array(live))])
-                })
-                .map_err(Stop::from);
+                    t.stored(|tx| {
+                        for item in &mut live {
+                            crate::names::enrich_named_object(item, true);
+                            enrich_verified_connection(tx, item, &me)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    Ok(Json::Object(vec![(
+                        "connections".into(),
+                        Json::Array(live),
+                    )]))
+                });
             (answer, host.seam())
         })
     }

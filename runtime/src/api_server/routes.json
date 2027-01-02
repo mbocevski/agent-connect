@@ -239,6 +239,10 @@
           "anchor": {
             "$opt": "str"
           },
+          "state": "str",
+          "name_when_verified?": "str",
+          "verified_name_recorded?": "bool",
+          "previous_display_name?": "str",
           "instances": [
             {
               "instance_id": "str",
@@ -696,6 +700,8 @@
             "$opt": "bool"
           },
           "device_gone?": "bool",
+          "name_when_verified?": "str",
+          "verified_name_recorded?": "bool",
           "approvable?": "bool"
         }
       ],
@@ -728,7 +734,9 @@
           "expires_at": {
             "$opt": "int"
           },
-          "state": "str"
+          "state": "str",
+          "name_when_verified?": "str",
+          "verified_name_recorded?": "bool"
         }
       ]
     },
@@ -773,6 +781,8 @@
         "$opt": "bool"
       },
       "device_gone?": "bool",
+      "name_when_verified?": "str",
+      "verified_name_recorded?": "bool",
       "untrusted": "bool",
       "to": {
         "$opt": [
@@ -1920,7 +1930,9 @@
           "expires_at": {
             "$opt": "int"
           },
-          "state": "str"
+          "state": "str",
+          "name_when_verified?": "str",
+          "verified_name_recorded?": "bool"
         }
       ]
     },

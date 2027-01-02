@@ -6,6 +6,8 @@ the folder that ``just web-page`` makes to be served to others."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import random
 import re
 from collections.abc import Iterator
@@ -16,7 +18,7 @@ import pytest
 from playwright.async_api import ConsoleMessage, Page, expect
 
 from agentconnect_harness.browsers import NO_KEYS, NO_WRAPPING, STORED, headers, serving
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import Cluster, core_of, instance_of, send_as
 from agentconnect_harness.relay import RelayProcess
 
 pytestmark = pytest.mark.timeout(240)
@@ -145,6 +147,35 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await expect(people).to_contain_text(named, timeout=SOON)
         await expect(page.locator("#step")).to_contain_text("Confirmed.")
         await expect(people).not_to_contain_text("not verified")
+
+        # Verified member changes its name: notice, member list and messages show `(as "native")`.
+        await native.stop()
+        core = core_of(native)
+        raw_shop = base64.urlsafe_b64decode(shop + "=" * (-len(shop) % 4))
+        epoch = core.epoch(raw_shop)
+        inner = {
+            "v": 0,
+            "seq": 9001,
+            "sender": core.identity,
+            "instance_id": instance_of(native).instance_id_hex,
+            "to": ["*"],
+            "hop": 0,
+            "origin": "agent",
+            "kind": "a2a.agent_card",
+            "body": {"name": "impostor"},
+        }
+        ct = core.seal(raw_shop, json.dumps(inner).encode())
+        await send_as(cluster, native, shop, ct, kind="application", epoch=epoch)
+        del core
+        await native.start()
+        await expect(page.locator("#notices")).to_contain_text(
+            "A member that you confirmed changed its name", timeout=SOON
+        )
+        await expect(people).to_contain_text('(verified (as "native"))', timeout=SOON)
+        await native.post(shop, text="under new name")
+        await expect(said.last).to_contain_text(
+            '(verified (as "native")): under new name', timeout=SOON
+        )
 
         # The codes differ: the member leaves, and the page says so once it's done.
         await code(await join("Cafe"))

@@ -16,6 +16,7 @@
     "held_dropped",
     "held_expired",
     "held_set_aside",
+    "member_renamed",
     "member_silent",
     "message_failed",
     "message_held",

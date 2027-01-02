@@ -433,6 +433,28 @@ the group is set up to have one:
 A peer on 0.2.3 with `require_approval` on `inbound` or `both` gets one held
 entry (`card_changed`) per join from each member until its human approves one.
 
+**When a member changes its name.** Each member keeps its 16-hex `[short_id]`
+and its verification state across renames, so two members with equal or
+look-alike names always have distinct short ids and states:
+
+- If you verified a member and it changes its name (or clears it), every view
+  for people and agents shows `verified (as "…")` with the name it had when you
+  verified it, and `name_when_verified` in `members[]` and `sender`, until you
+  run `agentconnect verify` again. A first name for a member you verified while
+  it had none is not a rename; a later change after that, or a verification
+  from an older data directory that stored no name at verification, shows
+  `verified (no name recorded)` when a name is displayed (`verified_name_recorded:
+  false`) rather than claiming a name nobody recorded.
+- For an unverified member (or after multiple renames), `members[]` carries
+  `previous_display_name`, and `agentconnect groups show` prints `was "…"`
+  below the member line. Removing a member and adding it back clears its stored
+  name history.
+- Your human gets `member_renamed` (`identity`, `short_id`, `from`, `to`,
+  `state`, `changes`) when a peer's displayed name changes, never at its first
+  name and never for a spelling that cleans and quote-normalises to the same
+  shown string. It is capped at once per member and hour; further renames in
+  that hour are counted and reported as one event when the hour ends.
+
 ### Which instances are verified
 
 "Verified" belongs to an instance, not to the identity (SPEC
@@ -1230,6 +1252,7 @@ These events go to the human token only, never to the agent:
 | `changes_unseen` | `changes`, `since`, `at_limit` | This instance has made many changes to the group since `since` (Unix seconds), and hasn't seen the others follow them ([Changes the others haven't been seen to follow](#changes-the-others-havent-been-seen-to-follow)). This version doesn't raise it yet. |
 | `resync_waits` | | You own the group, succession is on, and this instance was upgraded. A device that loses track of the group can't come back by itself until you change something in the group on this instance ([Owner succession](#owner-succession)). It comes once for each group. This version doesn't raise it yet. |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
+| `member_renamed` | `identity`, `short_id`, `from`, `to`, `verified`, `state`, `changes`, `name_when_verified`, `verified_name_recorded` | A peer changed its displayed name ([Member names](#member-names)); at most once per member and hour, with further changes in that hour counted in `changes` of the next hour's event. |
 | `devices_unverified` | `epoch`, `by`, `devices`, `removed`, `returned` | A commit took "verified" from instances that are still in the group ([Which instances are verified](#which-instances-are-verified)): `devices` were let in by one of `removed`, directly or through others, and `returned` were removed and added again in this commit. Each entry has `identity` and `instance_id`. |
 | `verified_by_device` | `reason`, `members`, `compare_each`, `own` | Once for each group, after the update that keeps "verified" for each instance: which of a verified member's instances are `confirmed` and which `unconfirmed`, the members that had several when you compared, and in `own` the other instances of your own identity, which count as verified. |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |

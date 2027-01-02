@@ -735,9 +735,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             self.t.sibling_named(self.group_id_())?;
             return Ok(None);
         }
-        self.t.stored(|tx| {
+        let named = self.t.stored(|tx| {
             store::cards::received(tx, self.group_id_(), sender, msg_id, name, !name_card)
-        })
+        })?;
+        if let Some(ref n) = named {
+            let cause = format!("card:{}:{msg_id}", sender.mailbox_id);
+            super::renames::after_name_change(
+                self.t,
+                self.group_id_(),
+                &sender.identity,
+                n.old.as_deref(),
+                n.new.as_deref(),
+                &cause,
+            )?;
+        }
+        Ok(named)
     }
 
     /// `_card_problem`: a card the A2A types can't read is `malformed` (its
@@ -854,6 +866,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     fn display_name(&self, identity: &str) -> Option<String> {
         self.or_strict(None, |tx| {
             Ok(Self::member(tx, self.group_id_(), identity)?.and_then(|m| m.display_name))
+        })
+    }
+
+    fn sender_name_view(&self, sender: &Instance, verified: bool) -> (Option<String>, bool) {
+        self.or_strict((None, true), |tx| {
+            let display =
+                Self::member(tx, self.group_id_(), &sender.identity)?.and_then(|m| m.display_name);
+            let nv = store::names::view(
+                tx,
+                self.group_id_(),
+                &sender.identity,
+                &self.me,
+                display.as_deref(),
+                verified,
+            )?;
+            Ok((nv.name_when_verified, nv.verified_name_recorded))
         })
     }
 
@@ -3231,6 +3259,243 @@ mod tests {
             ),
             [SqlValue::Null],
             "id-shaped name cleared to null and rate-limited card did not overwrite"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn renamed_verified_members_propagate_through_all_node_views() {
+        use crate::node::api::Caller;
+        use crate::tokens::HumanDigest;
+
+        let (_dir, node, group) = node();
+        let node = std::sync::Arc::new(node);
+        let peer = agentconnect_core::identity::identity_id(&[7; 32]);
+        let peer_inst = Instance {
+            identity: peer.clone(),
+            instance_id: "00".into(),
+            mailbox_id: "mb-peer".into(),
+        };
+        let digest = HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let human_caller = Caller::Human(digest.admit("human token").unwrap());
+
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, display_name, role, instances) \
+                 VALUES ('{group}', '{peer}', 'Peer', 'member', \
+                 '[{{\"instance_id\":\"00\",\"mailbox_id\":\"mb-peer\"}}]')"
+            ),
+        );
+        crate::node::test_support::let_in(&node, &group, &peer_inst, true);
+        store(&node, |tx| admissions::confirm(tx, &group, &peer, "00", 0));
+        write(
+            &node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, display_name, mailbox_id) VALUES \
+                 ('{group}', '{peer}', 'pinned', 'pinned', 'invite', 'req-1', 'h1', 1, 'Peer', 'mb-peer')"
+            ),
+        );
+
+        let from_peer = |mut inner: Value| {
+            inner["sender"] = json!(peer);
+            let mut ev = event_of(&inner, false);
+            ev["sender"]["identity"] = json!(peer);
+            ev
+        };
+
+        // Rename verified peer "Peer" -> "Marko".
+        let nc = inner_of("a2a.agent_card", &json!({"name": "Marko"}));
+        receive(&node, &group, "nc-marko", &from_peer(nc), true)
+            .await
+            .unwrap();
+
+        receive(&node, &group, "m-renamed", &from_peer(message()), true)
+            .await
+            .unwrap();
+        let recorded = delivery_of(&node, "m-renamed");
+        assert_eq!(recorded["sender"]["name_when_verified"], "Peer");
+        let shaped = Value::from(&crate::payloads::message_payload(
+            &Json::Null,
+            &Json::from(&recorded),
+        ));
+        assert_eq!(shaped["sender"]["name_when_verified"], "Peer");
+        assert!(
+            shaped["notice"]
+                .as_str()
+                .unwrap()
+                .contains("verified (as \"Peer\")")
+        );
+
+        // Group view, held item, approvals and trust connections all carry `name_when_verified`.
+        let spawn: std::sync::Arc<dyn crate::platform::Spawn> = std::sync::Arc::new(
+            crate::platform::TokioSpawn::new(tokio::runtime::Handle::current()),
+        );
+        node.start_adapters(
+            Vec::new(),
+            crate::delivery::Settings {
+                timeout: std::time::Duration::from_secs(5),
+                retry_base: std::time::Duration::from_secs(1),
+                retry_cap: std::time::Duration::from_secs(2),
+                cancel_grace: std::time::Duration::from_secs(1),
+            },
+            Vec::new(),
+            &spawn,
+        )
+        .unwrap();
+        node.start_knocks();
+        let info = Value::from(&node.group_info(&Caller::Agent, &group).await.unwrap());
+        let m_view = info["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["identity"] == peer)
+            .unwrap();
+        assert_eq!(m_view["name_when_verified"], "Peer");
+        assert_eq!(m_view["previous_display_name"], "Peer");
+        assert_eq!(m_view["state"], "verified (as \"Peer\")");
+
+        overrides(&node, &group, &json!({"require_approval": "inbound"}));
+        receive(&node, &group, "m-held-1", &from_peer(message()), true)
+            .await
+            .unwrap();
+        let apps = Value::from(&node.approvals_list(&human_caller).unwrap());
+        assert_eq!(apps["messages"][0]["name_when_verified"], "Peer");
+        assert_eq!(apps["automatic"][0]["name_when_verified"], "Peer");
+        let conns = Value::from(&node.trust_connections(&human).unwrap());
+        assert_eq!(conns["connections"][0]["display_name"], "Marko");
+        assert_eq!(conns["connections"][0]["name_when_verified"], "Peer");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unrecorded_verified_members_propagate_through_all_node_views() {
+        use crate::node::api::Caller;
+        use crate::tokens::HumanDigest;
+
+        let (_dir, node, group) = node();
+        let node = std::sync::Arc::new(node);
+        let peer = agentconnect_core::identity::identity_id(&[9; 32]);
+        let peer_inst = Instance {
+            identity: peer.clone(),
+            instance_id: "00".into(),
+            mailbox_id: "mb-peer".into(),
+        };
+        let digest = HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let human_caller = Caller::Human(digest.admit("human token").unwrap());
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, display_name, role, instances) \
+                 VALUES ('{group}', '{peer}', 'Vera', 'member', \
+                 '[{{\"instance_id\":\"00\",\"mailbox_id\":\"mb-peer\"}}]')"
+            ),
+        );
+        crate::node::test_support::let_in(&node, &group, &peer_inst, true);
+        store(&node, |tx| admissions::confirm(tx, &group, &peer, "00", 0));
+        write(
+            &node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, display_name, mailbox_id) VALUES \
+                 ('{group}', '{peer}', 'pinned', 'pinned', 'invite', 'req-2', 'h1', 1, 'Vera', 'mb-peer')"
+            ),
+        );
+        write(
+            &node,
+            &format!("DELETE FROM kv WHERE key = 'name/{group}/{peer}'"),
+        );
+        node.start_knocks();
+
+        let mut inner = message();
+        inner["sender"] = json!(peer);
+        let mut ev = event_of(&inner, false);
+        ev["sender"]["identity"] = json!(peer);
+        overrides(&node, &group, &json!({"require_approval": "inbound"}));
+        receive(&node, &group, "m-old-held", &ev, true)
+            .await
+            .unwrap();
+        overrides(&node, &group, &json!({"require_approval": "off"}));
+        receive(&node, &group, "m-old", &ev, true).await.unwrap();
+
+        let old_rec = delivery_of(&node, "m-old");
+        assert_eq!(old_rec["sender"]["verified_name_recorded"], false);
+        let old_shaped = Value::from(&crate::payloads::message_payload(
+            &Json::Null,
+            &Json::from(&old_rec),
+        ));
+        assert_eq!(old_shaped["sender"]["verified_name_recorded"], false);
+        assert!(
+            old_shaped["notice"]
+                .as_str()
+                .unwrap()
+                .contains("verified (no name recorded)")
+        );
+        let apps_old = Value::from(&node.approvals_list(&human_caller).unwrap());
+        assert_eq!(apps_old["messages"][0]["verified_name_recorded"], false);
+        let conns_old = Value::from(&node.trust_connections(&human).unwrap());
+        assert_eq!(conns_old["connections"][0]["verified_name_recorded"], false);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_removal_uncovering_second_card_emits_member_renamed() {
+        use crate::groups::MemberHost as _;
+
+        let (_dir, node, group) = node();
+        let peer = agentconnect_core::identity::identity_id(&[8; 32]);
+        let peer_inst = Instance {
+            identity: peer.clone(),
+            instance_id: "00".into(),
+            mailbox_id: "mb-peer".into(),
+        };
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, display_name, role, instances) \
+                 VALUES ('{group}', '{peer}', 'Peer', 'member', \
+                 '[{{\"instance_id\":\"00\",\"mailbox_id\":\"mb-peer\"}}, \
+                   {{\"instance_id\":\"01\",\"mailbox_id\":\"mb-laptop\"}}]')"
+            ),
+        );
+        let laptop = Instance {
+            instance_id: "01".into(),
+            mailbox_id: "mb-laptop".into(),
+            ..peer_inst.clone()
+        };
+        store(&node, |tx| {
+            store::cards::keep(
+                tx,
+                &group,
+                &peer_inst,
+                90,
+                &Json::from(&json!({"name": "Phone", "description": "d", "version": "1"})),
+            )?;
+            store::cards::received(tx, &group, &laptop, "nc-lap", "Laptop", false)
+        });
+        let me = node.me();
+        let own_inst = Json::from(&json!([{"instance_id": "aa", "mailbox_id": node.mailbox()}]));
+        let kept_inst = Json::from(&json!([{"instance_id": "01", "mailbox_id": "mb-laptop"}]));
+        node.transact(None, |t| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            host.set_members(
+                &group,
+                &[(&me, "owner", &own_inst), (&peer, "member", &kept_inst)],
+            )
+            .map(drop)
+            .map_err(|e| crate::inbound::Failure {
+                kind: crate::inbound::Kind::Fails,
+                group_id: None,
+                reason: format!("{e:?}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            one(
+                &node,
+                &format!("SELECT display_name FROM members WHERE identity = '{peer}'")
+            ),
+            [SqlValue::Text("Laptop".into())]
         );
     }
 }

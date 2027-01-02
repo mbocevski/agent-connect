@@ -99,6 +99,16 @@ def test_short_id_label_and_notice_match_shared_vectors(case: dict[str, Any]) ->
             "trust": case.get("trust", "verified" if case["verified"] else "unverified"),
             "anchor": case.get("anchor"),
             "new_since_verified": case["new_since_verified"],
+            **(
+                {"name_when_verified": case["name_when_verified"]}
+                if "name_when_verified" in case
+                else {}
+            ),
+            **(
+                {"verified_name_recorded": case["verified_name_recorded"]}
+                if "verified_name_recorded" in case
+                else {}
+            ),
         }
     )
     # Use the vector's scope.

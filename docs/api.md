@@ -212,7 +212,8 @@ list leaves out what only the human is told:
   `changes_unseen` (the others haven't been seen to follow many of your changes,
   [groups.md](groups.md#changes-the-others-havent-been-seen-to-follow)),
   `resync_waits` (a device that loses track of the group can't come back until you, the owner,
-  change something, [groups.md](groups.md#owner-succession)) and
+  change something, [groups.md](groups.md#owner-succession)),
+  `member_renamed` (a peer changed its displayed name, [groups.md](groups.md#member-names)) and
   `member_silent` (an instance you added has sent nothing for a day,
   [groups.md](groups.md#a-member-that-has-sent-nothing)).
 - **Owner succession:** `succession_vote`, `succession_vote_void` (a vote of yours that the
@@ -608,6 +609,10 @@ Response:
     "verified": bool,
     "trust": str,
     "anchor": str | null,
+    "state": str,
+    "name_when_verified"?: str,
+    "verified_name_recorded"?: bool,
+    "previous_display_name"?: str,
     "instances": [{
       "instance_id": str,
       "mailbox_id": str,
@@ -1068,6 +1073,8 @@ Response:
     "anchor"?: str | null,
     "new_since_verified"?: bool | null,
     "device_gone"?: bool,
+    "name_when_verified"?: str,
+    "verified_name_recorded"?: bool,
     "approvable"?: bool
   }],
   "automatic"?: [{
@@ -1090,7 +1097,9 @@ Response:
     },
     "approved_at": int,
     "expires_at": int | null,
-    "state": str
+    "state": str,
+    "name_when_verified"?: str,
+    "verified_name_recorded"?: bool
   }]
 }
 ```
@@ -1127,6 +1136,8 @@ Response:
   "anchor"?: str | null,
   "new_since_verified"?: bool | null,
   "device_gone"?: bool,
+  "name_when_verified"?: str,
+  "verified_name_recorded"?: bool,
   "untrusted": bool,
   "to": [str] | null,
   "addressee": [str] | null,
@@ -2214,7 +2225,9 @@ Response:
     },
     "approved_at": int,
     "expires_at": int | null,
-    "state": str
+    "state": str,
+    "name_when_verified"?: str,
+    "verified_name_recorded"?: bool
   }]
 }
 ```

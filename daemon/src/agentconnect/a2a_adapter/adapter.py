@@ -650,21 +650,26 @@ class A2AAdapter:
         ref = self._task(peer.task_id) if peer.task_id else None
         if ref is not None and ref.group_id == d.group_id and ref.requester == d.sender.identity:
             msg.task_id = peer.task_id  # a follow-up on one of the agent's tasks
+        sender_meta: dict[str, Any] = {
+            "identity": d.sender.identity,
+            "instance_id": d.sender.instance_id,
+            "display_name": d.sender.display_name,
+            "verified": d.sender.verified,
+            "trust": d.sender.trust,
+            "anchor": d.sender.anchor,
+            "new_since_verified": d.sender.new_since_verified,
+            "short_id": d.sender.short_id,
+        }
+        if d.sender.name_when_verified is not None:
+            sender_meta["name_when_verified"] = d.sender.name_when_verified
+        if not d.sender.verified_name_recorded:
+            sender_meta["verified_name_recorded"] = False
         meta: dict[str, Any] = {
             "untrusted": True,
             "scope": d.scope,
             "frame_text": framed,
             "notice": d.framed_text(),
-            "sender": {
-                "identity": d.sender.identity,
-                "instance_id": d.sender.instance_id,
-                "display_name": d.sender.display_name,
-                "verified": d.sender.verified,
-                "trust": d.sender.trust,
-                "anchor": d.sender.anchor,
-                "new_since_verified": d.sender.new_since_verified,
-                "short_id": d.sender.short_id,
-            },
+            "sender": sender_meta,
             "to": list(d.to),
             "addressed_to_me": d.addressed_to_me,
             "trust_state": dict(d.trust_state),

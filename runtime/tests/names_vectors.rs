@@ -6,7 +6,7 @@ mod replay;
 
 use agentconnect_runtime::names::{
     FINGERPRINT_HEX_DIGITS, IDENTITY_BODY_CHARS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean,
-    identity_short_id, looks_like_id, member_label, sender_state, short_id_from_fingerprint,
+    identity_short_id, looks_like_id, member_label, sender_state_for, short_id_from_fingerprint,
 };
 use serde_json::json;
 
@@ -42,12 +42,23 @@ fn member_labels_and_notices_match_shared_vectors() {
             let scope = case["scope"].as_str().unwrap();
             let trust = case["trust"].as_str().unwrap_or("unverified");
             let anchor = case["anchor"].as_str();
+            let name_when_verified = case["name_when_verified"].as_str();
+            let verified_name_recorded = case["verified_name_recorded"].as_bool().unwrap_or(true);
+            let computed = sender_state_for(
+                verified,
+                new_since,
+                trust,
+                anchor,
+                name,
+                name_when_verified,
+                verified_name_recorded,
+            );
             json!({
                 "short_id": short,
                 "label": member_label(name, &short, state),
                 "label_no_state": member_label(name, &short, None),
                 "notice": agentconnect_runtime::payloads::notice(
-                    name, &short, sender_state(verified, new_since, trust, anchor), scope
+                    name, &short, &computed, scope
                 ),
             })
         },

@@ -209,6 +209,11 @@ pub trait Making {
     fn new_since_verified(&self, sender: &Instance) -> Option<bool>;
     /// The sender's display name.
     fn display_name(&self, identity: &str) -> Option<String>;
+    /// What to carry for a verified sender whose name changed or wasn't
+    /// recorded: `(name_when_verified, verified_name_recorded)`.
+    fn sender_name_view(&self, _sender: &Instance, _verified: bool) -> (Option<String>, bool) {
+        (None, true)
+    }
     /// The sender's trust state and the anchor that connected it.
     fn trust_of(&self, identity: &str, verified: bool) -> (String, Option<String>);
     /// The group's trust state, for the delivery.
@@ -496,30 +501,35 @@ pub fn make<M: Making + ?Sized>(
     } else {
         "agent"
     };
+    let (name_when_verified, verified_name_recorded) = m.sender_name_view(&sender, verified);
+    let mut sender_fields = vec![
+        ("identity".into(), s(identity)),
+        ("instance_id".into(), s(instance)),
+        ("display_name".into(), opt(m.display_name(identity))),
+        ("verified".into(), Json::Bool(verified)),
+        ("trust".into(), s(&trust)),
+        ("anchor".into(), opt(anchor)),
+        (
+            "new_since_verified".into(),
+            m.new_since_verified(&sender).map_or(Json::Null, Json::Bool),
+        ),
+        (
+            "short_id".into(),
+            s(&crate::names::identity_short_id(identity).unwrap_or_default()),
+        ),
+    ];
+    if let Some(was) = name_when_verified {
+        sender_fields.push(("name_when_verified".into(), s(&was)));
+    }
+    if !verified_name_recorded {
+        sender_fields.push(("verified_name_recorded".into(), Json::Bool(false)));
+    }
     let delivery = Json::Object(vec![
         ("group_id".into(), s(m.group_id())),
         ("msg_id".into(), s(msg_id)),
         ("kind".into(), s(raw_kind)),
         ("body".into(), body_json),
-        (
-            "sender".into(),
-            Json::Object(vec![
-                ("identity".into(), s(identity)),
-                ("instance_id".into(), s(instance)),
-                ("display_name".into(), opt(m.display_name(identity))),
-                ("verified".into(), Json::Bool(verified)),
-                ("trust".into(), s(&trust)),
-                ("anchor".into(), opt(anchor)),
-                (
-                    "new_since_verified".into(),
-                    m.new_since_verified(&sender).map_or(Json::Null, Json::Bool),
-                ),
-                (
-                    "short_id".into(),
-                    s(&crate::names::identity_short_id(identity).unwrap_or_default()),
-                ),
-            ]),
-        ),
+        ("sender".into(), Json::Object(sender_fields)),
         ("to".into(), Json::Array(to)),
         ("addressed_to_me".into(), Json::Bool(triggers)),
         ("scope".into(), s(&m.purpose())),

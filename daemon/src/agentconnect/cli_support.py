@@ -19,7 +19,7 @@ from typing import Any, override
 import typer
 from typer.core import TyperCommand
 
-from agentconnect.adapter import identity_short_id, short_id_from_fingerprint
+from agentconnect.adapter import identity_short_id, sender_state, short_id_from_fingerprint
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.config import Config, ConfigError, load_config, named_data_dir
 from agentconnect.sas_emoji import describe_emoji, render_emoji
@@ -505,6 +505,65 @@ def pending_for(api: ApiClient, group_id: str) -> list[dict[str, Any]]:
     ]
 
 
+def _member_view(m: dict[str, Any]) -> dict[str, Any]:
+    trust = m.get("trust", "verified" if m["verified"] else "unverified")
+    anchor = m.get("anchor")
+    raw_name = m.get("display_name")
+    raw_was = m.get("name_when_verified")
+    recorded = m.get("verified_name_recorded") is not False
+    state = m.get("state")
+    if not isinstance(state, str):
+        state = (
+            "you"
+            if m["self"]
+            else sender_state(
+                bool(m["verified"]),
+                None,
+                str(trust),
+                anchor if isinstance(anchor, str) else None,
+                display_name=raw_name if isinstance(raw_name, str) else None,
+                name_when_verified=raw_was if isinstance(raw_was, str) else None,
+                verified_name_recorded=recorded,
+            )
+        )
+    out: dict[str, Any] = {
+        "identity": m["identity"],
+        "fingerprint": m["fingerprint"],
+        "short_id": m.get("short_id")
+        or short_id_from_fingerprint(str(m.get("fingerprint") or ""))
+        or identity_short_id(str(m["identity"])),
+        "display_name": raw_name,
+        "display_name_verified": m["display_name_verified"],
+        "role": m["role"],
+        "verified": m["verified"],
+        "trust": trust,
+        "anchor": anchor,
+        "state": state,
+    }
+    if isinstance(raw_was, str):
+        out["name_when_verified"] = raw_was
+    if not recorded:
+        out["verified_name_recorded"] = False
+    if isinstance(m.get("previous_display_name"), str):
+        out["previous_display_name"] = m["previous_display_name"]
+    out["self"] = m["self"]
+    out["instances"] = [
+        {
+            "instance_id": i["instance_id"],
+            "leaf_index": i["leaf_index"],
+            "joined_epoch": i["joined_epoch"],
+            "self": bool(i.get("self")),
+            "verified": bool(i.get("verified")),
+            "added_by": i.get("added_by"),
+            "new_since_verified": None
+            if m["instances_since_verified"] is None
+            else i["instance_id"] in m["instances_since_verified"],
+        }
+        for i in m["instances"]
+    ]
+    return out
+
+
 def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
     """The stable JSON shape of one group (docs/cli.md, ``groups show``)."""
     info = api.request("GET", f"/v0/groups/{group_id}")
@@ -532,37 +591,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "floor": info["floor"],
         "pending_leaves": info["pending_leaves"],
         "succession_unsealed_by": info.get("succession_unsealed_by"),
-        "members": [
-            {
-                "identity": m["identity"],
-                "fingerprint": m["fingerprint"],
-                "short_id": m.get("short_id")
-                or short_id_from_fingerprint(str(m.get("fingerprint") or ""))
-                or identity_short_id(str(m["identity"])),
-                "display_name": m["display_name"],
-                "display_name_verified": m["display_name_verified"],
-                "role": m["role"],
-                "verified": m["verified"],
-                "trust": m.get("trust", "verified" if m["verified"] else "unverified"),
-                "anchor": m.get("anchor"),
-                "self": m["self"],
-                "instances": [
-                    {
-                        "instance_id": i["instance_id"],
-                        "leaf_index": i["leaf_index"],
-                        "joined_epoch": i["joined_epoch"],
-                        "self": bool(i.get("self")),
-                        "verified": bool(i.get("verified")),
-                        "added_by": i.get("added_by"),
-                        "new_since_verified": None
-                        if m["instances_since_verified"] is None
-                        else i["instance_id"] in m["instances_since_verified"],
-                    }
-                    for i in m["instances"]
-                ],
-            }
-            for m in info["members"]
-        ],
+        "members": [_member_view(m) for m in info["members"]],
         "pending_approvals": len(pending_for(api, group_id)),
         "hint": unverified_hint(info),
     }

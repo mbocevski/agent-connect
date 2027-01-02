@@ -458,8 +458,29 @@ test("groups say what others wrote under untrusted only", async () => {
     role: "member",
     self: false,
     verified: true,
-    untrusted: { name: null },
+    verifiedNameRecorded: true,
+    untrusted: { name: null, nameWhenVerified: null, previousName: null },
   });
+  routes.group = ok({
+    ...INFO,
+    members: [
+      INFO.members[0],
+      {
+        ...INFO.members[1],
+        display_name: "Marko",
+        name_when_verified: "Priya",
+        previous_display_name: "Priya",
+        verified_name_recorded: false,
+      },
+    ],
+  });
+  const renamed = await member.groupInfo("g");
+  assert.deepEqual(renamed.people[1].untrusted, {
+    name: "Marko",
+    nameWhenVerified: "Priya",
+    previousName: "Priya",
+  });
+  assert.equal(renamed.people[1].verifiedNameRecorded, false);
 });
 
 test("an invite is read and accepted", async () => {

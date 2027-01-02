@@ -48,7 +48,13 @@ export interface GroupMember {
   readonly self: boolean;
   /** The person compared codes with every device that this member has now. */
   readonly verified: boolean;
-  readonly untrusted: { readonly name: string | null };
+  /** False when `verified` with a name, from a comparison before names were recorded. */
+  readonly verifiedNameRecorded: boolean;
+  readonly untrusted: {
+    readonly name: string | null;
+    readonly nameWhenVerified: string | null;
+    readonly previousName: string | null;
+  };
 }
 
 /** The time and the numbers are what the relay says. */
@@ -100,6 +106,7 @@ interface AnyMessage {
   readonly attempt: number;
   readonly untrusted: {
     readonly senderName: string | null;
+    readonly senderNameWhenVerified: string | null;
     /** What the sender says of itself: a program or a person. */
     readonly origin: "agent" | "human";
     readonly replyTo: readonly string[];
@@ -112,6 +119,8 @@ export interface MessageSender {
   readonly shortId: string;
   /** This very device is one the person compared codes with. */
   readonly verified: boolean;
+  /** False when `verified` with a name, from a comparison before names were recorded. */
+  readonly verifiedNameRecorded: boolean;
   /** The device joined after the codes were compared. */
   readonly newSinceVerified: boolean;
 }

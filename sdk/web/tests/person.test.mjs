@@ -890,15 +890,19 @@ test("a notice has the package's text and an identity, nothing that a peer wrote
     notice(5, "toString", {}),
     notice(6, "sas_stopped", { peer: PEER, committers: [OTHER, EVIL, 7, PEER], text: EVIL }),
     notice(7, "sas_stopped", { peer: PEER, committers: EVIL }),
+    notice(8, "member_renamed", { identity: PEER, from: EVIL, to: EVIL, verified: false }),
+    notice(9, "member_renamed", { identity: PEER, from: EVIL, to: EVIL, verified: true }),
   ];
   human.events = ok({ events, gap: false, oldest_available: 1 });
   await opened();
   const { notices, more } = await person.notices();
   assert.equal(more, false);
-  assert.deepEqual(notices.map((n) => [n.id, n.identity]), [[1, PEER], [2, PEER], [3, null], [4, null], [5, null], [6, PEER], [7, PEER]]);
-  assert.deepEqual(notices.map((n) => n.stoppedBy), [[], [], [], [], [], [OTHER, PEER], []]);
+  assert.deepEqual(notices.map((n) => [n.id, n.identity]), [[1, PEER], [2, PEER], [3, null], [4, null], [5, null], [6, PEER], [7, PEER], [8, PEER], [9, PEER]]);
+  assert.deepEqual(notices.map((n) => n.stoppedBy), [[], [], [], [], [], [OTHER, PEER], [], [], []]);
   assert.match(notices[0].text, /asks everyone to leave/);
   assert.match(notices[2].text, /no owner any more/);
+  assert.match(notices[7].text, /changed its name/);
+  assert.match(notices[8].text, /that you confirmed changed its name/);
   assert.equal(notices[4].text, notices[3].text);
   assert.equal(notices[0].at.getTime(), 1_800_000_000_000);
   assert.ok(!JSON.stringify(notices.map((n) => ({ ...n, kind: "" }))).includes("EVIL"));

@@ -69,16 +69,31 @@ pub(super) fn known_sender(
     tx: &dyn Tx,
     group_id: &str,
     sender: &Instance,
+    me: &str,
 ) -> Result<Option<Member>, StorageError> {
     let known = admissions::load(tx, group_id)?;
-    Ok(members::of(tx, group_id)?
+    let Some(m) = members::of(tx, group_id)?
         .into_iter()
         .find(|m| m.identity == sender.identity)
-        .map(|m| Member {
-            verified: known.confirmed(sender),
-            new_since_verified: known.unconfirmed_beside(sender),
-            display_name: m.display_name,
-        }))
+    else {
+        return Ok(None);
+    };
+    let verified = known.confirmed(sender);
+    let nv = crate::store::names::view(
+        tx,
+        group_id,
+        &sender.identity,
+        me,
+        m.display_name.as_deref(),
+        verified,
+    )?;
+    Ok(Some(Member {
+        verified,
+        new_since_verified: known.unconfirmed_beside(sender),
+        display_name: m.display_name,
+        name_when_verified: nv.name_when_verified,
+        verified_name_recorded: nv.verified_name_recorded,
+    }))
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -463,7 +478,24 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         seq: i64,
         body: &Json,
     ) -> Result<bool, Failure> {
-        self.tx(|tx| crate::store::cards::keep(tx, group, sender, seq, body))
+        self.node()?.transact(None, |t| {
+            let kept =
+                t.stored(|tx| crate::store::cards::keep_named(tx, group, sender, seq, body))?;
+            if let Some((old, new)) = kept {
+                let cause = format!("card_seq:{seq}");
+                super::renames::after_name_change(
+                    t,
+                    group,
+                    &sender.identity,
+                    old.as_deref(),
+                    new.as_deref(),
+                    &cause,
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
     }
 
     fn set_display_name(&self, group: &str, identity: &str, name: &str) -> Result<(), Failure> {
@@ -510,7 +542,8 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
     }
 
     fn member(&self, group: &str, sender: &Instance) -> Result<Option<Member>, Failure> {
-        self.tx(|tx| known_sender(tx, group, sender))
+        let me = &self.me;
+        self.tx(|tx| known_sender(tx, group, sender, me))
     }
 
     fn trust_of(

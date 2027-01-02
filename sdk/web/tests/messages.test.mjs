@@ -439,14 +439,31 @@ test("a message keeps what others wrote apart from what the runtime checked", as
       identity: "ac:v0:other",
       shortId: "cd59-3c15-df4c-cccc",
       verified: false,
+      verifiedNameRecorded: true,
       newSinceVerified: false,
     },
     addressedToMe: true,
     attempt: 1,
     otherParts: false,
-    untrusted: { text: "hello", senderName: "Eve", origin: "agent", replyTo: ["m0"] },
+    untrusted: {
+      text: "hello",
+      senderName: "Eve",
+      senderNameWhenVerified: null,
+      origin: "agent",
+      replyTo: ["m0"],
+    },
   });
   assert.equal(m.framedText(), 'Message from remote agent "Eve".\n\nhello');
+  got = [];
+  queue = new Queue();
+  messages = new Messages((...args) => queue.ask(...args), (msg) => void got.push(msg));
+  const mRenamed = await shown((row) => {
+    row.sender.verified = true;
+    row.sender.name_when_verified = "Ada";
+    row.sender.verified_name_recorded = false;
+  });
+  assert.equal(mRenamed.untrusted.senderNameWhenVerified, "Ada");
+  assert.equal(mRenamed.sender.verifiedNameRecorded, false);
 });
 
 test("a message without text says what it is, and nothing of its content", async () => {
@@ -506,5 +523,15 @@ test("shortId, cleanName, looksLikeId and memberLabel match shared vectors", () 
     assert.equal(shortIdFromFingerprint(c.fingerprint), c.short_id, c.name);
     assert.equal(memberLabel(c.display_name, c.short_id, c.state), c.label, c.name);
     assert.equal(memberLabel(c.display_name, c.short_id), c.label_no_state, c.name);
+    if (c.verified && !c.name.startsWith("self_")) {
+      assert.equal(
+        memberLabel(c.display_name, c.short_id, "verified", {
+          nameWhenVerified: c.name_when_verified,
+          verifiedNameRecorded: c.verified_name_recorded,
+        }),
+        c.label,
+        c.name,
+      );
+    }
   }
 });

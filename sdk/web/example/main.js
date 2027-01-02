@@ -217,7 +217,15 @@ async function showGroups() {
   if (wanted) await showGroup(wanted);
 }
 
-const nameOf = ({ untrusted, shortId }, state) => memberLabel(untrusted.name, shortId, state);
+const nameOf = ({ untrusted, shortId, verifiedNameRecorded }, state) =>
+  memberLabel(
+    untrusted.name,
+    shortId,
+    state,
+    state === "verified"
+      ? { nameWhenVerified: untrusted.nameWhenVerified, verifiedNameRecorded }
+      : undefined,
+  );
 
 let turn = 0;
 async function showGroup(id) {
@@ -279,9 +287,12 @@ function onMessage(message) {
 // Two members can use the same name. So each message says whose it is by what
 // nobody can choose, and whether the person has compared codes with that device.
 function showMessages() {
-  const row = ({ sender, untrusted: { senderName, text }, kind, otherParts }) => {
+  const row = ({ sender, untrusted: { senderName, senderNameWhenVerified, text }, kind, otherParts }) => {
     const known = sender.verified ? "verified" : sender.newSinceVerified ? "new device, not verified" : "not verified";
-    const from = memberLabel(senderName, sender.shortId, known);
+    const from = memberLabel(senderName, sender.shortId, known, {
+      nameWhenVerified: senderNameWhenVerified,
+      verifiedNameRecorded: sender.verifiedNameRecorded,
+    });
     const more = kind === "text" && !otherParts ? "" : " [Something came that this page can't show.]";
     return [`${from}: ${text ?? ""}${more}`];
   };

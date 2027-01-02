@@ -12,6 +12,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from agentconnect.adapter import (
+    identity_short_id,
+    member_label,
+    sender_state,
+    short_id_from_fingerprint,
+    shown_name,
+)
 from agentconnect.cli_support import clean, when
 from agentconnect.return_notices import RETURN, way_back
 
@@ -164,6 +171,39 @@ def _unverified(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _renamed(data: Mapping[str, Any]) -> list[str]:
+    raw_from, raw_to = data.get("from"), data.get("to")
+    old_shown = shown_name(raw_from) if isinstance(raw_from, str) else None
+    old_text = f'"{old_shown}"' if old_shown is not None else "no name"
+    to_name = raw_to if isinstance(raw_to, str) else None
+    raw_short = data.get("short_id")
+    short = (
+        short_id_from_fingerprint(raw_short)
+        if isinstance(raw_short, str) and short_id_from_fingerprint(raw_short)
+        else identity_short_id(str(data.get("identity") or ""))
+    ) or clean(data.get("identity") or "?")
+    state = data.get("state")
+    if not isinstance(state, str):
+        raw_was = data.get("name_when_verified")
+        state = sender_state(
+            bool(data.get("verified")),
+            None,
+            "verified" if data.get("verified") else "unverified",
+            None,
+            display_name=to_name,
+            name_when_verified=raw_was if isinstance(raw_was, str) else None,
+            verified_name_recorded=data.get("verified_name_recorded") is not False,
+        )
+    now_label = member_label(to_name, short, clean(state))
+    changes = data.get("changes")
+    more = (
+        f" ({changes} changes in the last hour)"
+        if isinstance(changes, int) and not isinstance(changes, bool) and changes > 1
+        else ""
+    )
+    return [f"{old_text} changed its name to {now_label}{more}."]
+
+
 def _by_device(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     group = clean(event.get("group_id"))
     lines = [clean(data["reason"])] if data.get("reason") else []
@@ -308,14 +348,17 @@ _AFTER_ALL = {
 
 
 def _unanswered(event: Mapping[str, Any], kind: object, data: Mapping[str, Any]) -> list[str]:
+    by_data = {
+        "auto_connection_end_failed": _still_held,
+        "changes_unseen": _unseen,
+        "member_renamed": _renamed,
+    }
     if kind == "send_failed" and data.get("sent") is False:
         return ["This message was never sent: nobody has it."]
     if kind == "commit_failed" and data.get("outcome") == "unknown":
         return _failed_change(data)
-    if kind == "auto_connection_end_failed":
-        return _still_held(data)
-    if kind == "changes_unseen":
-        return _unseen(data)
+    if handler := by_data.get(str(kind)):
+        return handler(data)
     if kind in _WAITS:
         return _waiting(event, kind, data)
     return _AFTER_ALL.get(str(kind), [])

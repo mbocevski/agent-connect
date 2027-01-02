@@ -5322,3 +5322,96 @@ def test_a_member_that_isnt_listed_has_the_rule_that_connected_it(fake: Fake) ->
     fake.routes[f"GET /v0/groups/{GID}"] = group_info(members=1)
     out = fake.run("trust", "revoke", GID, input="n\n").output
     assert "(no name; not verified, let in by a rule: pinned)" in out
+
+
+def test_renamed_verified_and_old_verified_views_in_cli(fake: Fake) -> None:
+    """`groups show`, `verify`, `events`, `approvals` and `trust connections`
+    show `verified (as "...")`, `verified (no name recorded)` and `was "..."`."""
+    short = _short_for(BOB)
+    info = group_info(verified=True)
+    info["members"][1] |= {
+        "display_name": "Marko's deploy bot",
+        "name_when_verified": "Priya's reviewer",
+        "previous_display_name": "Intermediate",
+        "state": 'verified (as "Priya\'s reviewer")',
+    }
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    shown = fake.run("groups", "show", GID).stdout
+    assert f'"Marko\'s deploy bot" [{short}] (verified (as "Priya\'s reviewer"))' in shown
+    assert '    was          "Intermediate"\n' in shown
+
+    sas_routes(fake, run_view())
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    ver_out = fake.run("verify", GID, input="y\ny\n").output
+    assert (
+        f'Comparing short codes with "Marko\'s deploy bot" [{short}] '
+        '(verified (as "Priya\'s reviewer"))' in " ".join(ver_out.split())
+    )
+
+    conn = {
+        **CONNECTION,
+        "group_id": GID,
+        "identity": BOB,
+        "fingerprint": _fp_for(BOB),
+        "display_name": "Marko's deploy bot",
+        "state": "verified",
+        "name_when_verified": "Priya's reviewer",
+    }
+    fake.routes["GET /v0/trust/connections"] = {"connections": [conn]}
+    assert '(verified (as "Priya\'s reviewer"))' in fake.run("trust", "connections").stdout
+    assert '(verified (as "Priya\'s reviewer"))' in " ".join(
+        fake.run("trust", "revoke", GID, input="n\n").output.split()
+    )
+
+    # Even an 80-char `name_when_verified` wraps cleanly within 100 columns.
+    long_was = "w" * 80
+    info["members"][1] |= {"display_name": "m" * 80, "name_when_verified": long_was}
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    for line in fake.run("groups", "show", GID).stdout.splitlines():
+        assert columns(line) <= 100, line
+
+    fake.routes["GET /v0/events?after=0"] = {
+        "events": [
+            {
+                "seq": 1,
+                "group_id": GID,
+                "type": "member_renamed",
+                "at": 1_735_689_600,
+                "event_id": "e1",
+                "data": {
+                    "identity": BOB,
+                    "short_id": short,
+                    "from": "Priya's reviewer",
+                    "to": "Marko's deploy bot",
+                    "verified": True,
+                    "name_when_verified": "Priya's reviewer",
+                    "changes": 5,
+                },
+            },
+            {
+                "seq": 2,
+                "group_id": GID,
+                "type": "member_renamed",
+                "at": 1_735_693_200,
+                "event_id": "e2",
+                "data": {
+                    "identity": "ac:v0:" + "A" * 43,
+                    "from": None,
+                    "to": None,
+                    "verified": True,
+                    "verified_name_recorded": False,
+                    "changes": 1,
+                },
+            },
+        ],
+        "gap": False,
+        "oldest_available": 1,
+    }
+    fake.routes["GET /v0/events?after=2"] = {"events": [], "gap": False, "oldest_available": 1}
+    ev_out = fake.run("events").stdout
+    assert (
+        f'"Priya\'s reviewer" changed its name to "Marko\'s deploy bot" [{short}] '
+        '(verified (as "Priya\'s reviewer")) (5 changes in the last hour).' in ev_out
+    )
+    real_short = cli.identity_short_id("ac:v0:" + "A" * 43)
+    assert f"no name changed its name to [{real_short}] (no name; verified)." in ev_out

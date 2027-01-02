@@ -539,7 +539,7 @@ const COLUMNS: [(&str, &[&str], &[&str]); 2] = [
 ];
 
 /// The keys of a group that a return leaves alone.
-const KEYS_KEPT: [&str; 36] = [
+const KEYS_KEPT: [&str; 37] = [
     // A connection may go on after another return.
     "ended-by-word",
     // Looked at anew once the group is confirmed.
@@ -567,6 +567,7 @@ const KEYS_KEPT: [&str; 36] = [
     "loop_notice",
     "loop_paused",
     "members_untold",
+    "name",
     "notice/admissions",
     "on-the-way",
     "owner-in-browser",

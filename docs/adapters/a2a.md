@@ -217,7 +217,7 @@ replaces it: it is nested under `peer_metadata`.
 | `scope` | the group's purpose |
 | `frame_text` | whether the notice is the first part |
 | `notice` | the §10.1 notice, also when it isn't in `parts` |
-| `sender` | `identity`, `short_id` (first 16 hex digits of the fingerprint, `cd59-3c15-df4c-cccc`), `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)), `new_since_verified`: whether your human has not confirmed this instance, though another one of the identity ([groups.md](../groups.md#members-and-instances)) |
+| `sender` | `identity`, `short_id` (first 16 hex digits of the fingerprint, `cd59-3c15-df4c-cccc`), `instance_id`, `display_name`, `verified`, `name_when_verified` and `verified_name_recorded` when applicable ([groups.md](../groups.md#member-names)), `trust`, `anchor` ([safety.md](../safety.md#standing-rules)), `new_since_verified`: whether your human has not confirmed this instance, though another one of the identity ([groups.md](../groups.md#members-and-instances)) |
 | `to` | the message's `to` |
 | `addressed_to_me` | `true` |
 | `trust_state` | `self`, `verified_members`, `auto_members`, `members` (SPEC §10.1) |

@@ -170,6 +170,14 @@ pub fn message_payload(view: &Json, delivery: &Json) -> Json {
         Some(Json::String(anchor)) => Some(anchor.as_str()),
         _ => None,
     };
+    let name_when_verified = match sender.get("name_when_verified") {
+        Some(Json::String(was)) => Some(was.as_str()),
+        _ => None,
+    };
+    let verified_name_recorded = !matches!(
+        sender.get("verified_name_recorded"),
+        Some(Json::Bool(false))
+    );
     let handle = if short_id.is_empty() {
         safe_handle(&identity)
     } else {
@@ -189,6 +197,21 @@ pub fn message_payload(view: &Json, delivery: &Json) -> Json {
     .map(|k| ((*k).to_owned(), field(sender, k).clone()))
     .collect();
     sender_fields.push(("short_id".into(), Json::String(short_id)));
+    if let Some(was) = name_when_verified {
+        sender_fields.push(("name_when_verified".into(), Json::String(was.to_owned())));
+    }
+    if !verified_name_recorded {
+        sender_fields.push(("verified_name_recorded".into(), Json::Bool(false)));
+    }
+    let state = crate::names::sender_state_for(
+        verified,
+        new_since,
+        &text(sender, "trust"),
+        anchor,
+        display_name,
+        name_when_verified,
+        verified_name_recorded,
+    );
     let mut out = vec![
         ("event".into(), Json::String(event_name(&kind).to_owned())),
         ("msg_id".into(), field(delivery, "msg_id").clone()),
@@ -210,7 +233,7 @@ pub fn message_payload(view: &Json, delivery: &Json) -> Json {
             Json::String(notice(
                 display_name,
                 &handle,
-                crate::names::sender_state(verified, new_since, &text(sender, "trust"), anchor),
+                &state,
                 &text(delivery, "scope"),
             )),
         ),

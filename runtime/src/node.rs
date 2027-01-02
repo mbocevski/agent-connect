@@ -138,6 +138,7 @@ mod outbox;
 mod proposals;
 mod recover;
 mod refusals;
+mod renames;
 mod renewal;
 mod replay;
 mod resync_waits;

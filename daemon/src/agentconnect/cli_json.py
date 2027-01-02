@@ -72,6 +72,10 @@ GROUP_VIEW: dict[str, Any] = {
             "verified": "bool",
             "trust": "str",
             "anchor": Opt("str"),
+            "state": "str",
+            "name_when_verified?": "str",
+            "verified_name_recorded?": "bool",
+            "previous_display_name?": "str",
             "self": "bool",
             "instances": [
                 {
@@ -113,6 +117,8 @@ HELD: dict[str, Any] = {
     "anchor?": Opt("str"),
     "new_since_verified?": Opt("bool"),
     "device_gone?": "bool",
+    "name_when_verified?": "str",
+    "verified_name_recorded?": "bool",
 }
 # The runtime's listing (`GET /v0/listing`, `listing status`).
 LISTING: dict[str, Any] = {
@@ -279,6 +285,8 @@ AUTOMATIC = {
     "approved_at": "int",
     "expires_at": Opt("int"),
     "state": "str",
+    "name_when_verified?": "str",
+    "verified_name_recorded?": "bool",
 }
 
 SCHEMAS: dict[str, Any] = {

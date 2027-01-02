@@ -564,10 +564,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
                     let others = r.instances.len() > 1;
                     return Ok(Candidate::own(r.identity, r.display_name, others));
                 }
-                let (trust, anchor) = self
-                    .stored(|tx| super::decide::trust_of(tx, group_id, &r.identity, r.verified))?;
-                let state = crate::names::sender_state(r.verified, None, &trust, anchor.as_deref());
-                Ok(Candidate::new(r.identity, r.display_name, state))
+                let (trust, anchor, nv) = self.stored(|tx| {
+                    let (trust, anchor) =
+                        super::decide::trust_of(tx, group_id, &r.identity, r.verified)?;
+                    let nv = store::names::view(
+                        tx,
+                        group_id,
+                        &r.identity,
+                        &self.me,
+                        r.display_name.as_deref(),
+                        r.verified,
+                    )?;
+                    Ok((trust, anchor, nv))
+                })?;
+                let state = crate::names::sender_state_for(
+                    r.verified,
+                    None,
+                    &trust,
+                    anchor.as_deref(),
+                    r.display_name.as_deref(),
+                    nv.name_when_verified.as_deref(),
+                    nv.verified_name_recorded,
+                );
+                Ok(Candidate::new(r.identity, r.display_name, &state))
             })
             .collect()
     }

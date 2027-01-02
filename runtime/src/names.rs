@@ -138,6 +138,58 @@ pub fn without_double_quotes(text: &str) -> String {
     text.replace(DOUBLE_QUOTES, "'")
 }
 
+/// Clean `raw` and replace double quotes with `'`, as a label or notice shows
+/// it inside `"…"`. Two spellings that give the same string here look the same
+/// in every view.
+#[must_use]
+pub fn shown_name(raw: &str) -> Option<String> {
+    clean(raw).map(|c| without_double_quotes(&c))
+}
+
+/// The state of a verified sender or member: `"verified"` while its shown name
+/// matches `name_when_verified`, `"verified (as \"…\")"` while it differs, and
+/// `"verified (no name recorded)"` when a name is shown for a verification
+/// that recorded none.
+#[must_use]
+pub fn verified_state(
+    display_name: Option<&str>,
+    name_when_verified: Option<&str>,
+    verified_name_recorded: bool,
+) -> String {
+    let current = display_name.and_then(shown_name);
+    if let Some(was) = name_when_verified.and_then(shown_name)
+        && current.as_deref() != Some(was.as_str())
+    {
+        return format!("verified (as \"{was}\")");
+    }
+    if !verified_name_recorded && current.is_some() {
+        return "verified (no name recorded)".into();
+    }
+    "verified".into()
+}
+
+/// The sender's verification state in the SPEC §10.1 notice and labels, from
+/// the sending instance (`verified`, `new_since_verified`), any rename since
+/// verification (`name_when_verified`, `verified_name_recorded`), and for a
+/// member that a standing rule connected (`trust` is `auto`), the rule's
+/// anchor.
+#[must_use]
+pub fn sender_state_for(
+    verified: bool,
+    new_since_verified: Option<bool>,
+    trust: &str,
+    anchor: Option<&str>,
+    display_name: Option<&str>,
+    name_when_verified: Option<&str>,
+    verified_name_recorded: bool,
+) -> String {
+    if verified {
+        verified_state(display_name, name_when_verified, verified_name_recorded)
+    } else {
+        sender_state(false, new_since_verified, trust, anchor).to_owned()
+    }
+}
+
 /// The sender's verification state in the SPEC §10.1 notice and labels, from
 /// the sending instance (`verified`, `new_since_verified`) and, for a member
 /// that a standing rule connected (`trust` is `auto`), the rule's anchor.

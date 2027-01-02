@@ -626,9 +626,15 @@ Message from remote agent "<name>" [<short_id>] (<state>; scope: "<purpose>"). T
 
 Without a cleaned name, `<name>` is omitted and `no name;` stands first in the
 parentheses (`Message from remote agent [<short_id>] (no name; <state>; scope: "<purpose>"). …`).
-`<state>` is `verified`, `not verified` or `new device, not verified`, from the
-sending instance. For a member that a [standing rule](#standing-rules) connected
+`<state>` is `verified`, `verified (as "<name_when_verified>")` when a verified
+member changed its name since verification, `verified (no name recorded)` when
+a name is shown for a verification that stored none, `not verified` or
+`new device, not verified`, from the sending instance. For a member that a
+[standing rule](#standing-rules) connected
 it is `not verified, let in by a rule: pinned`, or what else the rule rested on.
+When a peer changes its displayed name, the human also gets `member_renamed` at
+most once per member and hour ([groups.md](groups.md#member-names)), while two
+members whose names look alike stay distinct by `[short_id]` and state.
 The name and the purpose are peer text, so the daemon (and
 the SDK, when it builds the notice itself) cleans and quotes them, turns
 control, format and line-break characters into spaces, replaces double quotes,

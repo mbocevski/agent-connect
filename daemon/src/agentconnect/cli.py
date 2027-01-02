@@ -1498,6 +1498,8 @@ def groups_show(
             detail = f"{m['role']}  {len(m['instances'])} instance(s)"
             for line in _member_lines("  ", _member_label(m), detail):
                 typer.echo(line)
+            if (prev := m.get("previous_display_name")) and prev != m.get("name_when_verified"):
+                typer.echo(_wrapped(f"    was          {_quote_name(prev)}", _quote_name(prev)))
             typer.echo(f"    fingerprint  {m['fingerprint']}")
             typer.echo(f"    identity     {m['identity']}")
             for i in m["instances"]:
@@ -1638,7 +1640,11 @@ def _held_sender(m: Mapping[str, Any]) -> tuple[str, bool]:
     it is gone from the group, both as the daemon says: only it can tell that
     device from another with the same instance id. Without its word the sender
     isn't verified."""
-    known = {k: m.get(k) for k in ("short_id", "display_name")}
+    known = {
+        k: m.get(k)
+        for k in ("short_id", "display_name", "name_when_verified", "verified_name_recorded")
+        if k in ("short_id", "display_name") or k in m
+    }
     member = _unlisted(str(m.get("sender") or "")) | known
     if m.get("direction") == "out":
         return _label_as(member, "you"), False
@@ -2022,11 +2028,16 @@ def _peer_name(member: Mapping[str, Any]) -> str:
 def _member_state(member: Mapping[str, Any]) -> str:
     if member.get("self"):
         return "you"
+    raw_name = member.get("display_name")
+    raw_was = member.get("name_when_verified")
     return sender_state(
         bool(member.get("verified")),
         member.get("new_since_verified"),
         str(member.get("trust") or "unverified"),
         member.get("anchor"),
+        display_name=raw_name if isinstance(raw_name, str) else None,
+        name_when_verified=raw_was if isinstance(raw_was, str) else None,
+        verified_name_recorded=member.get("verified_name_recorded") is not False,
     )
 
 
@@ -2085,7 +2096,16 @@ def _member_lines(lead: str, label: str, *details: str) -> list[str]:
         lines, lead = [lead.rstrip()], f"{indent}  "
     name, quote, rest = label.partition('" [')
     if quote and not _fits(lead + label):
-        lines += [f'{lead}{name}"', f"{lead}  [{rest}"]
+        lines.append(f'{lead}{name}"')
+        tail = f"{lead}  [{rest}"
+        head_part, as_sep, as_rest = rest.partition(" (as ")
+        if as_sep and not _fits(tail):
+            lines += [f"{lead}  [{head_part})", f"{lead}    (as {as_rest[:-1]}"]
+        else:
+            lines.append(tail)
+    elif not quote and not _fits(lead + label) and " (as " in label:
+        head_part, _, as_rest = label.partition(" (as ")
+        lines += [f"{lead}{head_part})", f"{lead}  (as {as_rest[:-1]}"]
     else:
         lines.append(lead + label)
     below = f"{indent}  " + "  ".join(details)
@@ -2304,12 +2324,10 @@ def _aborted(
     if view["warning"]:
         _say(f"WARNING: {clean(view['warning_text'])}", as_json=as_json)
         if view.get("committer"):
-            names = {m["identity"]: m["display_name"] for m in info["members"]}
-            raw_name = names.get(view["committer"])
-            who = (
-                _quote_name(raw_name) if raw_name and clean(raw_name) else clean(view["committer"])
-            )
-            _say(f"The commit that ended it came from {who}.", as_json=as_json)
+            by_id = {str(m["identity"]): m for m in info["members"]}
+            committer = str(view["committer"])
+            who = _label_as(by_id.get(committer) or _unlisted(committer), None)
+            _say(_wrapped(f"The commit that ended it came from {who}.", who), as_json=as_json)
     if view["stopped"]:
         _say(clean(view["stop_text"]), as_json=as_json)
         _offer_mismatch(api, gid, info, view["run"], as_json)
@@ -3344,7 +3362,8 @@ def events(
     """Print daemon events (one JSON object per line with --json). Uses the
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
-    events about who holds a role in a group, about a removal that failed,
+    events about who holds a role in a group, about a member that changed its
+    name, about a removal that failed,
     about a revoked connection that is still held, about messages an MCP
     session left, about clocks that differ, about a request from a device that
     claims to be you and about devices that aren't verified any more.
@@ -4303,8 +4322,13 @@ def _connection_entry(
     known: Mapping[str, Any] = {"trust": "auto", "anchor": conn.get("anchor")}
     if member is not None:
         known = member
-    shown = ("display_name", "verified", "trust", "anchor")
-    return {"identity": identity, "fingerprint": fp} | {k: known.get(k) for k in shown}
+    always = ("display_name", "verified", "trust", "anchor")
+    optional = ("name_when_verified", "verified_name_recorded")
+    return (
+        {"identity": identity, "fingerprint": fp}
+        | {k: known.get(k) for k in always}
+        | {k: known[k] for k in optional if k in known}
+    )
 
 
 def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:

@@ -163,18 +163,26 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
                     mailbox.clone().unwrap_or_default()
                 },
             };
-            let known = super::deliveries::known_sender(tx, group, &from)?;
+            let known = super::deliveries::known_sender(tx, group, &from, &me)?;
             let verified = known.as_ref().is_some_and(|m| m.verified);
             let new = known.as_ref().map_or(Some(false), |m| m.new_since_verified);
-            let name = match known {
-                Some(known) => known.display_name,
-                None => match delivery
-                    .as_ref()
-                    .and_then(|d| d.get("sender")?.get("display_name"))
-                {
-                    Some(Json::String(name)) => Some(name.clone()),
-                    _ => None,
-                },
+            let (name, name_when_verified, verified_name_recorded) = match known {
+                Some(known) => (
+                    known.display_name,
+                    known.name_when_verified,
+                    known.verified_name_recorded,
+                ),
+                None => (
+                    match delivery
+                        .as_ref()
+                        .and_then(|d| d.get("sender")?.get("display_name"))
+                    {
+                        Some(Json::String(name)) => Some(name.clone()),
+                        _ => None,
+                    },
+                    None,
+                    true,
+                ),
             };
             let gone = held::is_gone(id)
                 || (active
@@ -184,7 +192,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
             let (trust, anchor) = super::decide::trust_of(tx, group, identity, verified)?;
             let name = name.as_deref().and_then(crate::names::clean);
             let short_id = crate::names::identity_short_id(identity).unwrap_or_default();
-            Ok([
+            let mut out: Vec<(String, Json)> = [
                 ("display_name", name.map_or(Json::Null, Json::String)),
                 ("short_id", Json::String(short_id)),
                 ("self", Json::Bool(identity == me)),
@@ -195,7 +203,16 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
                 ("device_gone", Json::Bool(gone)),
             ]
             .map(|(key, value)| (key.to_owned(), value))
-            .into())
+            .into();
+            if !gone {
+                if let Some(was) = name_when_verified {
+                    out.push(("name_when_verified".into(), Json::String(was)));
+                }
+                if !verified_name_recorded {
+                    out.push(("verified_name_recorded".into(), Json::Bool(false)));
+                }
+            }
+            Ok(out)
         })
     }
 }

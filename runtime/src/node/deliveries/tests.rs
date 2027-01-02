@@ -1807,3 +1807,35 @@ async fn a_late_older_card_is_delivered_and_not_kept() {
     assert_eq!(a.msg_ids(), ["new", "old", "newest"]);
     assert_eq!(kept(), (vec![], text("Name")));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn framed_deliveries_include_renamed_and_unrecorded_verified_fields() {
+    let (_dir, node, group, _timer) = opened();
+    member(&node, &group, false);
+    let sender = crate::admissions::Instance {
+        identity: PEER.into(),
+        instance_id: "00".into(),
+        mailbox_id: PEER.into(),
+    };
+    crate::node::test_support::let_in(&node, &group, &sender, true);
+    node.tx(|tx| {
+        crate::store::membership::set_display_name(tx, &group, PEER, "Priya")?;
+        crate::store::admissions::confirm(tx, &group, PEER, "00", 0)?;
+        crate::store::cards::received(tx, &group, &sender, "nc-1", "Marko", false)
+    })
+    .unwrap();
+    receive(&node, &group, "m-1", "a2a.message", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    let first = serde_json::Value::from(&a.seen()[0]);
+    assert_eq!(first["sender"]["name_when_verified"], "Priya");
+
+    node.tx(|tx| crate::store::kv::delete(tx, &format!("name/{group}/{PEER}")))
+        .unwrap();
+    receive(&node, &group, "m-2", "a2a.message", "{}");
+    crate::settle::Settle::wake_delivery(&*node);
+    settle().await;
+    let second = serde_json::Value::from(&a.seen()[1]);
+    assert_eq!(second["sender"]["verified_name_recorded"], false);
+}
