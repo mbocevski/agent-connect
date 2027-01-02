@@ -103,6 +103,9 @@ CONNECTIONS = httpx.Limits(max_connections=None, max_keepalive_connections=20, k
 # cancellation that comes just as the connection opens is swallowed under the
 # HTTP client, whose own reads have no limit, and the call would never end.
 CARD_TIMEOUT = 5.0
+# Starting daemon and agent together shouldn't log a card warning that clears a
+# moment later: unreachable probes in the first seconds stay in status only.
+STARTUP_QUIET_SECS = 2.0
 # How long the local agent has to answer a cancel, and how often one it
 # doesn't settle is sent while the agent is up.
 CANCEL_TIMEOUT = 10.0
@@ -253,6 +256,10 @@ class A2AAdapter:
         self._plain: Client | None = None
         self._card: AgentCard | None = None
         self._card_json: dict[str, Any] | None = None
+        self._card_unavailable: tuple[str, str] | None = None
+        self._card_load: asyncio.Task[bool] | None = None
+        self._quiet_until: float = 0.0
+        self._starting_card = False
         self._groups: dict[str, GroupView] = {}
         self._cards: dict[str, dict[str, AgentCard]] = {}
         self._peers: dict[str, set[str]] = {}
@@ -268,7 +275,7 @@ class A2AAdapter:
         # The groups whose last cancel was given up: the next ones are sent
         # once each, until the agent answers one.
         self._cancels_unsettled: set[str] = set()
-        self._running: set[asyncio.Task[None]] = set()
+        self._running: set[asyncio.Task[Any]] = set()
         self._open = OpenTasks()
         self.facade: Facade | None = None
         self.facade_token: str | None = None
@@ -352,6 +359,7 @@ class A2AAdapter:
             originates=True,
             agent_card=self._card_json,
             card_expected=self.options.local_agent_url is not None,
+            card_unavailable=None if self._card_json is not None else self._card_unavailable,
             # The facade alone answers nothing: it is triggered only by
             # replies to its own requests.
             answers=self.options.local_agent_url is not None,
@@ -394,6 +402,8 @@ class A2AAdapter:
                 self._open.drop(gid, identity, freed=event.type == "member_removed")
         if self.facade is not None:
             self._facade_event(gid, event)
+        if event.type in ("member_joined", "instance_joined"):
+            self._try_card_soon()
         if gid is not None and event.type == "joined":
             self._open.back(gid)  # before the card: messages don't wait for it
         if event.type == "joined" and self.options.local_agent_url is not None:
@@ -430,7 +440,12 @@ class A2AAdapter:
                 trust_env=False,
                 follow_redirects=False,
             )
-            await self._load_card()
+            self._quiet_until = asyncio.get_running_loop().time() + STARTUP_QUIET_SECS
+            self._starting_card = True
+            try:
+                await self._load_card()
+            finally:
+                self._starting_card = False
         on_socket = self.options.facade_socket is not None
         if (self.options.facade_port is not None or on_socket) and self.facade is None:
             self.facade_token = self._facade_token()
@@ -509,6 +524,7 @@ class A2AAdapter:
         if self._send is None:
             msg = "the adapter has not been started"
             raise RuntimeError(msg)
+        self._try_card_soon()
         if addressee is None:
             return await self._send(group_id, body, to=to, kind=kind, instance=instance)
         return await self._send(
@@ -899,7 +915,38 @@ class A2AAdapter:
 
     # -- the local agent's card ----------------------------------------------
 
+    def _try_card_soon(self) -> None:
+        """Start one card fetch in the background while no card is loaded."""
+        if self._card is not None or self._http is None or self.options.local_agent_url is None:
+            return
+        if self._card_load is not None and not self._card_load.done():
+            return
+        self._start_card_load(quiet=asyncio.get_running_loop().time() < self._quiet_until)
+
+    def _start_card_load(self, *, quiet: bool) -> asyncio.Task[bool]:
+        task = asyncio.get_running_loop().create_task(self._fetch_card(quiet=quiet))
+        self._card_load = task
+        self._running.add(task)
+
+        def _done(done: asyncio.Task[bool]) -> None:
+            self._running.discard(done)
+            self._card_load = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_done)
+        return task
+
     async def _load_card(self) -> bool:
+        if self._http is None or self.options.local_agent_url is None:
+            return False
+        task = self._card_load
+        if task is None or task.done():
+            quiet = self._starting_card or asyncio.get_running_loop().time() < self._quiet_until
+            task = self._start_card_load(quiet=quiet)
+        return await asyncio.shield(task)
+
+    async def _fetch_card(self, *, quiet: bool) -> bool:
         if self._http is None or self.options.local_agent_url is None:
             return False
         resolver = A2ACardResolver(self._http, self.options.local_agent_url)
@@ -910,7 +957,9 @@ class A2AAdapter:
             refused = _refusal(e)
             if refused is not None:
                 LOG.warning("a2a_receiver_refused", reason=str(refused))
-            LOG.warning("a2a_card_unavailable", error=type(e).__name__)
+            if not (quiet and refused is None and not _answered(e)):
+                LOG.warning("a2a_card_unavailable", error=type(e).__name__)
+            self._note_unavailable(_card_reason(e))
             return False
         pinned = (
             None if self.options.local_agent_socket is not None else self.options.local_agent_url
@@ -925,10 +974,14 @@ class A2AAdapter:
                 configured_endpoint=_origin(self.options.local_agent_url),
                 card_endpoint=_origin(elsewhere),
             )
+            self._note_unavailable(
+                "not_agent_card" if _endpoint(elsewhere) is None else "other_agent"
+            )
             return False
         status = cards.signature_status(card, self.options.card_keys)
         if status == "invalid":
             LOG.warning("a2a_local_card_invalid")
+            self._note_unavailable("not_agent_card")
             return False
         try:
             client = ClientFactory(ClientConfig(httpx_client=self._http, streaming=True)).create(
@@ -946,12 +999,27 @@ class A2AAdapter:
                 reason="no JSON-RPC interface",
                 configured_endpoint=_origin(self.options.local_agent_url),
             )
+            self._note_unavailable("not_agent_card")
             return False
         self._card = card
         self._card_json = convert.to_json(card)
+        self._card_unavailable = None
         self._client, self._plain = client, plain
         LOG.info("a2a_card_loaded", signature=status, skills=len(card.skills))
         _warn_card_refused(self._card_json)
+        self._notify_capabilities()
+        return True
+
+    def _note_unavailable(self, reason: str) -> None:
+        if self._card is not None or self.options.local_agent_url is None:
+            return
+        now = (_origin(self.options.local_agent_url), reason)
+        if self._card_unavailable != now:
+            self._card_unavailable = now
+            if not self._starting_card:
+                self._notify_capabilities()
+
+    def _notify_capabilities(self) -> None:
         if self._capabilities_changed is not None:
             try:
                 self._capabilities_changed()
@@ -959,7 +1027,6 @@ class A2AAdapter:
                 # The card is loaded either way: a host that couldn't take
                 # the news reads capabilities() when it next asks.
                 LOG.warning("capabilities_notify_failed", adapter=self.name)
-        return True
 
     def _forget(self, group_id: str, *, left: bool) -> None:
         for table in (self._groups, self._cards, self._peers):
@@ -982,16 +1049,61 @@ def _refusal(e: BaseException) -> PeerMismatchError | None:
     return None
 
 
+def _card_reason(e: BaseException) -> str:
+    """Why fetching the local agent's card failed, as ``GET /v0/status`` names it."""
+    cause = e if isinstance(e, httpx.HTTPError) else e.__cause__
+    if isinstance(e, TimeoutError) or isinstance(cause, httpx.TimeoutException):
+        return "timed_out"
+    if _refusal(e) is not None or isinstance(cause, httpx.TransportError):
+        return "refused"
+    if isinstance(cause, httpx.HTTPStatusError):
+        status = cause.response.status_code
+        return (
+            "timed_out"
+            if status in {408, 504}
+            else "refused"
+            if status in {401, 403}
+            else "not_agent_card"
+        )
+    return "not_agent_card"
+
+
+_SCHEME_RE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789+-.")
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
+_IPV6_CHARS = frozenset("0123456789abcdef:.")
+
+
 def _endpoint(url: str) -> tuple[str, str, int | None] | None:
     """Scheme, host and port of ``url``; ``None`` when it can't be parsed
-    (a port out of range or not a number, an IPv6 host without brackets)."""
+    (a port out of range or not a number, an IPv6 host without brackets, or
+    an unencoded ``@`` outside the authority)."""
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
         return None
-    default = {"http": 80, "https": 443}.get(parts.scheme)
-    return parts.scheme, (parts.hostname or "").lower(), port or default
+    if port == 0 or any(
+        "@" in s or "\uff20" in s or "\ufe6b" in s
+        for s in (parts.path, parts.query, parts.fragment)
+    ):
+        return None
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if (
+        not scheme
+        or not scheme[0].isascii()
+        or not scheme[0].isalpha()
+        or not set(scheme) <= _SCHEME_RE_CHARS
+        or not host
+    ):
+        return None
+    if ":" in host:
+        if not set(host) <= _IPV6_CHARS:
+            return None
+    elif not set(host) <= _HOST_CHARS:
+        return None
+    default = {"http": 80, "https": 443}.get(scheme)
+    return scheme, host, port or default
 
 
 def _read_token(file: Path) -> str | None:
@@ -1010,10 +1122,11 @@ def _origin(url: str) -> str:
     """``scheme://host:port`` of ``url``: what is compared, and safe to log
     (no path, query or credentials)."""
     endpoint = _endpoint(url)
-    if endpoint is None:
+    if endpoint is None or endpoint[2] is None:
         return "(unparsable)"
     scheme, host, port = endpoint
-    return f"{scheme}://{host}:{port}"
+    shown_host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{shown_host}:{port}"
 
 
 def _other_endpoint(card: AgentCard, configured: str | None) -> str | None:

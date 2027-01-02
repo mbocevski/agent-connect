@@ -1,0 +1,24 @@
+{
+"about": "Sanitized configured endpoints (scheme://host:port only, stripping credentials, paths, queries and fragments) and plain-words status warnings when an expected own Agent Card hasn't loaded (runtime::capabilities::shown_endpoint, CardUnavailable, daemon a2a_adapter._origin).",
+"cases": [
+{"name":"dead_loopback","url":"http://127.0.0.1:9999/","reason":"refused","endpoint":"http://127.0.0.1:9999","warning":"your agent's card at http://127.0.0.1:9999 hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"no_trailing_slash","url":"http://127.0.0.1:9999","reason":"refused","endpoint":"http://127.0.0.1:9999","warning":"your agent's card at http://127.0.0.1:9999 hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"default_http_port","url":"http://localhost/agent","reason":"timed_out","endpoint":"http://localhost:80","warning":"your agent's card at http://localhost:80 hasn't loaded (timed out); check that the agent answers or check a2a.local_agent_url"},
+{"name":"default_https_port","url":"https://LocalHost/agent?x=1#f","reason":"not_agent_card","endpoint":"https://localhost:443","warning":"your agent's card at https://localhost:443 hasn't loaded (not an Agent Card); check what listens at a2a.local_agent_url"},
+{"name":"ipv6_loopback","url":"http://[::1]:8080/","reason":"other_agent","endpoint":"http://[::1]:8080","warning":"your agent's card at http://[::1]:8080 hasn't loaded (another agent than configured); match its card's URL with a2a.local_agent_url"},
+{"name":"credentials_and_query","url":"http://alice:placeholder@127.0.0.1:9999/private?k=v#frag","reason":"refused","endpoint":"http://127.0.0.1:9999","warning":"your agent's card at http://127.0.0.1:9999 hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"encoded_at_in_userinfo","url":"https://op:p%40ss%2Fword@127.0.0.1:8443/card","reason":"timed_out","endpoint":"https://127.0.0.1:8443","warning":"your agent's card at https://127.0.0.1:8443 hasn't loaded (timed out); check that the agent answers or check a2a.local_agent_url"},
+{"name":"unencoded_slash_before_at","url":"http://user:80/rest@127.0.0.1:9999/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"bad_scheme","url":"1http://127.0.0.1:9999/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"percent_in_host","url":"http://127.0.0.1%40evil:9999/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"unclosed_ipv6","url":"http://[::1:8080/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"invalid_ipv6","url":"http://[zz::1]:8080/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"ipv6_trailing_junk","url":"http://[::1]extra/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"bad_hostname","url":"http://bad_host:8080/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"non_digit_port","url":"http://127.0.0.1:abc/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"port_zero","url":"http://127.0.0.1:0/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"port_overflow","url":"http://127.0.0.1:99999/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"unknown_scheme_no_port","url":"ws://127.0.0.1/","reason":"refused","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (refused); start the agent or check a2a.local_agent_url"},
+{"name":"not_a_url","url":"not-a-url","reason":"not_agent_card","endpoint":"(unparsable)","warning":"your agent's card at (unparsable) hasn't loaded (not an Agent Card); check what listens at a2a.local_agent_url"}
+]
+}

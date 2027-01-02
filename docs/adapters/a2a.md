@@ -83,6 +83,25 @@ reads the card (`a2a_card_over_limit` with the limit, the value and the
 maximum, or `a2a_card_malformed`) and in `agentconnect status`. Change the
 card in your agent, then restart the daemon: it reads the card once.
 
+### If the others don't see your agent
+
+Run `agentconnect status --human`:
+
+- While `local_agent_url` is set and no card has loaded yet, `status --human`
+  (`own_card_unavailable` on `GET /v0/status` with the human token) warns with
+  the configured `scheme://host:port`, the reason (`refused`, `timed out`, `not
+  an Agent Card` or `another agent than configured`) and what to do. Your agent
+  doesn't receive this field.
+- Starting the daemon and your agent together logs no warning while the agent
+  comes up; `status --human` shows it until the card loads.
+- Without polling, the adapter tries the card again, one try at a time and
+  without delaying the operation, when another member or device joins a group or
+  when your client sends through the facade, as well as when you join or a
+  message triggers your agent. Once the card loads, the warning goes away and
+  the card goes to the groups that don't have it yet.
+- If the card loaded and couldn't be sent because it is over a limit or
+  malformed, `agentconnect status` shows `own_card_refused` ([above](#your-agents-card)).
+
 ### On a Unix socket
 
 On a loopback port, another local user who listens there while the agent is

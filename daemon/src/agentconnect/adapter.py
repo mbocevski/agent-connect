@@ -429,6 +429,10 @@ class Capabilities:
     # Whether it is set up to have an Agent Card, loaded or not. While it isn't
     # loaded (the local agent is down), no name card stands in for it.
     card_expected: bool = False
+    # (endpoint, reason) while card_expected and agent_card is None, once a
+    # try failed: endpoint is scheme://host:port, reason is refused,
+    # timed_out, not_agent_card or other_agent.
+    card_unavailable: tuple[str, str] | None = None
     # Whether an agent behind it answers the messages that trigger it. Of a
     # group's adapters, one is triggered by a message (the one that sent what
     # it replies to, else the first that answers); the others get it as

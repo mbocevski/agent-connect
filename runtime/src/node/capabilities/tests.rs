@@ -74,6 +74,7 @@ fn capabilities(accepts: &[&str], card: Option<Json>) -> Capabilities {
         accepts: accepts.iter().map(|w| (*w).to_owned()).collect(),
         agent_card: card,
         card_expected: false,
+        card_unavailable: None,
         answers: true,
     }
 }

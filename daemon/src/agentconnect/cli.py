@@ -254,7 +254,8 @@ def status(
         typer.Option(
             "--human",
             help="Your own view, with the human token: counts what the agent isn't shown, "
-            "and warns when this computer's clock and the relay's differ.",
+            "and warns when this computer's clock and the relay's differ or a local "
+            "agent's card hasn't loaded.",
         ),
     ] = False,
     config: ConfigOpt = None,
@@ -299,13 +300,14 @@ def status(
         for name in info["relay"].get("missing_features", []):
             if (lacks := _RELAY_LACKS.get(name)) is not None:
                 typer.echo(f"warning      {lacks}")
-        warning = (info.get("offline") or {}).get("warning")
-        if warning:
-            typer.echo(f"warning      {warning}")
-        if clock := info.get("clock_warning"):
-            typer.echo(f"warning      {clock}")
-        if card := info.get("own_card_refused"):
-            typer.echo(f"warning      {card['warning']}")
+        for line in (
+            (info.get("offline") or {}).get("warning"),
+            info.get("clock_warning"),
+            (info.get("own_card_refused") or {}).get("warning"),
+            (info.get("own_card_unavailable") or {}).get("warning"),
+        ):
+            if line:
+                typer.echo(f"warning      {line}")
         if unread := info.get("mcp_queue_unread"):
             typer.echo(f"mcp queue    {_unread_queue(unread)}")
         for db in info.get("databases_unusable", []):

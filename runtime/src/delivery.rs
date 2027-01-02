@@ -277,6 +277,9 @@ pub struct Capabilities {
     /// Whether it is set up to have an Agent Card, loaded or not: a name card
     /// never stands in for one whose agent can't be reached now.
     pub card_expected: bool,
+    /// Why an expected Agent Card hasn't loaded yet, with its sanitized
+    /// configured endpoint (`scheme://host:port` only).
+    pub card_unavailable: Option<crate::capabilities::CardUnavailable>,
     /// Whether an agent behind it answers the messages that trigger it: of
     /// a group's adapters, a triggering message goes to the one that sent
     /// what it replies to, else the first that answers.
@@ -290,6 +293,7 @@ impl Default for Capabilities {
             accepts: vec!["text".into(), "data".into()],
             agent_card: None,
             card_expected: false,
+            card_unavailable: None,
             answers: true,
         }
     }

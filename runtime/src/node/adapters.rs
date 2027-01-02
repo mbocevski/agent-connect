@@ -88,6 +88,14 @@ pub(super) struct Adapters<M: Timer> {
     pub(super) sse: [bool; 2],
 }
 
+/// Why an expected own Agent Card is missing on [`Adapters::own_card_unavailable`].
+pub(super) enum CardMissing {
+    /// Reported endpoint and reason.
+    Known(crate::capabilities::CardUnavailable),
+    /// Expected, with no endpoint or reason reported yet.
+    Awaited,
+}
+
 impl<M: Timer + 'static> Adapters<M> {
     fn registered(&self) -> Vec<Registered<'_>> {
         self.entries
@@ -207,6 +215,22 @@ impl<M: Timer + 'static> Adapters<M> {
                 let card = lock(&e.capabilities).agent_card.clone()?;
                 crate::capabilities::card_refusal(&card)
             })
+    }
+
+    /// The first registered adapter that is set up to have an Agent Card and
+    /// has none loaded, with its reported endpoint and reason if any.
+    pub(super) fn own_card_unavailable(&self) -> Option<CardMissing> {
+        self.entries.iter().find_map(|e| {
+            let caps = lock(&e.capabilities);
+            if !(caps.card_expected && caps.agent_card.is_none()) {
+                return None;
+            }
+            Some(
+                caps.card_unavailable
+                    .clone()
+                    .map_or(CardMissing::Awaited, CardMissing::Known),
+            )
+        })
     }
 }
 

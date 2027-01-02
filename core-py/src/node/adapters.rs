@@ -579,6 +579,23 @@ fn notified(r: &Reported) -> Outcome {
     }
 }
 
+fn parse_card_unavailable(
+    fields: Vec<(String, Json)>,
+) -> Option<agentconnect_runtime::capabilities::CardUnavailable> {
+    use agentconnect_runtime::capabilities::{CardUnavailable, CardUnavailableReason};
+
+    let mut endpoint = None;
+    let mut reason = None;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("endpoint", Json::String(s)) => endpoint = Some(s),
+            ("reason", Json::String(r)) => reason = Some(CardUnavailableReason::from_code(&r)?),
+            _ => return None,
+        }
+    }
+    Some(CardUnavailable::new(&endpoint?, reason?))
+}
+
 /// The capabilities the host's face of an adapter gave as JSON text, as
 /// the node reads them; Python's defaults for what it leaves out.
 pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
@@ -600,8 +617,14 @@ pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
             ("agent_card", Json::Null) => caps.agent_card = None,
             ("agent_card", card @ Json::Object(_)) => caps.agent_card = Some(card),
             ("card_expected", Json::Bool(b)) => caps.card_expected = b,
+            ("card_unavailable", Json::Null) => caps.card_unavailable = None,
+            ("card_unavailable", Json::Object(obj)) => {
+                caps.card_unavailable = Some(parse_card_unavailable(obj)?);
+            }
             ("answers", Json::Bool(b)) => caps.answers = b,
-            ("accepts" | "agent_card" | "card_expected" | "answers", _) => return None,
+            ("accepts" | "agent_card" | "card_expected" | "card_unavailable" | "answers", _) => {
+                return None;
+            }
             _ => {}
         }
     }
@@ -1061,6 +1084,33 @@ mod tests {
                 .card_expected
         );
         assert_eq!(capabilities(r#"{"card_expected": 1}"#), None);
+        let unavail = capabilities(
+            r#"{"card_expected": true, "card_unavailable": {"endpoint": "http://u:p@127.0.0.1:9999/x", "reason": "refused"}}"#,
+        )
+        .unwrap()
+        .card_unavailable
+        .unwrap();
+        assert_eq!(unavail.endpoint(), "http://127.0.0.1:9999");
+        assert_eq!(unavail.reason.code(), "refused");
+        assert_eq!(
+            capabilities(r#"{"card_unavailable": null}"#)
+                .unwrap()
+                .card_unavailable,
+            None
+        );
+        assert_eq!(capabilities(r#"{"card_unavailable": 1}"#), None);
+        assert_eq!(
+            capabilities(
+                r#"{"card_unavailable": {"endpoint": "http://127.0.0.1:9", "reason": "nope"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            capabilities(
+                r#"{"card_unavailable": {"endpoint": "http://127.0.0.1:9", "reason": "refused", "extra": 1}}"#
+            ),
+            None
+        );
         assert_eq!(capabilities("[]"), None);
     }
 

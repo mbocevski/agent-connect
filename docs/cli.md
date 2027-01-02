@@ -421,7 +421,7 @@ agentconnect status [OPTIONS]
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--human` | flag | off | Your own view, with the human token: counts what the agent isn't shown, and warns when this computer's clock and the relay's differ. |
+| `--human` | flag | off | Your own view, with the human token: counts what the agent isn't shown, and warns when this computer's clock and the relay's differ or a local agent's card hasn't loaded. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 

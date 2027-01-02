@@ -328,6 +328,7 @@ impl crate::delivery::Adapter for Carded {
                 "skills": [{"id": "plan", "name": "Plan", "description": "Plans.", "tags": ["plan"]}],
             }))),
             card_expected: false,
+            card_unavailable: None,
             answers: true,
         }
     }
