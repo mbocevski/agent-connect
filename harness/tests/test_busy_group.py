@@ -9,7 +9,14 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import Node, advance_until, on_the_store, status
+from agentconnect_harness.cluster import (
+    Cluster,
+    Node,
+    advance_until,
+    names_sent,
+    on_the_store,
+    status,
+)
 from agentconnect_harness.proxy import Frame
 
 Advance = Callable[[float], Awaitable[None]]
@@ -72,12 +79,10 @@ def events(n: Node, gid: str, *kinds: str) -> list[dict[str, Any]]:
 
 
 async def test_a_removal_outlasts_more_commits_than_it_has_tries(
-    group: GroupFixture, advance: Advance
+    cluster: Cluster, group: GroupFixture, advance: Advance
 ) -> None:
     (a, gone, other), gid = await group(3)
-    await advance(5)
-    for n in (a, gone, other):
-        await n.idle()
+    await names_sent(cluster, gid)
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, COMMITS)
     await a.remove_member(gid, gone.me)
@@ -93,14 +98,12 @@ async def test_a_removal_outlasts_more_commits_than_it_has_tries(
 
 
 async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
-    group: GroupFixture, advance: Advance
+    cluster: Cluster, group: GroupFixture, advance: Advance
 ) -> None:
     """The ten minutes go on over a restart, and the human hears once. They are
     the last ones here, as after two outages: this jump would begin new ones."""
     (a, gone, other), gid = await group(3)
-    await advance(5)
-    for n in (a, gone, other):
-        await n.idle()
+    await names_sent(cluster, gid)
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, 2 * COMMITS)
     await a.remove_member(gid, gone.me)
@@ -122,14 +125,12 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
 
 @pytest.mark.parametrize("minutes", [9, 15])
 async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
-    group: GroupFixture, advance: Advance, minutes: int
+    cluster: Cluster, group: GroupFixture, advance: Advance, minutes: int
 ) -> None:
     """The removal loses an epoch, and then the node is off for most of the ten
     minutes or longer: that doesn't use up the time it has."""
     (a, gone, other), gid = await group(3)
-    await advance(5)
-    for n in (a, gone, other):
-        await n.idle()
+    await names_sent(cluster, gid)
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, COMMITS)
 
@@ -154,6 +155,7 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
 
 
 async def test_a_link_cut_after_each_lost_epoch_doesnt_keep_a_removal_going(
+    cluster: Cluster,
     group: GroupFixture,
     advance: Advance,
     partition: Callable[[Node], Awaitable[None]],
@@ -161,9 +163,7 @@ async def test_a_link_cut_after_each_lost_epoch_doesnt_keep_a_removal_going(
 ) -> None:
     """Each cut is long enough for new minutes, which begin three times only."""
     (a, gone, other), gid = await group(3)
-    await advance(5)
-    for n in (a, gone, other):
-        await n.idle()
+    await names_sent(cluster, gid)
     queue = OneByOne(a)
     await commit_often(a, other, gid, advance, 2 * COMMITS)
     before, cuts = a.epoch(gid), 0
