@@ -465,9 +465,13 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
             // it arrived.
             return Ok(());
         }
-        if delivery.get("addressed_to_me") == Some(&Json::Bool(true))
-            && HeldRoutes::group_active(self, &item.group_id)?
-        {
+        let mut addressed = delivery.get("addressed_to_me") == Some(&Json::Bool(true));
+        if addressed && item.kind == crate::capabilities::AGENT_CARD {
+            // An earlier version held a card as one that triggers this agent.
+            self.stored(|tx| inbox::not_addressed(tx, seq))?;
+            addressed = false;
+        }
+        if addressed && HeldRoutes::group_active(self, &item.group_id)? {
             // The delivery's hop, as the decision wrote it: a whole number.
             let mut hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
             // A person's resume came while it was held: it counts no more.

@@ -288,6 +288,102 @@ async fn an_own_card_over_the_rate_goes_a_minute_later() {
     }
 }
 
+/// At most `limit` messages a minute of each sender in the group.
+fn a_minute(node: &Native, group: &str, limit: i64) {
+    let set = serde_json::json!({"sender_per_minute": limit});
+    node.tx(|tx| crate::store::policy::set_safety_overrides(tx, group, set.as_object().unwrap()))
+        .unwrap();
+}
+
+/// What the agent says, and a person's or a moderator's word.
+fn spoken(group: &str) -> [crate::send::Message; 4] {
+    let person = |kind: &str, body: Json| crate::send::Message {
+        body,
+        kind: kind.into(),
+        origin: "human".into(),
+        ..says(group)
+    };
+    let floor = crate::send::Message {
+        body: crate::json_object! {"holder": "ac:v0:p1", "counter": Json::Number(1.into())},
+        kind: "control.floor".into(),
+        floor_grant: true,
+        ..says(group)
+    };
+    [
+        says(group),
+        person("a2a.task_cancel", crate::json_object! {"id": "t-1"}),
+        floor,
+        person("control.close", crate::json_object! {}),
+    ]
+}
+
+/// The rate has one place left and an own card is due: the message goes at the
+/// first try, whoever says it, and the card waits. The group's timer leaves that
+/// place free too, unless it is the only one.
+#[tokio::test(flavor = "current_thread")]
+async fn an_own_card_never_costs_a_message_the_last_place() {
+    use crate::node::send::Queued;
+
+    for (full, limit, which) in [false, true].into_iter().flat_map(|full| {
+        [1_i64, 3]
+            .into_iter()
+            .flat_map(move |limit| (0..4).map(move |which| (full, limit, which)))
+    }) {
+        let a2a = Fake {
+            name: "a2a",
+            capabilities: capabilities(&["text"], full.then(|| card("Planner"))),
+        };
+        let (_dir, node, group) = started(vec![a2a], true);
+        members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+        let send = |m: &crate::send::Message| {
+            let sent = node.transact(None, |t| t.queue_message(m)).unwrap();
+            if let Queued::Refused(e) = sent {
+                panic!("{} {full} {limit}: {}", m.kind, e.message);
+            }
+        };
+        node.tx(|tx| crate::store::kv::delete(tx, &crate::capabilities::name_due_key(&group)))
+            .unwrap();
+        a_minute(&node, &group, limit);
+        for _ in 1..limit {
+            send(&says(&group));
+        }
+        let before = queued(&node).len();
+        set_due(&node, &group, "0");
+        if limit > 1 {
+            let later = node.now_secs() + 60;
+            assert_eq!(step(&node, &group), Some(later), "the timer's waits");
+            set_due(&node, &group, "0");
+        }
+        let messages = spoken(&group);
+        send(&messages[which]);
+        assert_eq!(cards_after(&node, before), []);
+        assert_eq!(due(&node, &group).as_deref(), Some("0"));
+
+        // There is room again: it goes, ahead of a message, not of a control.
+        a_minute(&node, &group, limit + 3);
+        send(&messages[3]);
+        assert_eq!(cards_after(&node, before), []);
+        send(&messages[1]);
+        assert_eq!(cards_after(&node, before).len(), 1);
+        assert_eq!(due(&node, &group), None);
+        node.stop().await;
+    }
+}
+
+/// With a rate of one a minute the timer's card takes the only place there is:
+/// it would never go out otherwise.
+#[tokio::test(flavor = "current_thread")]
+async fn an_own_card_takes_the_only_place_when_nothing_is_said() {
+    let (_dir, node, group) = started(Vec::new(), true);
+    members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+    a_minute(&node, &group, 1);
+    set_due(&node, &group, "0");
+    let before = queued(&node).len();
+    assert_eq!(step(&node, &group), None);
+    assert_eq!(cards_after(&node, before).len(), 1);
+    node.stop().await;
+}
+
 /// A younger replica notes a join, and says its name ahead of its first
 /// message unless another replica's card came.
 #[tokio::test(flavor = "current_thread")]
@@ -1437,31 +1533,47 @@ async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
     node.stop().await;
 }
 
-/// A name card is no turn: queued, sealed, refused and sealed again with a
-/// resume between, and taken by the relay behind a frame that isn't handled, it
-/// has hop 0 and leaves nothing for the loop guard (SPEC 10.3).
+/// A card of either kind is no turn, nor is what an instance says as it joins:
+/// queued, sealed, refused and sealed again with a resume between, and taken by
+/// the relay behind a frame that isn't handled, it has hop 0, names nothing and
+/// leaves nothing for the loop guard (SPEC 10.3).
 #[tokio::test]
-async fn a_name_card_is_no_turn_however_it_goes_out() {
+async fn no_own_card_is_a_turn_however_it_goes_out() {
+    use crate::capabilities::{AGENT_CARD, CAPABILITIES};
+    let accepts =
+        crate::json_object! {"adapters": Json::Array(vec![]), "accepts": Json::Array(vec![])};
+    for (kind, body) in [
+        (AGENT_CARD, crate::json_object! {"name": "Priya"}),
+        (AGENT_CARD, card("Planner")),
+        (CAPABILITIES, accepts),
+    ] {
+        goes_out_as_no_turn(kind, body).await;
+    }
+}
+
+async fn goes_out_as_no_turn(kind: &str, body: Json) {
     use crate::node::outbox::tests::{connected_to_peer, next, query, say, step, write};
     use crate::store::{kv, outbox};
 
     let (_dir, node, group, mut peer) = connected_to_peer().await;
     write(&node, "DELETE FROM hops");
-    node.stored(|tx| kv::set(tx, &format!("trigger_hop/{group}"), "3"))
-        .unwrap();
+    node.stored(|tx| {
+        kv::set(tx, &format!("trigger_msg/{group}"), "m-0")?;
+        kv::set(tx, &format!("trigger_hop/{group}"), "3")
+    })
+    .unwrap();
     let left = || {
         let sql = "SELECT msg_id FROM hops UNION ALL SELECT key FROM kv \
                    WHERE key LIKE 'loop_hop/%' OR key LIKE 'on-the-way/%'";
         let on_the_way = node
-            .stored(|tx| outbox::on_the_way(tx, &group, node.handled()))
+            .stored(|tx| outbox::on_the_way(tx, &group, node.handled(&group)))
             .unwrap();
         (query(&node, sql).len(), on_the_way.len())
     };
     let card = crate::send::Message {
-        body: crate::json_object! {"name": "Priya"},
-        kind: crate::capabilities::AGENT_CARD.into(),
+        body,
+        kind: kind.into(),
         internal: true,
-        daemon_control: true,
         ..says(&group)
     };
     node.queue_message(&card).unwrap();
@@ -1477,8 +1589,9 @@ async fn a_name_card_is_no_turn_however_it_goes_out() {
         say(&peer, &refusal);
         next(&mut peer).await;
         assert_eq!(left(), (0, 0), "sealed again");
-        let hop = "SELECT json_extract(payload, '$.inner.hop') FROM outbox";
-        assert_eq!(query(&node, hop), [[SqlValue::Integer(0)]]);
+        let hop = "SELECT json_extract(payload, '$.inner.hop'), \
+                   json_extract(payload, '$.inner.reply_to') FROM outbox";
+        assert_eq!(query(&node, hop), [[SqlValue::Integer(0), SqlValue::Null]]);
         let (queued, _) = node.frames_counted();
         say(&peer, &serde_json::json!({"t": "deliver", "env": {}}));
         while node.frames_counted().0 == queued {
@@ -1533,7 +1646,7 @@ async fn a_card_due_in_a_paused_group_isnt_the_first_message_after_the_resume() 
                 (inner["kind"].as_str().unwrap().to_owned(), hop)
             })
             .collect();
-        let own = (crate::capabilities::AGENT_CARD.to_owned(), i64::from(full));
+        let own = (crate::capabilities::AGENT_CARD.to_owned(), 0);
         assert_eq!(
             hops,
             [("control.resume".into(), 0), own, ("a2a.message".into(), 1)]

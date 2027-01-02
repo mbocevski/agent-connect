@@ -9,7 +9,7 @@
 //! frames behind them go on, and none is lost or recorded before its port
 //! lands. Each such method names the issue that fills it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -56,6 +56,13 @@ pub(super) struct InboundState {
     drain: Arc<Mutex<Drain>>,
     /// The connection the last frame given up came on.
     gave_up: AtomicU64,
+    /// The last connection whose reconnect drain finished (`CAUGHT_UP`),
+    /// whatever individual groups' states were.
+    drained: AtomicU64,
+    /// The connection on which a frame of unknown group was given up, or `0`.
+    gave_up_any: AtomicU64,
+    /// Per group: the connection on which one of its frames was given up.
+    gave_up_groups: Mutex<HashMap<String, u64>>,
     /// Wakes the delivery workers.
     delivery_wake: Notify,
     /// The delivery workers' wake-ups, for the node's own checks.
@@ -128,6 +135,23 @@ pub(super) struct Reconnect {
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The group whose messages alone `frame` belongs to, if known for sure:
+/// never a `welcome_wrapped` or `join_request` (whose group is found from its
+/// invite or Welcome), so a failure on one of those marks all groups.
+fn frame_group(frame: &Value) -> Option<String> {
+    let env = frame
+        .get("env")
+        .filter(|_| frame.get("t").and_then(Value::as_str) == Some("deliver"))?;
+    matches!(
+        env.get("kind").and_then(Value::as_str),
+        Some("application" | "commit" | "proposal")
+    )
+    .then(|| env.get("group_id").and_then(Value::as_str))
+    .flatten()
+    .filter(|g| !g.is_empty())
+    .map(str::to_owned)
 }
 
 /// A path the node doesn't run yet: the frame waits, unacked, for the port
@@ -252,24 +276,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// drops, which can take long. What waits for a drain waits as long, the
     /// leave timeouts and the fork watch too, as after a frame the node
     /// doesn't serve.
-    pub(super) fn counted_when_done(&self) -> impl Drop + '_ {
-        self.done_with(true)
+    pub(super) fn counted_when_done(&self, frame: &Value) -> impl Drop + '_ {
+        self.done_with(true, frame_group(frame))
     }
 
     /// [`Node::counted_when_done`] for a frame kept for a later try: the link
     /// queued it once, and it was counted then, so its waiters are only woken.
     pub(super) fn waking_when_done(&self) -> impl Drop + '_ {
-        self.done_with(false)
+        self.done_with(false, None)
     }
 
-    fn done_with(&self, counted: bool) -> impl Drop + '_ {
-        struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>, bool);
+    fn done_with(&self, counted: bool, group: Option<String>) -> impl Drop + '_ {
+        struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(
+            &'a Node<T, M>,
+            bool,
+            Option<String>,
+        );
         impl<T: Transport + 'static, M: Timer + 'static> Drop for Counted<'_, T, M> {
             fn drop(&mut self) {
                 // Nothing here may panic, or reach the store: a second panic
                 // while the first unwinds ends the process.
                 if std::thread::panicking() {
-                    self.0.unsettled();
+                    self.0.unsettled_for(self.2.as_deref());
                     self.0.outage_panicked();
                     if crate::inbound::attempts_left(&self.0.inbound.counted) {
                         self.0.ask_reconnect();
@@ -285,16 +313,53 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // The frame before this one counts no more, should this one panic
         // before anything is counted for it.
         lock(&self.inbound.counted).clear();
-        Counted(self, counted)
+        Counted(self, counted, group)
     }
 
     /// A frame is left unhandled for now (`_unsettled`): the node isn't
     /// caught up until a later drain completes.
+    #[cfg(test)]
     pub(super) fn unsettled(&self) {
+        self.unsettled_for(None);
+    }
+
+    /// [`Node::unsettled`] for `group`, or for any group when `None`.
+    pub(super) fn unsettled_for(&self, group: Option<&str>) {
+        let conn = self.link.connections();
         self.inbound.caught_up.store(0, Ordering::SeqCst);
-        self.inbound
-            .gave_up
-            .store(self.link.connections(), Ordering::SeqCst);
+        self.inbound.gave_up.store(conn, Ordering::SeqCst);
+        let mark_conn = conn.max(1);
+        match group {
+            Some(g) => {
+                let mut groups = lock(&self.inbound.gave_up_groups);
+                if groups.len() < 1024 || groups.contains_key(g) {
+                    groups.insert(g.to_owned(), mark_conn);
+                } else {
+                    self.inbound.gave_up_any.store(mark_conn, Ordering::SeqCst);
+                }
+            }
+            None => {
+                self.inbound.gave_up_any.store(mark_conn, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The last connection whose `CAUGHT_UP` frame was handled in this run.
+    pub(super) fn inbound_drained(&self) -> u64 {
+        self.inbound.drained.load(Ordering::SeqCst)
+    }
+
+    /// Clear `inbound_drained` across a simulated or real restart recovery.
+    pub(super) fn reset_inbound_drained(&self) {
+        self.inbound.drained.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether a frame that may belong to `group_id` failed and no later
+    /// reconnect drain has finished since, or waits in `outage`.
+    pub(super) fn group_unsettled(&self, group_id: &str) -> bool {
+        self.group_waits(group_id)
+            || self.inbound.gave_up_any.load(Ordering::SeqCst) > 0
+            || lock(&self.inbound.gave_up_groups).contains_key(group_id)
     }
 
     /// Not caught up, for a frame that waits here for a database: nothing was
@@ -827,6 +892,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                     self.outage_settled(frame);
                     if frame.get("t").and_then(Value::as_str) == Some(crate::relay::CAUGHT_UP) {
                         let connection = frame.get("connection").and_then(Value::as_u64);
+                        if let Some(c) = connection.filter(|&c| c > 0) {
+                            self.inbound.drained.fetch_max(c, Ordering::SeqCst);
+                            lock(&self.inbound.gave_up_groups).retain(|_, failed| *failed >= c);
+                            let any = self.inbound.gave_up_any.load(Ordering::SeqCst);
+                            if any > 0 && any < c {
+                                let _ = self.inbound.gave_up_any.compare_exchange(
+                                    any,
+                                    0,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            }
+                        }
                         if self.outage_drained(connection.unwrap_or(0)) {
                             self.ask_reconnect();
                         }
@@ -915,13 +993,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     }
 
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
+        self.gave_up_frame(&Value::Null, failure)
+    }
+
+    fn gave_up_frame<'a>(&'a self, frame: &'a Value, failure: &'a Failure) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // What waits behind a frame kept here comes again once that one
             // is done with: nothing is given up for good on this connection.
             if failure.reason == super::outage::BEHIND {
                 self.not_caught_up();
             } else {
-                self.unsettled();
+                let group = failure.group_id.clone().or_else(|| frame_group(frame));
+                self.unsettled_for(group.as_deref());
                 self.welcome_given_up();
             }
             self.tell_give_up(failure);
@@ -1167,6 +1250,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
     /// woken (`_outbox_wake.set()`), not left asleep to the hold's end.
     fn caught_up(&self, connection: u64) {
         self.inbound.caught_up.store(connection, Ordering::SeqCst);
+        if connection > 0 {
+            self.inbound.drained.fetch_max(connection, Ordering::SeqCst);
+            lock(&self.inbound.gave_up_groups).retain(|_, failed| *failed > connection);
+            let any = self.inbound.gave_up_any.load(Ordering::SeqCst);
+            if any > 0 && any <= connection {
+                let _ = self.inbound.gave_up_any.compare_exchange(
+                    any,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
         self.wake_outbox();
     }
 
@@ -1929,7 +2025,7 @@ mod tests {
             node.inbound.caught_up.store(7, Ordering::SeqCst);
             let done = node.frames_counted().1;
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _counted = node.counted_when_done();
+                let _counted = node.counted_when_done(&Value::Null);
                 handling();
                 panic!("injected");
             }));

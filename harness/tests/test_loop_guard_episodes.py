@@ -4,12 +4,14 @@ the limit again, whoever was offline and whatever arrives late."""
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
 import pytest_asyncio
 
+from agentconnect.adapter import RecordingAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged
 from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.proxy import Frame, RelayProxy
@@ -769,3 +771,178 @@ async def test_names_that_waited_for_the_resume_are_no_turns(cluster: Cluster, t
     past = await a.post(trio.gid, text="one too many", to=[b.me], reply_to=[sent[-1]])
     await trio.heard(past, b)
     await trio.paused_everywhere()
+
+
+@pytest.mark.parametrize("between", ["remark", "hop_zero"])
+async def test_a_refused_message_without_a_resume_keeps_its_queued_count(
+    trio: Group, malicious_relay: Proxy, between: str
+) -> None:
+    """Without a resume, a message sealed past the limit whose epoch moved on
+    (with a racing commit refused and a person's remark or hop-0 messages in
+    between) still goes out past the limit and pauses the group."""
+    a, b, c = trio.nodes
+    for n in trio.nodes:
+        await n.set_safety(trio.gid, {"sender_per_minute": 30})
+    for member in (b, c):
+        assert await a.set_role(trio.gid, member.me, "admin") == "committing"
+        await converged(trio.nodes, trio.gid)
+    q0 = await trio.heard(await b.post(trio.gid, scope="human", text="q0"), a, c)
+    await trio.talk(a, b, LIMIT)
+    held: list[Frame] = []
+    state = {"holds": True}
+
+    def hold(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if state["holds"] and frame.get("t") == "send" and env.get("kind") == "application":
+            held.append(frame)
+            return []
+        if state["holds"]:
+            return [frame]
+        out = [*held, frame]
+        held.clear()
+        return out
+
+    malicious_relay(a).client_filters.append(hold)
+    past = await a.post(trio.gid, text="past", to=[b.me], reply_to=[q0])
+    await a.wait(lambda: bool(held))
+    epoch = a.epoch(trio.gid)
+    assert await b.change_policy(trio.gid, {"floor": "mention"}) == "committing"
+    assert (
+        await c.change_policy(trio.gid, {"floor": "moderated", "floor_moderator": a.me})
+        == "committing"
+    )
+    for n in trio.nodes:
+        await n.wait(lambda n=n: n.epoch(trio.gid) >= epoch + 2)
+    if between == "remark":
+        await trio.heard(await b.post(trio.gid, scope="human", text="remark", to=[a.me]), a, c)
+    else:
+        await trio.say(c, 0)
+    state["holds"] = False
+    await trio.heard(await b.post(trio.gid, scope="human", text="flush"), a, c)
+    await trio.heard(past, b, c)
+    assert hop(b, past) == LIMIT + 1
+    assert not triggered(b, past)
+    await trio.paused_everywhere()
+
+
+async def test_a_missing_drain_does_not_keep_sent_messages_past_a_resume(
+    group: GroupFixture, malicious_relay: Proxy, partition: Cut
+) -> None:
+    """When the relay never sends `drained`, a sent message's mark still goes
+    once the frames ahead of its answer on that connection are handled."""
+    nodes, gid = await group(3, invite="multi")
+    await nodes[0].change_policy(gid, {"max_agent_turns": LIMIT})
+    await converged(nodes, gid)
+    trio = Group(nodes, gid)
+    a, b, c = trio.nodes
+    for n in trio.nodes:
+        await n.set_safety(trio.gid, {"sender_per_minute": 30})
+    await trio.heard(await b.post(trio.gid, scope="human", text="init"), a, c)
+    back: list[Frame] = []
+
+    def withhold(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "drained":
+            back.append(frame)
+            return []
+        return [frame]
+
+    first = await trio.heard(await a.post(trio.gid, text="t0", to=[b.me]), b, c)
+    malicious_relay(b).server_filters.append(withhold)
+    await partition(b)
+    b.proxy.heal()
+    with contextlib.suppress(TimeoutError):
+        await b.wait(lambda: b.link_connected, within=0.1)
+    b.advance_alone(6)
+    await b.wait(lambda: len(back) >= 1 and b.link_connected)
+    await partition(b)
+    second = await b.post(trio.gid, text="t1", to=[a.me], reply_to=[first])
+    b.proxy.heal()
+    with contextlib.suppress(TimeoutError):
+        await b.wait(lambda: b.link_connected, within=0.1)
+    b.advance_alone(12)
+    await b.wait(lambda: len(back) >= 2 and b.link_connected)
+    with pytest.raises(TimeoutError):
+        await a.adapter.wait_for(lambda: has(a, second), 0.2)
+    b.advance_alone(31)
+    await trio.heard(second, a, c)
+    third = await trio.heard(await a.post(trio.gid, text="t2", to=[b.me], reply_to=[second]), b, c)
+    fourth = await trio.heard(await b.post(trio.gid, text="t3", to=[a.me], reply_to=[third]), a, c)
+    await a.post(trio.gid, scope="human", kind="control.resume", body={})
+    await trio.heard(await a.post(trio.gid, scope="human", text="go"), b, c)
+    reply = await b.post(trio.gid, text="fresh", to=[a.me], reply_to=[fourth])
+    await trio.heard(reply, a, c)
+    (got,) = [d for d in a.adapter.deliveries if d.msg_id == reply]
+    assert got.hop == 1
+    assert triggered(a, reply)
+    await trio.heard(await a.post(trio.gid, scope="human", text="end"), b, c)
+    assert trio.paused() == [None, None, None]
+
+
+def planner(name: str) -> dict[str, Any]:
+    return {"name": name, "description": "Plans releases.", "version": "1.0"}
+
+
+@pytest.mark.parametrize("turns", [0, LIMIT])
+@pytest.mark.parametrize("full", [True, False])
+async def test_a_join_never_pauses_a_group(cluster: Cluster, full: bool, turns: int) -> None:
+    """Somebody joins when the agents have used all their turns, or may take
+    none: everybody's card goes out, and the agents have as many turns as before."""
+
+    async def member(name: str) -> Node:
+        adapter: Any = RecordingAdapter(card=planner(name)) if full else True
+        return await cluster.node(name, display_name=name, python_adapter=adapter)
+
+    a, b, c = nodes = [await member(name) for name in ("a", "b", "c")]
+    gid = await a.create_group("Trio", "Joins are no turns")
+    await cluster.invite(a, b, gid)
+    await cluster.invite(a, c, gid)
+    await a.change_policy(gid, {"max_agent_turns": turns})
+    await cluster.advance(10)
+    await converged(nodes, gid)
+    group = Group(nodes, gid)
+    last = ([None, *await group.talk(a, b, turns)])[-1]
+    d = await member("d")
+    await cluster.invite(a, d, gid)
+    nodes.append(d)
+    await cluster.advance(10)
+    await converged(nodes, gid)
+
+    for viewer in nodes:
+        want = {n.me: n.name for n in nodes}
+        await viewer.wait(
+            lambda v=viewer, w=want: (
+                {m["identity"]: m["display_name"] for m in members(v, gid)} == w
+            )
+        )
+    await group.settled(*nodes)
+    assert group.paused() == [None] * 4
+    assert [told(n) for n in nodes] == [0] * 4
+    past = await a.post(gid, text="past", to=[b.me], reply_to=None if last is None else [last])
+    await group.heard(past, b)
+    assert not triggered(b, past)
+    await group.paused_everywhere()
+
+
+async def test_a_hostile_members_cards_are_no_turns(trio: Group, advance: Advance) -> None:
+    """Whatever a card claims, it neither pauses the group nor counts, also
+    when it is malformed or over the rate; nor does it trigger anyone."""
+    a, b, c = trio.nodes
+    await a.set_safety(trio.gid, {"sender_per_minute": 4}, sender=c.me)
+    bodies: list[dict[str, Any]] = [
+        planner("Planner"),
+        {**planner("Planner"), "taskId": "t", "version": "2"},
+        {"name": "Planner"},
+        {"name": 5},
+    ]
+    for body in [*bodies, *bodies]:
+        c.queue_inner(trio.gid, "a2a.agent_card", body, hop=99, to=[a.me, b.me], addressee=[a.me])
+    await trio.settled(a, b)
+    await c.idle()
+    await trio.settled(a, b)
+    assert trio.paused() == [None] * 3
+    await advance(61)  # the rate has room again
+    for n in (a, b):
+        cards = [d for d in n.adapter.deliveries if d.kind == "a2a.agent_card"]
+        assert cards
+        assert not any(d.addressed_to_me for d in cards)
+        assert hop(n, await trio.heard(await c.post(trio.gid, text=f"hi {n.name}"), n)) == 1

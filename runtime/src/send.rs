@@ -1222,6 +1222,28 @@ impl Safety {
         })
     }
 
+    /// Whether the rates take an own card of `instance` of `me` in `group_id`
+    /// and a message after it.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a limiter left poisoned by a panic.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        allow(dead_code, reason = "only the node sends its card")
+    )]
+    pub(crate) fn takes_card_and_message(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        me: &str,
+        instance: &str,
+    ) -> Result<bool, Stop> {
+        self.with_policy(tx, group_id, |policy, _| {
+            policy.room(group_id, me, instance) >= 2
+        })
+    }
+
     /// The policy for `group_id`, assembled from the group's own settings,
     /// the daemon's one rate limiter and the tier's budgets, for `f`, with
     /// the held queue's answer. Both readers run on `tx`.
@@ -1692,7 +1714,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         host.recipients(m)?
     };
     let mut body = with_instance(&m.kind, &m.body, m.instance.as_deref())?;
-    let (hop, refs, task_refs) = if m.daemon_control {
+    let no_turn = crate::policy::NO_TURN_KINDS.contains(&m.kind.as_str());
+    let (hop, refs, task_refs) = if m.daemon_control || no_turn {
         (0, Vec::new(), Vec::new())
     } else if m.origin == "human" {
         let refs: Vec<String> = m
@@ -1783,8 +1806,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     let for_human = decision.verdict == crate::policy::Verdict::HoldForApproval;
     let now = host.now();
     let events = host.record(&mut |tx| {
-        // A name card is no turn (SPEC §10.5).
-        if !crate::policy::is_name_card(&outbound.inner) {
+        // The loop guard keeps nothing of what is no turn (SPEC §10.3).
+        if !no_turn {
             tx.record_hop(&group.group_id, &msg_id, hop, now)?;
         }
         tx.record_task_links(&group, &msg_id, &m.kind, &inner, &task_refs)?;

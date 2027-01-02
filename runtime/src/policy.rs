@@ -43,6 +43,10 @@ pub const NON_CONTENT_KINDS: [&str; 8] = [
     "control.beacon",
     "a2a.agent_card",
 ];
+/// The kinds that are no agent turn (SPEC §10.3): the runtime sends them by
+/// itself, and nothing in them triggers an agent ([`NON_CONTENT_KINDS`]). The
+/// loop guard neither counts nor remembers them, sent or received.
+pub const NO_TURN_KINDS: [&str; 3] = ["a2a.agent_card", "control.beacon", "control.capabilities"];
 /// The values of `require_approval`.
 pub const APPROVAL_MODES: [&str; 4] = ["off", "inbound", "outbound", "both"];
 /// The settings' defaults that are also read where a stored setting is
@@ -760,6 +764,15 @@ impl Inbound {
     }
 }
 
+/// Whether `inner` is no agent turn ([`NO_TURN_KINDS`]).
+#[must_use]
+pub fn is_no_turn(inner: &Map<String, Value>) -> bool {
+    inner
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| NO_TURN_KINDS.contains(&kind))
+}
+
 /// Whether `inner` is a minimal name card: an `a2a.agent_card` whose `body`
 /// has only `name` and passes the card schema.
 #[must_use]
@@ -1114,9 +1127,17 @@ impl Policy<'_> {
         Decision::deliver()
     }
 
+    /// How many more messages of `instance` of `sender` its own rate takes now.
+    pub(crate) fn room(&mut self, group_id: &str, sender: &str, instance: &str) -> usize {
+        let limits = self.settings.limits(Some(sender));
+        self.limiter
+            .room(group_id, instance, &limits, Some(sender), "out")
+    }
+
     /// The decision for a message the agent (or the human) sends. Counts it
     /// against this sender's rate unless it is the daemon's own, other than
-    /// its Agent Card.
+    /// its Agent Card. That one leaves the last place to what the agent or the
+    /// human says, unless there is only one.
     pub fn outbound(&mut self, m: &Outbound, hold: &mut Hold<'_>) -> Decision {
         let settings = self.settings;
         let limits = settings.limits(Some(&m.sender));
@@ -1130,6 +1151,13 @@ impl Policy<'_> {
         }
         // The receivers count an own card, so it counts here too.
         let own = m.internal && kind != "a2a.agent_card";
+        if m.internal
+            && !own
+            && limits.sender_per_minute.min(limits.group_per_minute) > 1
+            && self.room(&m.group_id, &m.sender, &m.instance) < 2
+        {
+            return Decision::drop("rate_limited");
+        }
         let exempt = own || m.trigger || (human && kind.starts_with("control."));
         if !exempt
             && !self.limiter.allow_inner(

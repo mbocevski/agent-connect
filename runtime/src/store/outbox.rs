@@ -161,38 +161,104 @@ fn lane(v: &SqlValue) -> Result<Option<String>, StorageError> {
     })
 }
 
+/// The `kv` key of a group's messages that were waiting to go out (in `outbox`
+/// or `held`) when a `control.resume` came: if the relay refuses one, it counts
+/// as from before the resume when sealed again.
+pub const BEFORE_RESUME: &str = "before-resume";
+
 /// The `kv` key of a group's messages that the relay took behind frames not
-/// handled yet: `[[mark, msg_id], …]`, oldest first. A message's mark is how
-/// many frames the link had queued when the relay's answer came, so the relay
-/// had frame `k` before the message if `k <= mark`.
+/// handled yet: `[[connection, mark, msg_id], …]`, oldest first. A message's
+/// mark is the connection and how many frames the link had queued when the
+/// relay's answer came, so on that connection the relay had frame `k` before
+/// the message only if `k <= mark`.
 pub const ON_THE_WAY: &str = "on-the-way";
 
-/// The most messages of a group remembered so. Only a relay that never ends
-/// its drain, or a frame that fails for long, lets more wait.
+/// The most messages of a group remembered so. Only a frame of the group that
+/// keeps failing lets more wait.
 const MAX_ON_THE_WAY: usize = 512;
 
-/// Which frames are behind this instance, for the marks of [`ON_THE_WAY`].
+/// A sent message's place among the link's frames when the relay took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// Which connection the answer arrived on (`0`: from an earlier run).
+    pub connection: u64,
+    /// How many frames the link had queued before the answer arrived.
+    pub frames: u64,
+}
+
+/// Which frames are behind this group, for the marks of [`ON_THE_WAY`].
 #[derive(Clone, Copy, Debug)]
 pub struct Handled {
-    /// How many frames were handled.
+    /// The link's current connection (`0`: none yet).
+    pub connection: u64,
+    /// How many frames were handled in this run.
     pub frames: u64,
-    /// Whether none of them comes again: one given up, set aside or cut off
-    /// by a stop does.
-    pub caught_up: bool,
+    /// The last connection whose reconnect drain finished (`CAUGHT_UP`).
+    pub drained: u64,
+    /// Whether a frame that may belong to this group failed and no later
+    /// reconnect drain has finished since, or waits to be retried.
+    pub unsettled: bool,
 }
 
 impl Handled {
-    /// Whether a frame up to `mark` may still come.
+    /// Whether a frame the relay had before `mark` may still come for this
+    /// group.
     #[must_use]
-    pub fn owes(self, mark: u64) -> bool {
-        !self.caught_up || mark > self.frames
+    pub fn owes(self, mark: Mark) -> bool {
+        if self.unsettled {
+            return true;
+        }
+        if mark.connection > 0 && mark.connection == self.connection {
+            mark.frames > self.frames
+        } else {
+            self.drained <= mark.connection
+        }
     }
 }
 
-fn marked(tx: &dyn Tx, group_id: &str) -> Result<Vec<(u64, String)>, StorageError> {
-    kv::get(tx, &format!("{ON_THE_WAY}/{group_id}"))?.map_or(Ok(Vec::new()), |kept| {
-        serde_json::from_str(&kept).map_err(|_| bad("kv.on-the-way"))
-    })
+fn summarize_marks(kept: &[(Mark, String)]) -> Vec<Mark> {
+    let mut by_conn = BTreeMap::<u64, u64>::new();
+    for (m, _) in kept {
+        by_conn
+            .entry(m.connection)
+            .and_modify(|f| *f = (*f).max(m.frames))
+            .or_insert(m.frames);
+    }
+    by_conn
+        .into_iter()
+        .map(|(connection, frames)| Mark { connection, frames })
+        .collect()
+}
+
+fn marked(tx: &dyn Tx, group_id: &str) -> Result<Vec<(Mark, String)>, StorageError> {
+    let Some(kept) = kv::get(tx, &format!("{ON_THE_WAY}/{group_id}"))? else {
+        return Ok(Vec::new());
+    };
+    let rows: Vec<(u64, u64, String)> =
+        serde_json::from_str(&kept).map_err(|_| bad("kv.on-the-way"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(connection, frames, id)| (Mark { connection, frames }, id))
+        .collect())
+}
+
+fn write_marked(
+    tx: &mut dyn Tx,
+    key: &str,
+    kept: &[(Mark, String)],
+    had: bool,
+) -> Result<(), StorageError> {
+    if !kept.is_empty() {
+        let rows: Vec<_> = kept
+            .iter()
+            .map(|(m, id)| (m.connection, m.frames, id))
+            .collect();
+        kv::set(tx, key, &serde_json::json!(rows).to_string())
+    } else if had {
+        kv::delete(tx, key)
+    } else {
+        Ok(())
+    }
 }
 
 /// The ids of the group's messages that the relay may have taken only after a
@@ -210,7 +276,7 @@ pub fn on_the_way(
 ) -> Result<Vec<String>, StorageError> {
     let sealed = queued_messages(tx, group_id, 0)?
         .into_iter()
-        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row) && !name_card(row))
+        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row) && !no_turn(row))
         .filter_map(|row| row.payload.get("msg_id").map(crate::send::py_str));
     let marked = marked(tx, group_id)?.into_iter();
     let taken = marked.filter_map(|(mark, msg_id)| handled.owes(mark).then_some(msg_id));
@@ -219,7 +285,7 @@ pub fn on_the_way(
 
 /// The relay took the message of `row` with `mark`: remembered while a frame
 /// it had before may still come, in the transaction that ends the row. What
-/// waits for none any more is forgotten. Whether it is remembered.
+/// waits for none any more is forgotten. The marks still owed for the group.
 ///
 /// # Errors
 ///
@@ -227,56 +293,144 @@ pub fn on_the_way(
 pub fn taken(
     tx: &mut dyn Tx,
     row: &OutboxRow,
-    mark: u64,
+    mark: Option<Mark>,
     handled: Handled,
-) -> Result<bool, StorageError> {
+) -> Result<Vec<Mark>, StorageError> {
     let group_id = row.group_id.as_deref().unwrap_or_default();
     let key = format!("{ON_THE_WAY}/{group_id}");
     let before = marked(tx, group_id)?;
     let had = !before.is_empty();
     let mut kept: Vec<_> = before.into_iter().filter(|m| handled.owes(m.0)).collect();
-    let remembered = handled.owes(mark) && !guard_pause(row) && !name_card(row);
-    if remembered {
+    if let Some(mark) = mark.filter(|&m| handled.owes(m) && !guard_pause(row) && !no_turn(row)) {
         let msg_id = row.payload.get("msg_id");
         kept.push((mark, msg_id.map_or_else(String::new, crate::send::py_str)));
         kept.drain(..kept.len().saturating_sub(MAX_ON_THE_WAY));
     }
-    if !kept.is_empty() {
-        kv::set(tx, &key, &serde_json::json!(kept).to_string())?;
-    } else if had {
-        kv::delete(tx, &key)?;
-    }
-    Ok(remembered)
+    write_marked(tx, &key, &kept, had)?;
+    Ok(summarize_marks(&kept))
 }
 
-/// After a restart: whether any message was remembered ([`taken`]). The marks
-/// count the frames of the run before, and what it didn't handle comes again
-/// before this one is caught up, so that alone is waited for now.
+/// After a restart: the groups whose messages were remembered ([`taken`]). The
+/// marks count the frames of the run before, and what it didn't handle comes
+/// again before the reconnect's drain ends, so that is waited for now.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn recover_taken(tx: &mut dyn Tx) -> Result<bool, StorageError> {
-    let done = tx.execute(
-        "UPDATE kv SET value = (SELECT json_group_array(json_array(0, j.value ->> 1)) \
-         FROM json_each(kv.value) j) \
-         WHERE substr(key, 1, length(?) + 1) = ? || '/' AND json_valid(value)",
-        &[t(ON_THE_WAY), t(ON_THE_WAY)],
+pub fn recover_taken(tx: &mut dyn Tx) -> Result<Vec<String>, StorageError> {
+    let prefix = format!("{ON_THE_WAY}/");
+    let rows = tx.query(
+        "SELECT substr(key, length(?) + 1) FROM kv \
+         WHERE substr(key, 1, length(?)) = ? AND json_valid(value)",
+        &[t(&prefix), t(&prefix), t(&prefix)],
     )?;
-    Ok(done.changes > 0)
+    if !rows.is_empty() {
+        tx.execute(
+            "UPDATE kv SET value = (SELECT json_group_array( \
+             json_array(0, 0, j.value ->> (json_array_length(j.value) - 1))) \
+             FROM json_each(kv.value) j) \
+             WHERE substr(key, 1, length(?)) = ? AND json_valid(value)",
+            &[t(&prefix), t(&prefix)],
+        )?;
+    }
+    rows.iter().map(|r| text(&r[0], "kv.key")).collect()
 }
 
-/// Every frame that a remembered message waited for is handled.
+/// Forget the entries of `group_id` whose frames are handled; the marks still
+/// owed for `group_id`.
+///
+/// # Errors
+///
+/// As [`on_the_way`].
+pub fn forget_group_taken(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    handled: Handled,
+) -> Result<Vec<Mark>, StorageError> {
+    let key = format!("{ON_THE_WAY}/{group_id}");
+    let before = marked(tx, group_id)?;
+    let had = !before.is_empty();
+    let kept: Vec<_> = before.into_iter().filter(|m| handled.owes(m.0)).collect();
+    write_marked(tx, &key, &kept, had)?;
+    Ok(summarize_marks(&kept))
+}
+
+/// Remember which messages of this instance were already waiting (in `outbox`
+/// or `held`) when a `control.resume` came (`reset_loop_guard`).
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn forget_taken(tx: &mut dyn Tx) -> Result<(), StorageError> {
-    tx.execute(
-        "DELETE FROM kv WHERE substr(key, 1, length(?) + 1) = ? || '/'",
-        &[t(ON_THE_WAY), t(ON_THE_WAY)],
-    )
-    .map(drop)
+pub fn mark_before_resume(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let mut ids = BTreeSet::new();
+    for row in queued_messages(tx, group_id, 0)? {
+        if !guard_pause(&row)
+            && !no_turn(&row)
+            && let Some(id) = row.payload.get("msg_id").map(crate::send::py_str)
+            && !id.is_empty()
+        {
+            ids.insert(id);
+        }
+    }
+    let held = tx.query(
+        "SELECT msg_id FROM held WHERE group_id = ? AND direction = 'out' AND status = 'pending'",
+        &[t(group_id)],
+    )?;
+    for r in &held {
+        let id = text(&r[0], "held.msg_id")?;
+        if !id.is_empty() {
+            ids.insert(id);
+        }
+    }
+    let key = format!("{BEFORE_RESUME}/{group_id}");
+    if ids.is_empty() {
+        kv::delete(tx, &key)
+    } else {
+        kv::set(tx, &key, &serde_json::json!(ids).to_string())
+    }
+}
+
+/// Whether a `control.resume` came since `msg_id` was queued.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], [`StorageError::Corrupt`].
+pub fn queued_before_resume(
+    tx: &dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+) -> Result<bool, StorageError> {
+    let Some(raw) = kv::get(tx, &format!("{BEFORE_RESUME}/{group_id}"))? else {
+        return Ok(false);
+    };
+    let ids: Vec<String> = serde_json::from_str(&raw).map_err(|_| bad("kv.before-resume"))?;
+    Ok(ids.iter().any(|id| id == msg_id))
+}
+
+/// Forget `msg_id` from [`BEFORE_RESUME`] once its outbox row ends.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], [`StorageError::Corrupt`].
+pub fn forget_before_resume(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    msg_id: &str,
+) -> Result<(), StorageError> {
+    let key = format!("{BEFORE_RESUME}/{group_id}");
+    let Some(raw) = kv::get(tx, &key)? else {
+        return Ok(());
+    };
+    let mut ids: Vec<String> = serde_json::from_str(&raw).map_err(|_| bad("kv.before-resume"))?;
+    let before = ids.len();
+    ids.retain(|id| id != msg_id);
+    if ids.is_empty() {
+        kv::delete(tx, &key)
+    } else if ids.len() != before {
+        kv::set(tx, &key, &serde_json::json!(ids).to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a person's `control.resume` waits in the group's lane behind row
@@ -302,15 +456,13 @@ pub fn guard_pause(row: &OutboxRow) -> bool {
         .is_some_and(crate::groups::is_guard_pause)
 }
 
-/// Whether the row is a name card, which is no turn: the loop guard keeps
-/// nothing of it (SPEC §10.5).
+/// Whether the row is no agent turn
+/// ([`NO_TURN_KINDS`](crate::policy::NO_TURN_KINDS)): the loop guard keeps
+/// nothing of it (SPEC §10.3).
 #[must_use]
-pub fn name_card(row: &OutboxRow) -> bool {
-    let inner = row.payload.get("inner").map(serde_json::Value::from);
-    inner
-        .as_ref()
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(crate::policy::is_name_card)
+pub fn no_turn(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("inner").and_then(|inner| inner.get("kind"));
+    matches!(kind, Some(Json::String(kind)) if crate::policy::NO_TURN_KINDS.contains(&kind.as_str()))
 }
 
 /// The group's queued messages behind row `after`, those that can be read.

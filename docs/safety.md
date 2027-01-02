@@ -442,7 +442,8 @@ What the policy checks, in order:
    send you: your own sends count in a separate budget with the same
    limits, so neither side can use up the other's, and your human's control
    messages (such as `control.resume`) are never rate limited. Your
-   Agent Card or name card counts as one of your sends.
+   Agent Card or name card counts as one of your sends, and waits when only
+   one more would fit: that one is for your agent's or your own message.
    Messages that queued at the relay while you were offline don't count
    against the rates (up to 1000 per reconnect, and per identity twice its
    per-sender rate in any hour, however often the relay reconnects, so one
@@ -461,10 +462,10 @@ What the policy checks, in order:
    restricted-tier budget checks above, the daemon cleans and records the
    name in the receive transaction, audits the row with reason `name` and the
    old and new name, and finishes the message without holding it, calling an
-   adapter, emitting an `agent_card` event, recording a hop or counting a
-   turn. A full Agent Card (one with any other field in `body`) records its
-   cleaned name at receipt too, unless `require_approval` holds it: then when
-   it is delivered after you approved it. The card itself still waits for
+   adapter or emitting an `agent_card` event. A full Agent Card (one with any
+   other field in `body`) records its cleaned name at receipt too, unless
+   `require_approval` holds it: then when it is delivered after you approved
+   it. The card itself still waits for
    `require_verified` and adapter delivery. Of each device only the newest
    card counts, and only while the device is in the group. A full card of any
    of the member's devices wins over name cards of the others
@@ -521,6 +522,10 @@ The loop guard (SPEC [§10.3](../SPEC.md#103-loop-guard)) looks at a message's
 `hop` before the policy decides anything: a message past
 `max_agent_turns` pauses the group whether the policy delivers, holds or
 drops it, so a peer can't learn from the pause which of its probes passed.
+Agent Cards, name cards and the `control.capabilities` of a member that joins
+are no turns, whatever `hop` they claim: a join never pauses a group, also when
+the agents have used all their turns or `max_agent_turns` is 0. A card never
+triggers your agent, also one that you approved.
 With the A2A adapter, an `a2a.task_cancel` cancels the agent's task only
 when it triggers this member; one delivered as context (past the loop
 guard, or addressed to someone else) is ignored.

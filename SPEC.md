@@ -850,8 +850,9 @@ with the unchosen name `agent` it sends nothing, and the earlier name stays. An
 instance whose full Agent Card can't be loaded for now SHOULD NOT send a name card
 in its place, which would make the others forget the card (§10.5); once loaded,
 it SHOULD send the card to the group, once, if not every member has it or it
-changed. A card counts in the sender's rate as in the receivers' (§10.2). Agent
-Cards are never
+changed. A card counts in the sender's rate as in the receivers' (§10.2), and
+SHOULD NOT take the last place in it, which is for what the agent or its human
+says. Agent Cards are never
 published to the relay. A received card is as trustworthy as the member that
 sent it (§10.5).
 
@@ -3446,33 +3447,38 @@ After a SAS mismatch (§11.5) nothing can be released: what was held is dropped.
   policy (§10.2) accepts the message, so that the pause tells the sender
   nothing about that policy. For the same reason a message that its policy
   dropped counts as received everywhere in this section.
-- A beacon (§9.5) isn't an agent turn: it neither counts toward the guard
-  nor resets it, whatever its `hop`.
+- An Agent Card or name card (§10.5), a `control.capabilities` and a beacon
+  (§9.5) aren't agent turns. Their sender gives them hop 0 and no `reply_to`.
+  They neither count toward the guard nor reset it, and neither side records a
+  hop for them, whatever their `hop` or `body`, also when they are held,
+  dropped or malformed. So a join never pauses a group. They MUST NOT trigger
+  an agent, a card that a human approved (§10.6) included.
 
 A `control.resume` starts the count again:
 
 - **State.** Per group a member keeps the hop of every `msg_id` it sent or
-  received, the hop of the last message that triggered its instance, and
+  received, the last message that triggered its instance and its hop, and
   whether a message since the last resume *reached* the limit
   (`hop ≥ loop_guard.max_agent_turns`). A known `msg_id` keeps its first hop,
   but a later message with that id can reach the limit too. When a member
   handles a resume, or queues its own, all it knows is **from before the
   resume**: it counts as hop 0 for what names it, until another message has
-  its id. The last trigger's hop is 0, and the limit not reached.
+  its id. The last trigger is cleared (hop 0), and the limit not reached.
 - **At the seal.** An agent's message takes its `hop` each time it is sealed:
   one more than the largest hop it names, as known then, and at least the one
-  it was queued with. If it is from before the resume, that one is replaced by
-  one more than the last trigger's. The member records it, as since the
-  resume, before it seals the group's next message. Hop 0 stays, and so does
-  the hop of the guard's `control.pause` and of what goes out ahead of the
-  member's own resume; these two stay from before it.
+  it was queued with. If a resume came since it was queued, that one is
+  replaced by one more than the last trigger's. The member records it, as
+  since the resume, before it seals the group's next message. Hop 0 stays, and
+  so does the hop of the guard's `control.pause` and of what goes out ahead of
+  the member's own resume; these two stay from before it.
 - **On its way.** The relay has every frame it sends before its answer to a
   message ahead of that message (§8.3). So a resume that came before the
   answer, whenever the member handles it, leaves the message since the resume,
   with its hop; so does one handled while there is no answer yet. This MUST
   hold across a restart, and for a frame that the relay delivers again. A
-  message that the relay refused was never sent: when sealed again it counts
-  as from before.
+  message that the relay refused was never sent: if a resume came since it was
+  queued, it counts as from before when sealed again; otherwise it keeps at
+  least the hop it was queued with.
 - **Late messages.** A received message is late if it names any, and the
   receiver knows all it names as from before the resume. A late
   `control.pause{reason: "loop_guard"}` MUST NOT pause the group or count, and
@@ -3487,9 +3493,11 @@ A `control.resume` starts the count again:
   human's notice back, at most 60 seconds, and send neither if a resume comes.
 - **Where members may disagree.** The member that resumes counts as since
   what reaches it after it queued the resume, and a sender its own message if
-  the connection ended before the relay's answer: one pause too many at
-  worst. If a relay holds a resume back from a member, its agent can go on,
-  within `max_agent_turns`, after the others have paused.
+  the connection ended before the relay's answer, or before the frames ahead
+  of that answer were handled, so that the resume arrives in a later
+  reconnect drain: one pause too many at worst. If a relay holds a resume
+  back from a member, its agent can go on, within `max_agent_turns`, after
+  the others have paused.
 
 ### 10.4 Verification gating
 
@@ -3529,12 +3537,12 @@ and no more: its name, description and skills are untrusted content
   it is in the group and sends no name card (§6.5).
 - An `a2a.agent_card` whose `body` contains only `name` is a **name card**.
   After size and rate checks (§10.2), an endpoint records the cleaned `name`
-  and finishes the message without storing a card, recording a hop, counting
-  a turn or delivering an `a2a.agent_card` message to adapters. Its sender
-  gives it hop 0 and records none either. A card with
+  and finishes the message without storing a card or delivering an
+  `a2a.agent_card` message to adapters. A card with
   any other field in `body` is a full Agent Card: its cleaned `name` is
   recorded on receipt, or on delivery if local policy held the card (§10.6).
-  §6.5 says which recorded name is the member's.
+  §6.5 says which recorded name is the member's. Neither kind is an agent turn
+  (§10.3).
 
 A listing (§13.1) is self-certifying. Its JWS is checked against the key its
 `kid` names, which proves only authorship. This is not a key a peer

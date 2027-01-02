@@ -2,7 +2,12 @@
 //! application message asks the same of the runtime, in the same order, with
 //! the same arguments (the inner message as built, its size, the payload
 //! queued), and answers the same, as the Python engine's own `queue_message`
-//! does over the same scripted answers.
+//! does over the same scripted answers, but for what is no agent turn (SPEC
+//! §10.3), which the Python counted. Recorded from the Python, and written by
+//! this suite now (`TESTING.md`).
+
+#[path = "common/replay.rs"]
+mod replay;
 
 use agentconnect_runtime::platform::{Executed, Rows, SqlValue, StorageError, Tx as StoreTx};
 use std::path::{Path, PathBuf};
@@ -19,6 +24,7 @@ use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::outbox::STORED_DEPTH;
 use serde_json::{Value, json};
 
+const FILE: &str = "runtime-queue-message.json";
 const START: i64 = 1_735_689_600;
 const ME: &str = "ac:v0:me";
 const MY_INSTANCE: &str = "00112233445566ff";
@@ -329,7 +335,7 @@ impl QueueHost for Host<'_> {
 }
 
 fn cases() -> Vec<Value> {
-    let text = std::fs::read_to_string(testdata("runtime-queue-message.json")).unwrap();
+    let text = std::fs::read_to_string(testdata(FILE)).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
     v["cases"].as_array().unwrap().clone()
 }
@@ -352,15 +358,14 @@ fn message(case: &Value) -> Message {
 
 #[test]
 fn a_message_is_queued_as_the_python_queues_it() {
-    let cases = cases();
-    assert!(cases.len() > 400);
-    for (i, c) in cases.iter().enumerate() {
+    assert!(cases().len() > 400);
+    replay::check(FILE, &["calls", "ended"], |c| {
         let case = &c["case"];
         let host = Host::new(case);
         let ended = match queue_message(&host, &message(case)) {
             Ok((msg_id, status)) => json!({"msg_id": msg_id, "status": status}),
             Err(QueueError::Refused(e)) => json!({"error": e.code, "message": e.message}),
-            Err(QueueError::Stop(s)) => panic!("case {i}: {s:?}"),
+            Err(QueueError::Stop(s)) => panic!("{s:?}"),
         };
         let calls: Vec<Value> = host
             .calls
@@ -369,9 +374,8 @@ fn a_message_is_queued_as_the_python_queues_it() {
             .iter()
             .map(|c| json!(c))
             .collect();
-        assert_eq!(Value::Array(calls), c["calls"], "case {i}");
-        assert_eq!(ended, c["ended"], "case {i}");
-    }
+        json!({"calls": calls, "ended": ended})
+    });
 }
 
 #[test]

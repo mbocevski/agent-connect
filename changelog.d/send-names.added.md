@@ -8,6 +8,7 @@
   first message if the older didn't. While your A2A agent can't be reached,
   nothing is sent and the others keep its Agent Card; a card that loads later,
   or changed, goes once to each group that doesn't have it. Name cards and
-  Agent Cards count in your own sending rate. A peer on 0.2.3 with
+  Agent Cards count in your own sending rate, and leave its last place to a
+  message of yours or your agent's. A peer on 0.2.3 with
   `require_approval` on `inbound` or `both` gets one held entry per join from
   each member until its human approves one.

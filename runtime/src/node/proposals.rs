@@ -162,7 +162,12 @@ impl<T: Transport + 'static, M: Timer + 'static> ProposalHost for Proposer<'_, T
         frame: Json,
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
-        Box::pin(async move { self.node.outbox_request(&frame, msg_id).await })
+        Box::pin(async move {
+            self.node
+                .outbox_request(&frame, msg_id)
+                .await
+                .map(|r| r.map(drop))
+        })
     }
 
     fn refused(&self, seq: i64, code: &str) -> Refused {

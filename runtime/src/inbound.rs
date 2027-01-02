@@ -276,6 +276,15 @@ pub trait Frames {
     /// ([`Kind::NotServed`]), which waits for a later connection.
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()>;
 
+    /// [`Frames::gave_up`] naming the `frame` that was given up.
+    fn gave_up_frame<'a>(
+        &'a self,
+        _frame: &'a Self::Frame,
+        failure: &'a Failure,
+    ) -> BoxFuture<'a, ()> {
+        self.gave_up(failure)
+    }
+
     /// The frame waits for a database that can't work, or is
     /// [tried apart](Self::tried_apart), and is seen to for now: kept for a later try, or left for the relay to deliver again, so
     /// that the frames after it go on. `false`: it is tried again in place.
@@ -659,11 +668,14 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
             self.uncount(key);
         } else {
             self.frames
-                .gave_up(&Failure {
-                    kind: Kind::Transient,
-                    group_id: None,
-                    reason: "failure_unrecorded".into(),
-                })
+                .gave_up_frame(
+                    frame,
+                    &Failure {
+                        kind: Kind::Transient,
+                        group_id: None,
+                        reason: "failure_unrecorded".into(),
+                    },
+                )
                 .await;
         }
     }
@@ -709,7 +721,7 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                 // counted, given up for a later connection, and the frames
                 // after it go on.
                 self.uncount(failing.as_deref());
-                self.frames.gave_up(&failure).await;
+                self.frames.gave_up_frame(frame, &failure).await;
                 break;
             }
             let uncounted = failure.waits_unbounded() || failure.not_served();
@@ -754,7 +766,7 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
             }
             // Given up for now: unacked, the relay redelivers it after the
             // reconnect this asks for.
-            self.frames.gave_up(&failure).await;
+            self.frames.gave_up_frame(frame, &failure).await;
             break;
         }
         self.backoff.reset();

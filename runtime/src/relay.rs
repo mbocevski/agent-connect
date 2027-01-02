@@ -1507,6 +1507,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 if let Some(waiter) = link.pending.remove(msg_id) {
                     link.arrived(waiter.mark, self.timer.running());
                     frame.insert(FRAMES_KEY.into(), Value::from(self.frames.queued.get()));
+                    frame.insert(CONNECTION_KEY.into(), Value::from(link.connections));
                     return Route::Answer(waiter.answer, Value::Object(frame));
                 }
             }

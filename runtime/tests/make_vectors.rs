@@ -422,7 +422,7 @@ fn a_name_card_is_checked_at_80_characters_and_leaves_no_delivery_or_hop() {
             );
         } else {
             assert_eq!(made.decision, Decision::drop("malformed"));
-            assert_eq!(made.hop, Some(30));
+            assert_eq!(made.hop, None, "a card is no turn, malformed or not");
         }
     }
     let fail_answers = serde_json::json!({
