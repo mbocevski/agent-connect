@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.types import Message, Part, Role, SendMessageRequest
 from starlette.applications import Starlette
@@ -18,6 +19,7 @@ from starlette.responses import HTMLResponse
 from starlette.routing import Route
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
+from agentconnect.a2a_adapter import adapter as adapter_module
 from agentconnect.a2a_adapter.serve import LoopbackServer
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
 from agentconnect_harness.cli import run_cli
@@ -77,7 +79,7 @@ async def test_dead_address_and_address_with_password_warn_plain_and_human(
     a = await _node_with_url(cluster, "a", url)
     cfg = _cfg_file(cluster, a, "a")
     want_msg = (
-        f"your agent's card at http://127.0.0.1:{port} hasn't loaded (refused); "
+        f"your agent's card at http://127.0.0.1:{port} hasn't loaded (nothing usable answers); "
         "start the agent or check a2a.local_agent_url"
     )
     plain_msg = (
@@ -145,7 +147,8 @@ async def test_wrong_thing_and_other_agent_answering_at_address(cluster: Cluster
             "reason": "not_agent_card",
             "warning": (
                 f"your agent's card at http://127.0.0.1:{wrong_srv.port} hasn't loaded "
-                "(not an Agent Card); check what listens at a2a.local_agent_url"
+                "(not an Agent Card); check what listens at a2a.local_agent_url "
+                "and the path in it"
             ),
         }
         assert "wrong-server" not in json.dumps(w_status)
@@ -157,7 +160,8 @@ async def test_wrong_thing_and_other_agent_answering_at_address(cluster: Cluster
             "reason": "other_agent",
             "warning": (
                 f"your agent's card at {origin} hasn't loaded "
-                "(another agent than configured); match its card's URL with a2a.local_agent_url"
+                "(its card names another address; localhost and 127.0.0.1 count as different); "
+                "match the URL in its card with a2a.local_agent_url"
             ),
         }
         assert "other-secret-name" not in json.dumps(o_status)
@@ -168,8 +172,9 @@ async def test_wrong_thing_and_other_agent_answering_at_address(cluster: Cluster
 
 
 async def test_agent_started_later_loads_on_newcomer_join_and_clears_warning(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(adapter_module, "CARD_PAUSE", 0.0)
     uds = sockdir / "late-join.sock"
     agent = AgentServer(HelloWorldExecutor(), "late-joiner", uds=uds)
     try:
@@ -215,8 +220,9 @@ async def test_agent_started_later_loads_on_newcomer_join_and_clears_warning(
 
 
 async def test_agent_started_later_loads_on_facade_send_and_clears_warning(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(adapter_module, "CARD_PAUSE", 0.0)
     uds = sockdir / "late-facade.sock"
     peer_agent = AgentServer(HelloWorldExecutor(), "peer-a")
     agent = AgentServer(HelloWorldExecutor(), "late-facade", uds=uds)
@@ -269,3 +275,60 @@ async def test_agent_started_later_loads_on_facade_send_and_clears_warning(
     finally:
         await agent.stop()
         await peer_agent.stop()
+
+
+async def test_asking_for_the_status_clears_the_warning_of_an_agent_started_later(
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uds = sockdir / "late.sock"
+    agent = AgentServer(HelloWorldExecutor(), "late", uds=uds)
+    a = await _node_with_url(cluster, "a", "http://localhost/", uds=uds)
+    cfg = _cfg_file(cluster, a, "a")
+    _, out = await _cli(cfg, "status", "--human")
+    assert (
+        f"warning      your agent's card at {uds} hasn't loaded (nothing usable answers); "
+        "start the agent or check a2a.local_agent_socket"
+    ) in out
+    await agent.start()
+    try:
+        # A person's own status tries at once, in the pause too, and waits.
+        _, out = await _cli(cfg, "status", "--human")
+        assert "warning" not in out
+        _, out = await _cli(cfg, "status")
+        assert "warning" not in out
+
+        # The plain one has it tried in the background: the next look is right.
+        monkeypatch.setattr(adapter_module, "CARD_PAUSE", 0.0)
+        late = sockdir / "later.sock"
+        b = await _node_with_url(cluster, "b", "http://localhost/", uds=late)
+        second = AgentServer(HelloWorldExecutor(), "later", uds=late)
+        await second.start()
+        try:
+            cfg = _cfg_file(cluster, b, "b")
+            _, out = await _cli(cfg, "status")
+            await b.wait(lambda: a2a_of(b).capabilities().agent_card is not None)
+            _, out = await _cli(cfg, "status")
+            assert "warning" not in out
+        finally:
+            await second.stop()
+    finally:
+        await agent.stop()
+
+
+async def test_a_persons_status_waits_a_second_at_most_for_an_agent_that_is_silent(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = await _node_with_url(cluster, "a", f"http://127.0.0.1:{_unused_port()}/")
+    silent = asyncio.Event()
+
+    async def never(_self: Any, *_a: Any, **_kw: Any) -> Any:
+        silent.set()
+        await asyncio.Future()
+
+    # Nothing but the status's own limit ends the wait.
+    monkeypatch.setattr(adapter_module, "CARD_TIMEOUT", 3600.0)
+    monkeypatch.setattr(adapter_module.A2ACardResolver, "get_agent_card", never)
+    code, out = await _cli(_cfg_file(cluster, a, "a"), "status", "--human")
+    assert code == 0
+    assert silent.is_set()
+    assert "hasn't loaded (nothing usable answers)" in out

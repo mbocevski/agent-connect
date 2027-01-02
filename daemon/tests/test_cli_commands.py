@@ -3095,7 +3095,8 @@ def test_status_over_fake(fake: Fake) -> None:
 
 
 def test_status_warns_of_the_clock_and_asks_as_the_human_only_when_told_to(fake: Fake) -> None:
-    fake.routes["GET /v0/status"] = {
+    # The person's own view waits for a try to load the agent's card.
+    status = fake.routes["GET /v0/status"] = fake.routes["GET /v0/status?wait=1"] = {
         "identity": ME,
         "fingerprint": "fp",
         "relay": {"url": "wss://relay.example.org", "connected": True},
@@ -3106,12 +3107,12 @@ def test_status_warns_of_the_clock_and_asks_as_the_human_only_when_told_to(fake:
         "pending_approvals": 0,
     }
     assert "warning" not in fake.run("status", "--human").stdout
-    assert fake.calls[-1][0] is True
-    fake.routes["GET /v0/status"]["clock_warning"] = "the clocks differ"
+    assert fake.calls[-1][:2] == (True, "GET /v0/status?wait=1")
+    status["clock_warning"] = "the clocks differ"
     assert "warning      the clocks differ" in fake.run("status", "--human").stdout
     # The agent runs the same command: without the option it is its own view.
     fake.run("status")
-    assert fake.calls[-1][0] is False
+    assert fake.calls[-1][:2] == (False, "GET /v0/status")
 
 
 def test_events_say_what_clocks_that_differ_mean(fake: Fake) -> None:

@@ -15,7 +15,7 @@ use std::time::Duration;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::rng::Rng;
 use agentconnect_runtime::capabilities::{
-    CARD_AWAITED_WARNING, CardUnavailable, CardUnavailableReason, shown_endpoint,
+    CARD_AWAITED_WARNING, CardSetting, CardUnavailable, CardUnavailableReason, shown_endpoint,
 };
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
@@ -95,13 +95,17 @@ impl Adapter for StubAdapter {
 #[test]
 fn endpoints_and_warnings_match_shared_vectors() {
     assert_eq!(CardUnavailableReason::from_code("unknown"), None);
+    assert_eq!(CardSetting::from_name("a2a.facade_socket"), None);
     replay::check(FILE, &["endpoint", "warning"], |case| {
-        let url = case["url"].as_str().unwrap();
+        let address = case["address"].as_str().unwrap();
+        let setting = CardSetting::from_name(case["setting"].as_str().unwrap()).unwrap();
         let code = case["reason"].as_str().unwrap();
         let reason = CardUnavailableReason::from_code(code).unwrap();
         assert_eq!(reason.code(), code);
-        let u = CardUnavailable::new(url, reason);
-        assert_eq!(u.endpoint(), shown_endpoint(url));
+        let u = CardUnavailable::new(address, setting, reason);
+        if setting == CardSetting::Url {
+            assert_eq!(u.endpoint(), shown_endpoint(address));
+        }
         json!({
             "endpoint": u.endpoint(),
             "warning": u.warning(),
@@ -177,6 +181,7 @@ async fn node_status_warns_human_and_agent_strips_credentials_and_clears_when_lo
                     card_expected: true,
                     card_unavailable: Some(CardUnavailable::new(
                         &url,
+                        CardSetting::Url,
                         CardUnavailableReason::Refused,
                     )),
                     ..Capabilities::default()
@@ -188,6 +193,7 @@ async fn node_status_warns_human_and_agent_strips_credentials_and_clears_when_lo
                     card_expected: true,
                     card_unavailable: Some(CardUnavailable::new(
                         &url,
+                        CardSetting::Url,
                         CardUnavailableReason::TimedOut,
                     )),
                     ..Capabilities::default()
@@ -221,8 +227,8 @@ async fn node_status_warns_human_and_agent_strips_credentials_and_clears_when_lo
         json!({
             "endpoint": "http://127.0.0.1:9999",
             "reason": "refused",
-            "warning": "your agent's card at http://127.0.0.1:9999 hasn't loaded (refused); \
-                        start the agent or check a2a.local_agent_url",
+            "warning": "your agent's card at http://127.0.0.1:9999 hasn't loaded (nothing usable \
+                        answers); start the agent or check a2a.local_agent_url",
         })
     );
 

@@ -19,6 +19,10 @@ use crate::node::Node;
 use crate::node::api::Caller;
 use crate::platform::{Timer, Transport};
 
+fn bad(message: &str) -> ApiError {
+    refuse(400, "bad_request", message)
+}
+
 /// The handler names this group serves.
 pub(super) const NAMES: &[&str] = &[
     "_status",
@@ -52,12 +56,25 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static, const ALL: b
     })
 }
 
-/// `GET /v0/status`.
+/// `GET /v0/status`: while an adapter's own Agent Card isn't loaded, asking has
+/// it tried. Only `wait=1` from a person waits for that: a host that asks from
+/// the loop its adapter runs on would keep the try from running.
 pub(super) fn status<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
     req: &'a Request<'a>,
 ) -> Served<'a> {
-    ready(node.status(&req.caller))
+    Box::pin(async move {
+        let person = matches!(req.caller, Caller::Human(_));
+        let wait = match req.params.non_empty("wait").unwrap_or("0") {
+            "0" => false,
+            "1" => person,
+            _ => return Err(bad("wait must be 0 or 1")),
+        };
+        if !matches!(req.caller, Caller::Restricted) {
+            node.try_cards(person, wait).await;
+        }
+        node.status(&req.caller)
+    })
 }
 
 /// `GET /v0/groups`.
@@ -390,5 +407,165 @@ mod stream_tests {
         assert!(hub.has_listener(&group), "listening while it is open");
         drop(streamed);
         assert!(!hub.has_listener(&group), "a closed stream's subscriber stays in the hub");
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    //! `GET /v0/status` has the Agent Cards that aren't loaded tried: whose,
+    //! how, and who waits.
+
+    use std::sync::{Arc, Mutex};
+
+    use agentconnect_core::clock::FakeClock;
+    use serde_json::{Value, json};
+
+    use crate::api_server::head::{end_of_head, parse};
+    use crate::api_server::router::Router;
+    use crate::api_server::{Conn, Routes, Watch};
+    use crate::delivery::{
+        Adapter, BoxFuture, Capabilities, Handover, Settings, View, WithdrawRefused, Withdrawal,
+    };
+    use crate::emit::Event;
+    use crate::node::test_support::node_on;
+    use crate::platform::{ManualTimer, NativeTransport, Spawn, TokioSpawn};
+    use crate::pyjson::Json;
+    use crate::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE};
+
+    /// What was tried: the adapter, whether at once, and its end if awaited.
+    type Tries = Arc<Mutex<Vec<String>>>;
+
+    struct Carded {
+        name: &'static str,
+        restricted: bool,
+        loaded: bool,
+        tries: Tries,
+    }
+
+    fn pending() -> Handover {
+        Handover {
+            outcome: Box::pin(std::future::pending()),
+            stopped: Box::pin(async {}),
+        }
+    }
+
+    impl Adapter for Carded {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn restricted(&self) -> bool {
+            self.restricted
+        }
+        fn deliver(&self, _: &View, _: &Json) -> Handover {
+            pending()
+        }
+        fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+            pending()
+        }
+        fn withdraw(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&std::collections::BTreeSet<String>>,
+        ) -> Result<Withdrawal, WithdrawRefused> {
+            Ok(Withdrawal::none())
+        }
+        fn idle(&self) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                card_expected: true,
+                agent_card: self.loaded.then(|| Json::from(&json!({"name": "x"}))),
+                ..Capabilities::default()
+            }
+        }
+        fn try_card(&self, now: bool) -> Option<BoxFuture<()>> {
+            let how = if now { "now" } else { "soon" };
+            self.tries
+                .lock()
+                .unwrap()
+                .push(format!("{} {how}", self.name));
+            let (tries, name) = (Arc::clone(&self.tries), self.name);
+            Some(Box::pin(async move {
+                tries.lock().unwrap().push(format!("{name} ended"));
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn asking_has_the_missing_cards_tried_and_only_a_person_waits() {
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, _) = node_on(clock, timer);
+        let node = Arc::new(node);
+        let token = |file: &str| {
+            std::fs::read_to_string(dir.path().join(file))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let (agent, human) = (token(API_TOKEN_FILE), token(HUMAN_TOKEN_FILE));
+        let router: Router<NativeTransport, ManualTimer> = Router::new(Arc::clone(&node));
+        let ask = async |target: &str, token: &str| {
+            let text = format!("GET {target} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n");
+            let n = end_of_head(text.as_bytes()).unwrap().unwrap();
+            let head = parse(&text.as_bytes()[..n]).unwrap();
+            let conn = Conn {
+                restricted: false,
+                peer: None,
+                human_allowed: true,
+                restricted_allowed: false,
+            };
+            let found = router
+                .route(&head, &conn)
+                .unwrap_or_else(|a| panic!("refused {}", a.status));
+            let answer = router.run(found, Vec::new(), Watch::detached()).await;
+            let answer = answer.expect("answered");
+            (answer.status, Value::from(&answer.payload))
+        };
+        // Before the adapters start there is nothing to try.
+        assert_eq!(ask("/v0/status?wait=1", &human).await.0, 200);
+
+        let tries = Tries::default();
+        let adapter = |name, restricted, loaded| {
+            let tries = Arc::clone(&tries);
+            Arc::new(Carded {
+                name,
+                restricted,
+                loaded,
+                tries,
+            }) as Arc<dyn Adapter>
+        };
+        let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+        node.start_adapters(
+            vec![
+                adapter("main", false, false),
+                adapter("tier", true, false),
+                adapter("loaded", false, true),
+            ],
+            Settings::default(),
+            vec!["main".into()],
+            &spawn,
+        )
+        .unwrap();
+        for (target, token, want) in [
+            ("/v0/status", &agent, &["main soon"][..]),
+            // An agent can't wait, nor have a try before its pause ends.
+            ("/v0/status?wait=1", &agent, &["main soon"]),
+            ("/v0/status", &human, &["main soon", "tier soon"]),
+            ("/v0/status?wait=0", &human, &["main soon", "tier soon"]),
+            (
+                "/v0/status?wait=1",
+                &human,
+                &["main now", "tier now", "main ended", "tier ended"],
+            ),
+        ] {
+            assert_eq!(ask(target, token).await.0, 200, "{target}");
+            assert_eq!(std::mem::take(&mut *tries.lock().unwrap()), want, "{target}");
+        }
+        let (status, refused) = ask("/v0/status?wait=2", &human).await;
+        assert_eq!((status, &refused["code"]), (400, &json!("bad_request")));
+        assert!(tries.lock().unwrap().is_empty());
     }
 }

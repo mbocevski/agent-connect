@@ -259,7 +259,7 @@ def status(
             "--human",
             help="Your own view, with the human token: counts what the agent isn't shown, "
             "and warns when this computer's clock and the relay's differ or with why a local "
-            "agent's card hasn't loaded.",
+            "agent's card hasn't loaded. Tries that card again first, for at most a second.",
         ),
     ] = False,
     config: ConfigOpt = None,
@@ -274,7 +274,9 @@ def status(
     file it is and what helps."""
     with guard(as_json):
         try:
-            info = connect(config, human=human).request("GET", "/v0/status")
+            info = connect(config, human=human).request(
+                "GET", "/v0/status?wait=1" if human else "/v0/status"
+            )
         except ApiClientError as e:
             if e.code != "database_unusable":
                 raise

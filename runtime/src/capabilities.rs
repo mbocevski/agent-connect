@@ -232,8 +232,10 @@ pub fn shown_endpoint(url: &str) -> String {
 /// Why an expected own Agent Card hasn't loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardUnavailableReason {
-    /// Connection refused, unreachable or rejected before an answer.
+    /// Nothing answers over HTTP there, or only that it can't now.
     Refused,
+    /// The agent refused the token, or wants one.
+    TokenRefused,
     /// Fetching the card timed out.
     TimedOut,
     /// Something answered, and it wasn't a usable Agent Card.
@@ -248,6 +250,7 @@ impl CardUnavailableReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Refused => "refused",
+            Self::TokenRefused => "token_refused",
             Self::TimedOut => "timed_out",
             Self::NotAgentCard => "not_agent_card",
             Self::OtherAgent => "other_agent",
@@ -259,6 +262,7 @@ impl CardUnavailableReason {
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
             "refused" => Some(Self::Refused),
+            "token_refused" => Some(Self::TokenRefused),
             "timed_out" => Some(Self::TimedOut),
             "not_agent_card" => Some(Self::NotAgentCard),
             "other_agent" => Some(Self::OtherAgent),
@@ -267,27 +271,68 @@ impl CardUnavailableReason {
     }
 }
 
-/// An expected own Agent Card that hasn't been loaded yet, with its sanitized
-/// configured address (`scheme://host:port` only) and reason.
+/// The setting that says where the agent is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardSetting {
+    /// `a2a.local_agent_url`.
+    Url,
+    /// `a2a.local_agent_socket`, which every request goes to.
+    Socket,
+    /// `a2a.restricted_agent_socket`, the restricted tier's.
+    RestrictedSocket,
+}
+
+impl CardSetting {
+    /// Its name in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Url => "a2a.local_agent_url",
+            Self::Socket => "a2a.local_agent_socket",
+            Self::RestrictedSocket => "a2a.restricted_agent_socket",
+        }
+    }
+
+    /// The setting of that name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Url, Self::Socket, Self::RestrictedSocket]
+            .into_iter()
+            .find(|s| s.name() == name)
+    }
+}
+
+/// An expected own Agent Card that hasn't been loaded yet: where the agent is
+/// configured to be, and why its card isn't there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardUnavailable {
     endpoint: String,
+    setting: CardSetting,
     /// Why the card hasn't loaded.
     pub reason: CardUnavailableReason,
 }
 
 impl CardUnavailable {
-    /// Sanitize `url` to `scheme://host:port` so credentials, paths and queries
-    /// never enter `Capabilities` or `GET /v0/status`.
+    /// `address` is what `setting` holds. A URL is reduced to
+    /// `scheme://host:port`, so credentials, paths and queries never enter
+    /// `Capabilities` or `GET /v0/status`; a socket's path is shown, unless it
+    /// has a control character, which a terminal would act on.
     #[must_use]
-    pub fn new(url: &str, reason: CardUnavailableReason) -> Self {
+    pub fn new(address: &str, setting: CardSetting, reason: CardUnavailableReason) -> Self {
+        let endpoint = match setting {
+            CardSetting::Url => shown_endpoint(address),
+            _ if address.chars().any(char::is_control) => UNPARSABLE_ENDPOINT.to_owned(),
+            _ => address.to_owned(),
+        };
         Self {
-            endpoint: shown_endpoint(url),
+            endpoint,
+            setting,
             reason,
         }
     }
 
-    /// The configured endpoint as `scheme://host:port` (or `(unparsable)`).
+    /// The configured endpoint as `scheme://host:port` (or `(unparsable)`), or
+    /// the socket's path.
     #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
@@ -297,25 +342,44 @@ impl CardUnavailable {
     /// reason, with no text from the agent.
     #[must_use]
     pub fn warning(&self) -> String {
-        let ep = &self.endpoint;
-        match self.reason {
-            CardUnavailableReason::Refused => format!(
-                "your agent's card at {ep} hasn't loaded (refused); start the agent or check \
-                 a2a.local_agent_url"
+        let setting = self.setting.name();
+        let (why, help) = match self.reason {
+            CardUnavailableReason::Refused => (
+                "nothing usable answers",
+                format!("start the agent or check {setting}"),
             ),
-            CardUnavailableReason::TimedOut => format!(
-                "your agent's card at {ep} hasn't loaded (timed out); check that the agent \
-                 answers or check a2a.local_agent_url"
+            CardUnavailableReason::TokenRefused => (
+                "the agent refused the token or wants one",
+                match self.setting {
+                    CardSetting::RestrictedSocket => {
+                        "the restricted tier's agent gets none, so let it answer without".to_owned()
+                    }
+                    _ => "check a2a.local_agent_token_file".to_owned(),
+                },
             ),
-            CardUnavailableReason::NotAgentCard => format!(
-                "your agent's card at {ep} hasn't loaded (not an Agent Card); check what listens \
-                 at a2a.local_agent_url"
+            CardUnavailableReason::TimedOut => (
+                "timed out",
+                format!("check that the agent answers or check {setting}"),
             ),
-            CardUnavailableReason::OtherAgent => format!(
-                "your agent's card at {ep} hasn't loaded (another agent than configured); match \
-                 its card's URL with a2a.local_agent_url"
+            CardUnavailableReason::NotAgentCard => (
+                "not an Agent Card",
+                match self.setting {
+                    CardSetting::Url => {
+                        format!("check what listens at {setting} and the path in it")
+                    }
+                    CardSetting::Socket => format!(
+                        "check what listens at {setting} and the path in a2a.local_agent_url"
+                    ),
+                    CardSetting::RestrictedSocket => format!("check what listens at {setting}"),
+                },
             ),
-        }
+            CardUnavailableReason::OtherAgent => (
+                "its card names another address; localhost and 127.0.0.1 count as different",
+                format!("match the URL in its card with {setting}"),
+            ),
+        };
+        let endpoint = &self.endpoint;
+        format!("your agent's card at {endpoint} hasn't loaded ({why}); {help}")
     }
 }
 

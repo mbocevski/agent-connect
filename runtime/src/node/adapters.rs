@@ -226,7 +226,7 @@ impl<M: Timer + 'static> Adapters<M> {
             .filter(|e| include_restricted || !e.restricted)
             .find_map(|e| {
                 let caps = lock(&e.capabilities);
-                if !(caps.card_expected && caps.agent_card.is_none()) {
+                if !lacks_card(&caps) {
                     return None;
                 }
                 Some(
@@ -236,6 +236,11 @@ impl<M: Timer + 'static> Adapters<M> {
                 )
             })
     }
+}
+
+/// Whether an adapter with `caps` is set up to have an Agent Card and has none.
+fn lacks_card(caps: &Capabilities) -> bool {
+    caps.card_expected && caps.agent_card.is_none()
 }
 
 /// What an adapter learns about the group (`GroupView`), if it still
@@ -354,6 +359,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         Ok(withdrawn)
+    }
+
+    /// The status is asked for, by a `person` or the main agent: each adapter
+    /// that the caller sees and that lacks its Agent Card tries to load it
+    /// ([`Adapter::try_card`]). With `wait`, they begin at once and this returns
+    /// when they have ended, or after [`CARD_WAIT`](crate::delivery::CARD_WAIT).
+    pub(crate) async fn try_cards(&self, person: bool, wait: bool) {
+        let Some(registry) = self.adapters.registry() else {
+            return;
+        };
+        // All begin here: the waits below are for all of them at once.
+        let tries: Vec<_> = registry
+            .entries
+            .iter()
+            .filter(|e| (person || !e.restricted) && lacks_card(&lock(&e.capabilities)))
+            .filter_map(|e| e.handlers.try_card(wait))
+            .collect();
+        if wait {
+            for tried in tries {
+                tried.await;
+            }
+        }
     }
 
     /// Whether `adapter` is this node's delivery queue itself, not merely
