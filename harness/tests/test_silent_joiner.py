@@ -53,7 +53,9 @@ async def test_only_a_member_that_sent_nothing_is_named_and_once(cluster: Cluste
     assert not a.adapter.of_type("member_silent"), "the human's only"
     await a.restart()
     await a.connected()
-    await cluster.advance(LATER, until=lambda: d.me in silent(a, gid))
+    # More than once: a pass before `a` has caught up with the relay names nobody
+    # and looks again a minute later.
+    await advance_until(cluster.advance, LATER, lambda: d.me in silent(a, gid))
     assert silent(a, gid) == [c.me, d.me]
     assert silent(b, gid) == [], "b added nobody"
 
