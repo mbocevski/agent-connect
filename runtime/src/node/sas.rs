@@ -2422,6 +2422,26 @@ pub(super) mod tests {
         assert!(!humans.confirmed(&other));
     }
 
+    /// A further device that is confirmed after a rename leaves the name of the
+    /// comparison as it is: nobody compared codes under the new one.
+    #[tokio::test]
+    async fn a_further_device_keeps_the_name_of_the_comparison() {
+        let humans = Humans::new();
+        let (them, _, run) = humans.compared_as(Some("Priya")).await;
+        let (other, key) = humans.device(&them, "a further device", 1);
+        humans.same(&them, &run).await;
+        humans.call_it(&them, Some("Marko"));
+        let path = format!("/sas/runs/{run}/devices");
+        assert_eq!(humans.confirm(&path, &key, 1).await, None);
+        assert!(humans.confirmed(&other));
+        let (group, me) = (&humans.group, humans.node.me());
+        let view = humans
+            .node
+            .tx(|tx| crate::store::names::view(tx, group, &them, &me, Some("Marko"), true))
+            .unwrap();
+        assert_eq!(view.name_when_verified.as_deref(), Some("Priya"));
+    }
+
     /// The further devices have the time an answer has, and a newer
     /// comparison with the member ends it.
     #[tokio::test]
