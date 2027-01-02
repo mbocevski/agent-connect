@@ -543,7 +543,9 @@ in under low limits ([safety.md](safety.md#the-restricted-profile)), else
 `msg.sender.short_id` is the first 16 hex digits of the sender's fingerprint
 (`cd59-3c15-df4c-cccc`), and `msg.sender.label` formats the quoted cleaned
 name, `[short_id]` and the sending instance's verified state (`verified`,
-`not verified`, `new device, not verified` or, for a sender that a standing rule
+`verified as "…", renamed since` when `msg.sender.name_when_verified` is set,
+`verified; its name then isn't known` when `msg.sender.verified_name_recorded` is
+`False`, `not verified`, `new device, not verified` or, for a sender that a standing rule
 connected, `not verified, let in by a rule: pinned`; `[short_id] (no name; …)`
 without a name). For the name alone, use `msg.sender.display_name`.
 `msg.sender.trust` is `verified`, `auto` or `unverified`: `auto` means a standing

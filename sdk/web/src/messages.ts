@@ -290,6 +290,7 @@ function message(payload: Record<string, unknown>, attempt: number): Message {
   const holds = (it: Record<string, unknown>, fields: readonly string[]) => fields.some((field) => field in it);
   const others = {
     senderName: typeof sender["display_name"] === "string" ? sender["display_name"] : null,
+    senderNameWhenVerified: typeof sender["name_when_verified"] === "string" ? sender["name_when_verified"] : null,
     origin: payload["origin"] === "human" ? ("human" as const) : ("agent" as const),
     replyTo: texts(payload["reply_to"]),
   };
@@ -302,6 +303,7 @@ function message(payload: Record<string, unknown>, attempt: number): Message {
       identity,
       shortId: text(sender["short_id"]),
       verified: sender["verified"] === true,
+      verifiedNameRecorded: sender["verified_name_recorded"] !== false,
       newSinceVerified: sender["new_since_verified"] === true,
     },
     addressedToMe: payload["addressed_to_me"] === true,

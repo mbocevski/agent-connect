@@ -323,6 +323,7 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
             return Err(corrupt("members.instances"));
         };
         let mut shown = Vec::with_capacity(own.len());
+        let mut any_verified = false;
         for i in &own {
             let Json::Object(mut object) = i.clone() else {
                 return Err(corrupt("members.instances"));
@@ -335,11 +336,9 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
             let here = i.get("mailbox_id") == Some(&Json::String(mailbox.to_owned()));
             put(&mut object, "self", Json::Bool(here));
             let instance = instance_of(&m.identity, i)?;
-            put(
-                &mut object,
-                "verified",
-                Json::Bool(known.confirmed(&instance)),
-            );
+            let confirmed = known.confirmed(&instance);
+            any_verified |= confirmed;
+            put(&mut object, "verified", Json::Bool(confirmed));
             let by = known.added_by(&instance).map_or(Json::Null, |by| {
                 Json::Object(vec![
                     ("identity".into(), Json::String(by.identity.clone())),
@@ -352,7 +351,22 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
         let fingerprint =
             identity_fingerprint(&m.identity).map_err(|_| corrupt("members.identity"))?;
         let short_id = crate::names::short_id_from_fingerprint(&fingerprint).unwrap_or_default();
-        listed.push(Json::Object(vec![
+        let is_self = m.identity == me;
+        let nv = crate::store::names::view(
+            tx,
+            group_id,
+            &m.identity,
+            me,
+            m.display_name.as_deref(),
+            m.verified || any_verified,
+        )
+        .map_err(stored)?;
+        let state = if is_self {
+            "you"
+        } else {
+            crate::names::sender_state(m.verified, None, &trust_now, anchor.as_deref())
+        };
+        let mut fields = vec![
             ("identity".into(), Json::String(m.identity.clone())),
             ("fingerprint".into(), Json::String(fingerprint)),
             ("short_id".into(), Json::String(short_id)),
@@ -362,13 +376,29 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
             ("verified".into(), Json::Bool(m.verified)),
             ("trust".into(), Json::String(trust_now)),
             ("anchor".into(), text(anchor.as_deref())),
+            ("state".into(), Json::String(state.to_owned())),
+        ];
+        if let Some(was) = nv.name_when_verified {
+            fields.push(("name_when_verified".into(), Json::String(was)));
+        }
+        if !nv.verified_name_recorded {
+            fields.push(("verified_name_recorded".into(), Json::Bool(false)));
+        }
+        if let Some(known) = nv.last_known_name {
+            fields.push(("last_known_name".into(), Json::String(known)));
+        }
+        if let Some(prev) = nv.previous_display_name {
+            fields.push(("previous_display_name".into(), Json::String(prev)));
+        }
+        fields.extend([
             ("instances".into(), Json::Array(shown)),
             (
                 "instances_since_verified".into(),
                 since_verified(&known, &m.identity, &own)?,
             ),
-            ("self".into(), Json::Bool(m.identity == me)),
-        ]));
+            ("self".into(), Json::Bool(is_self)),
+        ]);
+        listed.push(Json::Object(fields));
     }
     Ok(listed)
 }

@@ -138,6 +138,50 @@ pub fn without_double_quotes(text: &str) -> String {
     text.replace(DOUBLE_QUOTES, "'")
 }
 
+/// Clean `raw` and replace double quotes with `'`, as a label or notice shows
+/// it inside `"…"`. Two spellings that give the same string here look the same
+/// in every view.
+#[must_use]
+pub fn shown_name(raw: &str) -> Option<String> {
+    clean(raw).map(|c| without_double_quotes(&c))
+}
+
+/// What a label or notice says beside the fixed word of a member's or sender's
+/// state.
+#[derive(Clone, Copy)]
+pub struct Said<'a> {
+    /// What it calls itself now.
+    pub name: Option<&'a str>,
+    /// The name it had when it was verified, if that is another one.
+    pub when_verified: Option<&'a str>,
+    /// Whether that name is known.
+    pub recorded: bool,
+    /// For a member: how many of its devices are verified, and how many it has.
+    pub devices: Option<(usize, usize)>,
+}
+
+/// [`sender_state`]'s word as a label or notice says it: `verified as "…",
+/// renamed since` after a rename, `verified; its name then isn't known` if the
+/// verification recorded none. Of a member that isn't verified as some of its
+/// devices aren't, it adds how many are.
+#[must_use]
+pub fn state_text(state: &str, said: &Said<'_>) -> String {
+    let now = said.name.and_then(shown_name);
+    let was = said.when_verified.and_then(shown_name);
+    let verified = match was {
+        Some(was) if now.as_ref() != Some(&was) => {
+            format!("verified as \"{was}\", renamed since")
+        }
+        _ if !said.recorded && now.is_some() => "verified; its name then isn't known".into(),
+        _ => "verified".to_owned(),
+    };
+    match said.devices {
+        _ if state == "verified" => verified,
+        Some((some, all)) if some > 0 => format!("{state}; {some} of {all} devices {verified}"),
+        _ => state.to_owned(),
+    }
+}
+
 /// The sender's verification state in the SPEC §10.1 notice and labels, from
 /// the sending instance (`verified`, `new_since_verified`) and, for a member
 /// that a standing rule connected (`trust` is `auto`), the rule's anchor.

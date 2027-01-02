@@ -275,6 +275,7 @@ pub mod leaves;
 pub mod ledger;
 pub mod listings;
 pub mod membership;
+pub mod names;
 pub mod open_times;
 pub mod outbox;
 pub mod owner_domains;

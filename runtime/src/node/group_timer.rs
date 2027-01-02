@@ -181,8 +181,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let waits = self.transact(None, |t| super::resync_waits::tell(t, gid))?;
                     let named =
                         self.transact(None, |t| super::capabilities::step_name_due(t, gid))?;
+                    let renames = self.transact(None, |t| super::renames::step_due(t, gid))?;
                     Ok([
-                        leaves, timeout, succession, silent, renewal, unseen, waits, named,
+                        leaves, timeout, succession, silent, renewal, unseen, waits, named, renames,
                     ])
                 });
             match checked {

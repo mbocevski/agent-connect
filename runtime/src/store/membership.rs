@@ -18,10 +18,12 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 39] = [
+pub const GROUP_KEYS: [&str; 41] = [
     "close_pending",
     "card_held",
     "card_full",
+    "name",
+    "renames",
     "name_due",
     "name_told",
     "name_sent_at",
@@ -910,9 +912,16 @@ pub fn drop_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErr
 ///
 /// [`StorageError::Backend`].
 pub fn unverify(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    super::names::clear_group_verified(tx, group_id)?;
     let sql = "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?";
     tx.execute(sql, &[t(group_id)]).map(drop)
 }
+
+/// Member display-name change caused by a device removal (`(identity, old, new)`).
+pub type MemberRename = (String, Option<String>, Option<String>);
+
+/// `(joined, gone, renamed)` answered by [`set_members_named`].
+pub type MembersChange = (Vec<String>, Vec<String>, Vec<MemberRename>);
 
 /// Replace the group's member set with `members`, `(identity, role,
 /// instances)` in the order to write them (`Store.set_members`). Members
@@ -928,6 +937,21 @@ pub fn set_members(
     group_id: &str,
     members: &[(&str, &str, &Json)],
 ) -> Result<(Vec<String>, Vec<String>), StorageError> {
+    let (joined, gone, _) = set_members_named(tx, group_id, members)?;
+    Ok((joined, gone))
+}
+
+/// [`set_members`], also answering any display-name changes where a removed
+/// device's card gave way to a remaining device's card.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_members_named(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    members: &[(&str, &str, &Json)],
+) -> Result<MembersChange, StorageError> {
     super::savepoint(tx, |tx| {
         let mut before = Vec::new();
         for r in tx.query(
@@ -949,7 +973,9 @@ pub fn set_members(
                     &[t(group_id), t(identity)],
                 )?;
             }
+            super::names::forget_member(tx, group_id, identity)?;
         }
+        let mut renamed = Vec::new();
         for (identity, role, instances) in members {
             tx.execute(
                 "INSERT INTO members (group_id, identity, role, instances) VALUES (?, ?, ?, ?) \
@@ -957,7 +983,9 @@ pub fn set_members(
              instances = excluded.instances",
                 &[t(group_id), t(identity), t(role), dumped(instances)],
             )?;
-            super::cards::only_of(tx, group_id, identity, instances)?;
+            if let Some((old, new)) = super::cards::only_of(tx, group_id, identity, instances)? {
+                renamed.push(((*identity).to_owned(), old, new));
+            }
         }
         let mut joined: Vec<String> = members
             .iter()
@@ -967,7 +995,7 @@ pub fn set_members(
         joined.sort();
         joined.dedup();
         returned(tx, group_id, &joined)?;
-        Ok((joined, gone))
+        Ok((joined, gone, renamed))
     })
 }
 

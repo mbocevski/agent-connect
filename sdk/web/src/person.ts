@@ -11,13 +11,15 @@ import { HELP, ended, notice } from "./texts.js";
 import type { Code, CompareOptions, Comparison, Confirmed, Deletion, LabelsDiffer, Notice, OnPerson, Person } from "./types.js";
 
 type Run = PersonRoutes["GET /v0/groups/{gid}/sas/runs/{run}"]["response"];
+type Same = PersonRoutes["POST /v0/groups/{gid}/members/{identity}/verify"]["response"];
 type Labels = PersonRoutes["POST /v0/groups/{gid}/sas/runs/{run}/labels"]["response"];
 type Events = PersonRoutes["GET /v0/events"]["response"]["events"];
 type Group = AgentRoutes["GET /v0/groups/{gid}"]["response"];
 type Rows = AgentRoutes["GET /v0/groups"]["response"]["groups"];
 
 /** What a `Comparison` says, without its functions. */
-type Seen = Pick<Comparison, "state" | "code" | "help" | "warning" | "endedBy" | "stoppedBy" | "offerDifferent">;
+type Seen = Pick<Comparison, "state" | "code" | "help" | "warning" | "endedBy" | "stoppedBy" | "offerDifferent" | "renamed" | "untrusted">;
+type Names = Pick<Seen, "renamed" | "untrusted">;
 /** One comparison. A change of the group starts it anew: `run` is the last. */
 interface Track {
   readonly groupId: string;
@@ -60,7 +62,13 @@ function codeOf(run: Run): Code | null {
   };
 }
 
-const over = (help: string | null): Seen => ({
+/** What it was called when the person started, and a later name that `said` has. */
+const names = (name: string | null, said: { readonly renamed_to?: string | null }): Names => ({
+  renamed: said.renamed_to !== undefined,
+  untrusted: { name, renamedTo: said.renamed_to ?? null },
+});
+
+const over = (help: string | null): Omit<Seen, keyof Names> => ({
   state: "over",
   code: null,
   help,
@@ -70,9 +78,13 @@ const over = (help: string | null): Seen => ({
   offerDifferent: false,
 });
 
-const seen = (run: Run, confirmed: boolean): Seen => ({ ...now(run, confirmed), stoppedBy: run.committers ?? [] });
+const seen = (run: Run, confirmed: boolean): Seen => ({
+  ...now(run, confirmed),
+  ...names(run.peer_name, run),
+  stoppedBy: run.committers ?? [],
+});
 
-function now(run: Run, confirmed: boolean): Seen {
+function now(run: Run, confirmed: boolean): Omit<Seen, keyof Names> {
   const never = run.unpaired_text !== undefined;
   const code = codeOf(run);
   if (code && run.answerable) return { ...over(HELP.code), state: "code", code };
@@ -356,7 +368,7 @@ export class PersonSide {
       same: async () => {
         this.#clicks.take(since);
         if (!now.code) throw refusal("compare_again");
-        return this.#same(track, run);
+        return this.#same(track, run, now.untrusted.name);
       },
       otherLabels: async (theirs, mine, options) => {
         this.#clicks.take(since);
@@ -390,23 +402,23 @@ export class PersonSide {
       if (this.#over) throw refusal("not_running");
       const said = await this.#onRun("comparison", track).catch(() => null);
       // Its worker ended, and the run with it.
-      if (!said || said.status === 404) now = over(HELP.gone);
+      if (!said || said.status === 404) now = { ...over(HELP.gone), renamed: now.renamed, untrusted: now.untrusted };
       else if (said.status === 200) now = seen(said.body as Run, track.confirmed);
       if (JSON.stringify(now) !== JSON.stringify(last)) return this.#comparison(track, now);
     }
     return this.#comparison(track, last);
   }
 
-  async #same(track: Track, run: string): Promise<Confirmed> {
+  async #same(track: Track, run: string, name: string | null): Promise<Confirmed> {
     const said = await this.#call("same", track.groupId, track.peer, run);
     if (said.status === 404 || said.status === 409) throw refusal("compare_again");
-    answered(said);
+    const known = names(name, answered(said) as Same);
     track.confirmed = true;
     try {
       const left = (await this.#devices(track.groupId, track.peer)).filter((one) => !one.verified);
-      return { remaining: left.map((one) => one.instance_id) };
+      return { remaining: left.map((one) => one.instance_id), ...known };
     } catch {
-      return { remaining: null };
+      return { remaining: null, ...known };
     }
   }
 

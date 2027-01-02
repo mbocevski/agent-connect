@@ -47,6 +47,7 @@ from agentconnect.adapter import (
     looks_like_id,
     sender_state,
     short_id_from_fingerprint,
+    state_text,
     without_double_quotes,
 )
 from agentconnect.adapter import member_label as adapter_member_label
@@ -1498,6 +1499,7 @@ def groups_show(
             detail = f"{m['role']}  {len(m['instances'])} instance(s)"
             for line in _member_lines("  ", _member_label(m), detail):
                 typer.echo(line)
+            _echo_names_before(m)
             typer.echo(f"    fingerprint  {m['fingerprint']}")
             typer.echo(f"    identity     {m['identity']}")
             for i in m["instances"]:
@@ -1638,7 +1640,11 @@ def _held_sender(m: Mapping[str, Any]) -> tuple[str, bool]:
     it is gone from the group, both as the daemon says: only it can tell that
     device from another with the same instance id. Without its word the sender
     isn't verified."""
-    known = {k: m.get(k) for k in ("short_id", "display_name")}
+    known = {
+        k: m.get(k)
+        for k in ("short_id", "display_name", "name_when_verified", "verified_name_recorded")
+        if k in ("short_id", "display_name") or k in m
+    }
     member = _unlisted(str(m.get("sender") or "")) | known
     if m.get("direction") == "out":
         return _label_as(member, "you"), False
@@ -2022,12 +2028,31 @@ def _peer_name(member: Mapping[str, Any]) -> str:
 def _member_state(member: Mapping[str, Any]) -> str:
     if member.get("self"):
         return "you"
-    return sender_state(
-        bool(member.get("verified")),
-        member.get("new_since_verified"),
-        str(member.get("trust") or "unverified"),
-        member.get("anchor"),
+    devices = member.get("instances") or ()
+    raw_name = member.get("display_name")
+    raw_was = member.get("name_when_verified")
+    return state_text(
+        sender_state(
+            bool(member.get("verified")),
+            member.get("new_since_verified"),
+            str(member.get("trust") or "unverified"),
+            member.get("anchor"),
+        ),
+        raw_name if isinstance(raw_name, str) else None,
+        raw_was if isinstance(raw_was, str) else None,
+        member.get("verified_name_recorded") is not False,
+        (sum(bool(d.get("verified")) for d in devices), len(devices)),
     )
+
+
+def _echo_names_before(member: Mapping[str, Any]) -> None:
+    """The names that the member's label doesn't say: the oldest one known of a
+    member verified before names were recorded, and the last one before this."""
+    last_known, before = member.get("last_known_name"), member.get("previous_display_name")
+    if last_known:
+        typer.echo(f"    last known   {_quote_name(last_known)}")
+    if before and before not in (last_known, member.get("name_when_verified")):
+        typer.echo(f"    name before  {_quote_name(before)}")
 
 
 def _label_as(member: Mapping[str, Any], state: str | None) -> str:
@@ -2085,9 +2110,10 @@ def _member_lines(lead: str, label: str, *details: str) -> list[str]:
         lines, lead = [lead.rstrip()], f"{indent}  "
     name, quote, rest = label.partition('" [')
     if quote and not _fits(lead + label):
-        lines += [f'{lead}{name}"', f"{lead}  [{rest}"]
+        lines.append(f'{lead}{name}"')
+        lines += _wrapped(f"{lead}  [{rest}", label).split("\n")
     else:
-        lines.append(lead + label)
+        lines += _wrapped(lead + label, label).split("\n")
     below = f"{indent}  " + "  ".join(details)
     if _fits(below):
         return [*lines, below] if details else lines
@@ -2095,15 +2121,16 @@ def _member_lines(lead: str, label: str, *details: str) -> list[str]:
 
 
 def _wrapped(text: str, *labels: str) -> str:
-    """`text`, broken where it gets too wide, never inside the quoted name of
-    one of the `labels` in it."""
+    """`text`, broken where it gets too wide, never inside a quoted name of one
+    of the `labels` in it."""
     if _fits(text):
         return text
     for label in labels:
-        # With its closing quote: one name can begin with another.
-        name, quote, _ = label.partition('" [')
-        name += quote[:1]
-        text = text.replace(name, name.replace(" ", "\0"))
+        # A member's label can be wide itself, so it breaks between its names.
+        # With the quotes: one name can begin with another.
+        member = '" [' in label or 'verified as "' in label
+        for name in re.findall(r'"[^"]*"', label) if member else [label]:
+            text = text.replace(name, name.replace(" ", "\0"))
     indent = text[: len(text) - len(text.lstrip())]
     first, *words = text.lstrip().split(" ")
     lines = [indent + first]
@@ -2304,12 +2331,10 @@ def _aborted(
     if view["warning"]:
         _say(f"WARNING: {clean(view['warning_text'])}", as_json=as_json)
         if view.get("committer"):
-            names = {m["identity"]: m["display_name"] for m in info["members"]}
-            raw_name = names.get(view["committer"])
-            who = (
-                _quote_name(raw_name) if raw_name and clean(raw_name) else clean(view["committer"])
-            )
-            _say(f"The commit that ended it came from {who}.", as_json=as_json)
+            by_id = {str(m["identity"]): m for m in info["members"]}
+            committer = str(view["committer"])
+            who = _label_as(by_id.get(committer) or _unlisted(committer), None)
+            _say(_wrapped(f"The commit that ended it came from {who}.", who), as_json=as_json)
     if view["stopped"]:
         _say(clean(view["stop_text"]), as_json=as_json)
         _offer_mismatch(api, gid, info, view["run"], as_json)
@@ -2350,8 +2375,10 @@ def verify(
         if not others:
             raise CliError("no_members", "no other members yet; nothing to verify", EXIT_FAILED)
         peer = _pick_member(others, member, other_only=True, names=True)
-        name = _peer_name(peer)
         run = _start_run(api, gid, peer, instance, as_json)
+        # "Same" counts for the name that the run has: this one is shown.
+        peer |= {"display_name": run["peer_name"]}
+        name = _peer_name(peer)
         who = _member_label(peer)
         _say(
             _wrapped(f"Comparing short codes with {who} in {clean(info['name'])}.", who),
@@ -2395,8 +2422,12 @@ def verify(
             return
         if not same_labels:
             _labels_differ(api, gid, info, view, as_json)
+        told = _ask_renamed(api, gid, peer, view["run"], as_json)
         body = {"verified": True, "run": view["run"]}
-        api.request("POST", f"/v0/groups/{gid}/members/{peer['identity']}/verify", body)
+        done = api.request("POST", f"/v0/groups/{gid}/members/{peer['identity']}/verify", body)
+        if (now := _renamed_to(done)) not in {None, told}:
+            _say(f"{name} changed its name while you answered: it is now {now}.", as_json=as_json)
+            _say(f"What you confirmed counts for {name}.", as_json=as_json)
         more = _other_devices(api, gid, info, peer, view["run"], as_json)
         if as_json:
             emit_json(
@@ -2412,6 +2443,37 @@ def verify(
             )
         else:
             typer.echo(f"Marked {name}'s instance {labels['peer']} as verified.")
+
+
+def _renamed_to(said: Mapping[str, Any]) -> str | None:
+    """What a member is called now, as text, if that isn't the name that its
+    comparison has."""
+    if "renamed_to" not in said:
+        return None
+    now = said["renamed_to"]
+    return f"called {_quote_name(now)}" if isinstance(now, str) else "without a name"
+
+
+def _ask_renamed(
+    api: ApiClient, gid: str, peer: Mapping[str, Any], run: str, as_json: bool
+) -> str | None:
+    """Before "same code" is recorded: the member may have changed its name while
+    its human was asked. What the person was told of that."""
+    try:
+        now = _renamed_to(api.request("GET", f"/v0/groups/{gid}/sas/runs/{run}"))
+    except ApiClientError:
+        return None  # the answer itself says what is wrong
+    if now is None:
+        return None
+    name = _peer_name(peer)
+    _say(
+        f"{name} changed its name since you started to compare: it is now {now}. What you "
+        f"confirm counts for {name}.",
+        as_json=as_json,
+    )
+    if not typer.confirm("Mark it as verified?", default=False, err=as_json):
+        raise CliError("renamed", "nothing was confirmed", EXIT_REFUSED)
+    return now
 
 
 def _devices(api: ApiClient, gid: str, identity: str) -> list[dict[str, Any]]:
@@ -3344,7 +3406,8 @@ def events(
     """Print daemon events (one JSON object per line with --json). Uses the
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
-    events about who holds a role in a group, about a removal that failed,
+    events about who holds a role in a group, about a member that changed its
+    name, about a removal that failed,
     about a revoked connection that is still held, about messages an MCP
     session left, about clocks that differ, about a request from a device that
     claims to be you and about devices that aren't verified any more.
@@ -4303,8 +4366,13 @@ def _connection_entry(
     known: Mapping[str, Any] = {"trust": "auto", "anchor": conn.get("anchor")}
     if member is not None:
         known = member
-    shown = ("display_name", "verified", "trust", "anchor")
-    return {"identity": identity, "fingerprint": fp} | {k: known.get(k) for k in shown}
+    always = ("display_name", "verified", "trust", "anchor")
+    optional = ("name_when_verified", "verified_name_recorded")
+    return (
+        {"identity": identity, "fingerprint": fp}
+        | {k: known.get(k) for k in always}
+        | {k: known[k] for k in optional if k in known}
+    )
 
 
 def _resolve_revoke_group(api: ApiClient, ref: str) -> tuple[str, str, bool]:

@@ -213,8 +213,9 @@ pub trait Host {
         peer: &str,
         nonce: &Bytes32,
     ) -> Result<Bytes32, Error>;
-    /// Confirm the member's `instance` (hex), compared in `epoch`; whether
-    /// it is still there as it was then (SPEC §11.5).
+    /// Confirm the member's `instance` (hex), compared in `epoch` while the
+    /// human saw it as `name`; whether it is still there as it was then (SPEC
+    /// §11.5).
     ///
     /// # Errors
     ///
@@ -225,6 +226,7 @@ pub trait Host {
         identity: &str,
         instance: &str,
         epoch: u64,
+        name: Option<&str>,
     ) -> Result<bool, Error>;
     /// Queue one ceremony message: `inner` as the engine builds it for the
     /// human's origin, hop 0, `msg_id`, and the run's `sas` meta.
@@ -269,6 +271,9 @@ struct Run {
     id: String,
     group_id: String,
     peer: String,
+    /// What the member called itself when its human started to compare, over
+    /// restarts: the name they see, and the one that "same" records.
+    name: Option<String>,
     started_at: i64,
     command: String,
     restart: u32,
@@ -346,7 +351,7 @@ crate::redact::redacting_debug!(Run {
         code_tries,
         unsettled
     ],
-    hidden: [peer_nonce],
+    hidden: [name, peer_nonce],
 });
 
 impl Run {
@@ -358,6 +363,14 @@ impl Run {
     /// human, the run is one that doesn't pair.
     fn joined(&self) -> bool {
         self.paired.is_some() && self.named
+    }
+
+    /// What its human saw the member as: its name then, else its identity.
+    fn called(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.peer)
     }
 
     fn epoch_or_zero(&self) -> u64 {
@@ -373,6 +386,7 @@ impl Run {
             id: self.id.clone(),
             group_id: self.group_id.clone(),
             peer: self.peer.clone(),
+            name: self.name.clone(),
             started_at: self.started_at,
             command: self.command.clone(),
             restart: self.restart,
@@ -622,6 +636,39 @@ fn display_name(h: &mut dyn Host, group_id: &str, identity: &str) -> Result<Opti
         .and_then(|m| m.display_name))
 }
 
+/// What a run's member is called now that it changed its name since its human
+/// started to compare; `None` if it has no name any more.
+pub struct Renamed {
+    /// Its name now.
+    pub to: Option<String>,
+}
+
+crate::redact::redacting_debug!(Renamed {
+    shown: [],
+    hidden: [to]
+});
+
+/// What the run's member is called now, if that isn't what its human saw when
+/// they started. `None` too for one that is gone.
+fn renamed(h: &mut dyn Host, run: &Run) -> Result<Option<Renamed>, Error> {
+    let members = h.members(&run.group_id)?;
+    let Some(member) = members.into_iter().find(|m| m.identity == run.peer) else {
+        return Ok(None);
+    };
+    let shown = |name: Option<&str>| name.and_then(crate::names::shown_name);
+    let now = member.display_name.as_deref().and_then(crate::names::clean);
+    Ok((shown(now.as_deref()) != shown(run.name.as_deref())).then_some(Renamed { to: now }))
+}
+
+/// What the run's human saw the member as, for as long as it is in the group.
+fn seen_as(h: &mut dyn Host, run: &Run) -> Result<Json, Error> {
+    let there = h
+        .members(&run.group_id)?
+        .iter()
+        .any(|m| m.identity == run.peer);
+    Ok(opt_text(run.name.as_deref().filter(|_| there)))
+}
+
 /// `_name`: a member's display name, else its identity.
 fn name(h: &mut dyn Host, group_id: &str, identity: &str) -> Result<String, Error> {
     Ok(display_name(h, group_id, identity)?
@@ -696,10 +743,7 @@ fn event(
     let mut all = vec![
         ("run".to_owned(), text(&run.id)),
         ("peer".to_owned(), text(&peer)),
-        (
-            "peer_name".to_owned(),
-            opt_text(display_name(h, &group_id, &peer)?.as_deref()),
-        ),
+        ("peer_name".to_owned(), seen_as(h, run)?),
     ];
     all.extend(data);
     h.tell(&group_id, kind, Json::Object(all));
@@ -1105,6 +1149,30 @@ fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
     }
 }
 
+/// Refuse a run with the member of `key` in this epoch, or so soon after one
+/// by another instance of this identity.
+fn may_begin(h: &mut dyn Host, runs: &mut Runs, key: &(String, String)) -> Result<(), RunError> {
+    // One that may pass is the route's `internal`: the human asks again.
+    let epoch = h.core_epoch(&key.0)?;
+    if epoch > MAX_EPOCH {
+        return Err(refused(
+            "bad_request",
+            "the group's epoch is beyond a run's range",
+        ));
+    }
+    runs.none_later(h.now());
+    if let Some((e, at)) = runs.siblings.get(key)
+        && *e == epoch
+        && h.now() - at < SIBLING_WINDOW_SECS
+    {
+        return Err(refused(
+            "conflict",
+            "another instance of your identity is comparing codes with this member",
+        ));
+    }
+    Ok(())
+}
+
 /// `start`, also for a restart: `after` is the run this one restarts (same
 /// command).
 fn start_run(
@@ -1128,6 +1196,7 @@ fn start_run(
     let Some(member) = members.iter().find(|m| m.identity == peer) else {
         return Err(refused("not_found", "no such member"));
     };
+    let name = after.map_or_else(|| member.display_name.clone(), |a| runs.all[a].name.clone());
     if let Some(want) = instance
         && !member
             .instances
@@ -1143,24 +1212,7 @@ fn start_run(
             "a comparison with this member is under way",
         ));
     }
-    // One that may pass is the route's `internal`: the human asks again.
-    let epoch = h.core_epoch(group_id)?;
-    if epoch > MAX_EPOCH {
-        return Err(refused(
-            "bad_request",
-            "the group's epoch is beyond a run's range",
-        ));
-    }
-    runs.none_later(h.now());
-    if let Some((e, at)) = runs.siblings.get(&key)
-        && *e == epoch
-        && h.now() - at < SIBLING_WINDOW_SECS
-    {
-        return Err(refused(
-            "conflict",
-            "another instance of your identity is comparing codes with this member",
-        ));
-    }
+    may_begin(h, runs, &key)?;
     // A warning that rolled back with its step counts here too.
     for i in 0..runs.all.len() {
         if runs.all[i].group_id == group_id && runs.all[i].peer == peer {
@@ -1184,6 +1236,7 @@ fn start_run(
         id: run_id.clone(),
         group_id: group_id.to_owned(),
         peer: peer.to_owned(),
+        name,
         started_at: now,
         command,
         restart,
@@ -1263,10 +1316,7 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
         ("run".to_owned(), text(&run.id)),
         ("group_id".to_owned(), text(&group_id)),
         ("peer".to_owned(), text(&peer)),
-        (
-            "peer_name".to_owned(),
-            opt_text(display_name(h, &group_id, &peer)?.as_deref()),
-        ),
+        ("peer_name".to_owned(), seen_as(h, run)?),
         ("epoch".to_owned(), opt_u64(run.epoch)),
         ("state".to_owned(), text(run.state)),
         ("unpaired".to_owned(), Json::Bool(unpaired)),
@@ -1283,6 +1333,9 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
             Json::Number((run.started_at + RUN_TIMEOUT_SECS).into()),
         ),
     ];
+    if let Some(Renamed { to: now }) = renamed(h, run)? {
+        out.push(("renamed_to".to_owned(), opt_text(now.as_deref())));
+    }
     if let Some((instance, _)) = &run.paired {
         out.push(("peer_instance".to_owned(), text(instance)));
     }
@@ -1324,8 +1377,7 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
         };
     if unpaired || never_paired {
         // SPEC §11.5: a run that never pairs is how a fork can show.
-        let peer_name = name(h, &group_id, &peer)?;
-        let t = format_text(UNPAIRED_TEXT, &[("name", &peer_name)]);
+        let t = format_text(UNPAIRED_TEXT, &[("name", run.called())]);
         out.push(("unpaired_text".to_owned(), text(&t)));
     }
     if run.warning {
@@ -1385,7 +1437,8 @@ pub fn view(
 
 /// **Human-only.** The human read the same code (SPEC §11.5): `peer`, which
 /// must be the run's, is verified at this instance, also after an epoch
-/// change within the window.
+/// change within the window. It counts for the name that the human saw when they
+/// started. What the member is called now, if that is another one.
 ///
 /// # Errors
 ///
@@ -1399,7 +1452,7 @@ pub fn confirm(
     group_id: &str,
     run_id: &str,
     peer: &str,
-) -> Result<(), RunError> {
+) -> Result<Option<Renamed>, RunError> {
     group_or_refuse(h, group_id)?;
     runs.none_later(h.now());
     let i = lookup(runs, group_id, run_id, "no such comparison")?;
@@ -1427,7 +1480,8 @@ pub fn confirm(
     let (Some((instance, _)), Some(epoch)) = (run.paired.clone(), run.epoch) else {
         return Err(refused("not_done", "this comparison has no code"));
     };
-    if !h.confirm_instance(&group, &who, &instance, epoch)? {
+    let name = run.name.clone();
+    if !h.confirm_instance(&group, &who, &instance, epoch, name.as_deref())? {
         if !h.members(&group)?.iter().any(|m| m.identity == who) {
             return Err(refused("not_found", "no such member"));
         }
@@ -1440,7 +1494,7 @@ pub fn confirm(
     store::sas::set_warnings(h.tx(), &group, &who, 0, &[])?;
     runs.all[i].answered = true;
     runs.all[i].same_at = Some((h.now(), h.running()));
-    Ok(())
+    Ok(renamed(h, &runs.all[i])?)
 }
 
 /// A comparison that the human answered "same".
@@ -2274,10 +2328,8 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
         if now < notice {
             due.push(notice);
         } else if !run.unpaired_told {
-            let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+            let t = format_text(UNPAIRED_TEXT, &[("name", run.called())]);
             runs.all[i].unpaired_told = true;
-            let peer_name = name(h, &group_id, &peer)?;
-            let t = format_text(UNPAIRED_TEXT, &[("name", &peer_name)]);
             event(h, runs, i, "sas_unpaired", vec![("text".into(), text(&t))])?;
         }
     }
@@ -2503,6 +2555,7 @@ pub(crate) mod tests {
             id: id.into(),
             group_id: "g".into(),
             peer: peer.into(),
+            name: None,
             started_at: 0,
             command: id.into(),
             restart: 0,

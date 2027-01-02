@@ -26,6 +26,7 @@ from agentconnect.adapter import (
     notice,
     safe_handle,
     sender_state,
+    state_text,
 )
 from agentconnect_core import part_kind
 from agentconnect_sdk.errors import PayloadError
@@ -83,6 +84,10 @@ class Sender:
     new_since_verified: bool | None = None
     #: First 16 hex digits of the sender's fingerprint (``cd59-3c15-df4c-cccc``).
     short_id: str = ""
+    #: Name when verified, while ``verified`` is true and the shown name differs.
+    name_when_verified: str | None = None
+    #: ``False`` if ``verified``, and what it was called then isn't known.
+    verified_name_recorded: bool = True
 
     def __post_init__(self) -> None:
         if not self.short_id:
@@ -93,7 +98,12 @@ class Sender:
         return member_label(
             self.display_name,
             self.short_id or safe_handle(self.identity),
-            sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+            state_text(
+                sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+                self.display_name,
+                self.name_when_verified,
+                self.verified_name_recorded,
+            ),
         )
 
 
@@ -191,6 +201,8 @@ class Message:
             new_since_verified=self.sender.new_since_verified,
             trust=self.sender.trust,
             anchor=self.sender.anchor,
+            name_when_verified=self.sender.name_when_verified,
+            verified_name_recorded=self.sender.verified_name_recorded,
         )
 
     @property
@@ -309,6 +321,7 @@ def parse_payload(payload: Any) -> Message | Event:
         ts = _obj(d.get("trust_state"), "trust_state")
         display = s.get("display_name")
         raw_short = s.get("short_id")
+        raw_was = s.get("name_when_verified")
         return Message(
             event=name,
             msg_id=_str(d, "msg_id"),
@@ -322,6 +335,8 @@ def parse_payload(payload: Any) -> Message | Event:
                 s["anchor"] if isinstance(s.get("anchor"), str) else None,
                 _new_since_verified(s),
                 raw_short if isinstance(raw_short, str) else "",
+                raw_was if isinstance(raw_was, str) else None,
+                s.get("verified_name_recorded") is not False,
             ),
             to=_strings(d.get("to"), "to"),
             addressed_to_me=d.get("addressed_to_me") is True,

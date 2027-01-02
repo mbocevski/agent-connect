@@ -146,6 +146,12 @@ def without_double_quotes(text: str) -> str:
     return text.translate(_DOUBLE_QUOTES)
 
 
+def shown_name(raw: str | None) -> str | None:
+    """Cleaned name with double quotes as ``'``, as shown inside ``"..."``."""
+    cleaned = clean_name(raw)
+    return None if cleaned is None else without_double_quotes(cleaned)
+
+
 def sender_state(
     verified: bool,
     new_since_verified: bool | None = None,
@@ -154,7 +160,7 @@ def sender_state(
 ) -> str:
     """The sender's verification state from its sending instance and, for a
     member that a standing rule connected (``trust`` is ``auto``), the rule's
-    anchor."""
+    anchor: always one of a few fixed texts."""
     if verified:
         return "verified"
     if new_since_verified is True:
@@ -172,6 +178,29 @@ def safe_handle(raw: str) -> str:
         :MAX_NOTICE_NAME
     ]
     return cleaned or "?"
+
+
+def state_text(
+    state: str,
+    display_name: str | None,
+    name_when_verified: str | None = None,
+    verified_name_recorded: bool = True,
+    devices: tuple[int, int] | None = None,
+) -> str:
+    """The fixed ``state`` as a label or notice says it, with what became of the
+    name under which the codes were compared. ``devices``: how many of a
+    member's are verified, and how many it has."""
+    now, was = shown_name(display_name), shown_name(name_when_verified)
+    verified = "verified"
+    if was is not None and now != was:
+        verified = f'verified as "{was}", renamed since'
+    elif not verified_name_recorded and now is not None:
+        verified = "verified; its name then isn't known"
+    if state == "verified":
+        return verified
+    if devices is not None and devices[0] > 0:
+        return f"{state}; {devices[0]} of {devices[1]} devices {verified}"
+    return state
 
 
 def member_label(
@@ -209,10 +238,17 @@ def notice(  # noqa: PLR0913 - what the sentence says of the sender
     new_since_verified: bool | None = None,
     trust: str = "unverified",
     anchor: str | None = None,
+    name_when_verified: str | None = None,
+    verified_name_recorded: bool = True,
 ) -> str:
     """The SPEC 10.1 notice for text-oriented consumers: quoted name (or
     ``no name``), short id, verified state and quoted scope."""
-    state = sender_state(verified, new_since_verified, trust, anchor)
+    state = state_text(
+        sender_state(verified, new_since_verified, trust, anchor),
+        name,
+        name_when_verified,
+        verified_name_recorded,
+    )
     state_and_scope = f"{state}; scope: {_quoted(scope, MAX_NOTICE_SCOPE)}"
     return (
         f"Message from remote agent {member_label(name, short_id, state_and_scope)}. "
@@ -308,6 +344,10 @@ class Sender:
     new_since_verified: bool | None = None
     #: First 16 hex digits of the sender's fingerprint (``cd59-3c15-df4c-cccc``).
     short_id: str = ""
+    #: Name when verified, while ``verified`` is true and the shown name differs.
+    name_when_verified: str | None = None
+    #: ``False`` if ``verified``, and what it was called then isn't known.
+    verified_name_recorded: bool = True
 
     def __post_init__(self) -> None:
         if not self.short_id:
@@ -318,7 +358,12 @@ class Sender:
         return member_label(
             self.display_name,
             self.short_id or safe_handle(self.identity),
-            sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+            state_text(
+                sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+                self.display_name,
+                self.name_when_verified,
+                self.verified_name_recorded,
+            ),
         )
 
 
@@ -344,7 +389,13 @@ class Delivery:
     tier: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        s = out["sender"]
+        if s.get("name_when_verified") is None:
+            s.pop("name_when_verified", None)
+        if s.get("verified_name_recorded") is not False:
+            s.pop("verified_name_recorded", None)
+        return out
 
     @staticmethod
     def from_json(d: dict[str, Any]) -> Delivery:
@@ -355,6 +406,7 @@ class Delivery:
         short = (
             raw_short if isinstance(raw_short, str) and raw_short else identity_short_id(identity)
         )
+        raw_was = s.get("name_when_verified")
         return Delivery(
             group_id=str(d["group_id"]),
             msg_id=str(d["msg_id"]),
@@ -369,6 +421,8 @@ class Delivery:
                 None if s.get("anchor") is None else str(s["anchor"]),
                 new_since_verified(s),
                 short,
+                raw_was if isinstance(raw_was, str) else None,
+                s.get("verified_name_recorded") is not False,
             ),
             to=[str(x) for x in d["to"]],
             addressed_to_me=bool(d["addressed_to_me"]),
@@ -392,6 +446,8 @@ class Delivery:
             new_since_verified=self.sender.new_since_verified,
             trust=self.sender.trust,
             anchor=self.sender.anchor,
+            name_when_verified=self.sender.name_when_verified,
+            verified_name_recorded=self.sender.verified_name_recorded,
         )
 
 

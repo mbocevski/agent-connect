@@ -56,8 +56,17 @@ const code = (who) => ({
   otherStarted: did("started"),
   state: fake.over ? "over" : "waiting", offerDifferent: true, stoppedBy: [],
   code: { digits: who, emoji: [], mine: "1", theirs: "2" },
-  next: () => new Promise(() => {}),
-  same: async () => (fake.did.push(["same", who]), { remaining: [] }),
+  renamed: fake.renamed !== undefined, untrusted: { name: who, renamedTo: fake.renamed ?? null },
+  // The same comparison, once the member has the name that the test gives it.
+  next: () => new Promise((done) => (fake.rename = (name) => {
+    fake.renamed = name;
+    done(code(who));
+  })),
+  same: async () => {
+    fake.did.push(["same", who]);
+    const { renamed, untrusted } = code(who);
+    return { remaining: [], renamed, untrusted };
+  },
   different: did("different"), cancel: did("cancel"),
 });
 fake.groups = [group("g1", "Shop"), group("g2", "Cafe")];
@@ -322,6 +331,24 @@ async def test_a_press_never_counts_for_the_next_comparison(
     await change(opened)
     assert await opened.evaluate("fake.did") == []
     await expect(opened.locator("#read")).to_be_hidden()
+
+
+async def test_a_press_from_before_a_new_name_is_no_yes_to_it(opened: Page, hand: Mouse) -> None:
+    await group(opened, "Shop").click()
+    await opened.locator("#people li", has_text="bob").get_by_role("button").click()
+    same, told = opened.locator("#same"), opened.locator("#renamed")
+    await expect(opened.locator("#digits")).to_have_text("bob")
+    await expect(told).to_be_empty()
+    await hand.down(same)
+    await opened.evaluate("fake.rename('mallory')")
+    await expect(told).to_contain_text('It is now "mallory" [bob].')
+    await expect(told).to_contain_text('What you confirm counts for "bob" [bob].')
+    await hand.up(same)
+    await change(opened)
+    assert await opened.evaluate("fake.did") == []
+    await same.click()
+    await change(opened)
+    assert await opened.evaluate("fake.did") == [["same", "bob"]]
 
 
 async def test_a_press_never_compares_again_with_the_next_one(opened: Page, hand: Mouse) -> None:

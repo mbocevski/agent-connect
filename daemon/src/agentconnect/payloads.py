@@ -79,20 +79,25 @@ def event_name(kind: str) -> str:
 
 def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
     sender = delivery.sender
+    sender_json: dict[str, Any] = {
+        "identity": sender.identity,
+        "instance_id": sender.instance_id,
+        "display_name": sender.display_name,
+        "verified": sender.verified,
+        "trust": sender.trust,
+        "anchor": sender.anchor,
+        "new_since_verified": sender.new_since_verified,
+        "short_id": sender.short_id,
+    }
+    if sender.name_when_verified is not None:
+        sender_json["name_when_verified"] = sender.name_when_verified
+    if not sender.verified_name_recorded:
+        sender_json["verified_name_recorded"] = False
     out: dict[str, Any] = {
         "event": event_name(delivery.kind),
         "msg_id": delivery.msg_id,
         "group": group_json(group),
-        "sender": {
-            "identity": sender.identity,
-            "instance_id": sender.instance_id,
-            "display_name": sender.display_name,
-            "verified": sender.verified,
-            "trust": sender.trust,
-            "anchor": sender.anchor,
-            "new_since_verified": sender.new_since_verified,
-            "short_id": sender.short_id,
-        },
+        "sender": sender_json,
         "to": list(delivery.to),
         "addressed_to_me": delivery.addressed_to_me,
         "scope": delivery.scope,

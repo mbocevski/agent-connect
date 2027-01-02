@@ -48,7 +48,20 @@ export interface GroupMember {
   readonly self: boolean;
   /** The person compared codes with every device that this member has now. */
   readonly verified: boolean;
-  readonly untrusted: { readonly name: string | null };
+  /** False if it isn't known what the member was called when codes were compared, and
+   * it has a name now. */
+  readonly verifiedNameRecorded: boolean;
+  /** How many of its devices the person compared codes with, and how many it has. */
+  readonly devices: { readonly verified: number; readonly all: number };
+  readonly untrusted: {
+    readonly name: string | null;
+    /** What the person saw it as when codes were compared, if it has another name now. */
+    readonly nameWhenVerified: string | null;
+    /** The oldest name known, if `verifiedNameRecorded` is false. Nobody confirmed it. */
+    readonly lastKnownName: string | null;
+    /** The name before this one. */
+    readonly previousName: string | null;
+  };
 }
 
 /** The time and the numbers are what the relay says. */
@@ -100,6 +113,7 @@ interface AnyMessage {
   readonly attempt: number;
   readonly untrusted: {
     readonly senderName: string | null;
+    readonly senderNameWhenVerified: string | null;
     /** What the sender says of itself: a program or a person. */
     readonly origin: "agent" | "human";
     readonly replyTo: readonly string[];
@@ -112,6 +126,9 @@ export interface MessageSender {
   readonly shortId: string;
   /** This very device is one the person compared codes with. */
   readonly verified: boolean;
+  /** False if it isn't known what the member was called when codes were compared, and
+   * it has a name now. */
+  readonly verifiedNameRecorded: boolean;
   /** The device joined after the codes were compared. */
   readonly newSinceVerified: boolean;
 }
@@ -225,6 +242,12 @@ export interface Comparison {
   readonly stoppedBy: readonly string[];
   /** Offer "treat this as different codes" beside `help`: `different()`. */
   readonly offerDifferent: boolean;
+  /** The member has another name by now than `untrusted.name`. Tell the person
+   * before they answer. */
+  readonly renamed: boolean;
+  /** `name`: what the member called itself when this began. Show this one: `same()`
+   * counts for it, and for no later one. `renamedTo`: the later one. */
+  readonly untrusted: { readonly name: string | null; readonly renamedTo: string | null };
   /** Resolves with the next state. If the group changed before there was a code,
    * the comparison starts anew by itself, up to three times. */
   next(): Promise<Comparison>;
@@ -285,6 +308,10 @@ export interface Confirmed {
    * comparison of its own: `compare(…, { device })`. `null`: this one is
    * confirmed, but the others couldn't be read. */
   readonly remaining: readonly string[] | null;
+  /** The member changed its name before this was recorded. It counts for
+   * `untrusted.name`, which the person was shown: tell them. */
+  readonly renamed: boolean;
+  readonly untrusted: Comparison["untrusted"];
 }
 
 export interface Notice {

@@ -65,6 +65,7 @@ pub fn forget(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         drop_confirmed(tx, group_id)?;
         tx.execute("DELETE FROM admissions WHERE group_id = ?", &[t(group_id)])?;
+        super::names::clear_group_verified(tx, group_id)?;
         let sql = "UPDATE members SET verified = 0, verified_epoch = NULL WHERE group_id = ?";
         tx.execute(sql, &[t(group_id)]).map(drop)
     })
@@ -235,7 +236,9 @@ fn summarised(m: &Json) -> Result<Instance, StorageError> {
 
 /// Confirm the instance that a comparison in `epoch` was made with
 /// ([`Admissions::compared`]); whether it is still there. The member keeps
-/// the epoch, for whom joins later.
+/// the epoch, for whom joins later, and `name`, under which the human saw it
+/// when they started to compare: not the name it has by now, which it may have
+/// given itself meanwhile.
 ///
 /// # Errors
 ///
@@ -244,8 +247,8 @@ pub fn confirm(
     tx: &mut dyn Tx,
     group_id: &str,
     identity: &str,
-    instance_id: &str,
-    epoch: i64,
+    (instance_id, epoch): (&str, i64),
+    name: Option<&str>,
 ) -> Result<bool, StorageError> {
     let mut known = load(tx, group_id)?;
     let Some(compared) = known.compared(identity, instance_id, epoch).cloned() else {
@@ -257,12 +260,14 @@ pub fn confirm(
         &[SqlValue::Integer(epoch), t(group_id), t(identity)],
     )?;
     save(tx, group_id, &known)?;
+    super::names::record_verified(tx, group_id, identity, name)?;
     Ok(true)
 }
 
 /// Confirm the instance of `identity` at `mailbox` that is in the group since
 /// `since`: the one the human was shown. Whether it still is that one; an
-/// instance that left or came back meanwhile isn't.
+/// instance that left or came back meanwhile isn't. The name of the comparison
+/// before it stands.
 ///
 /// # Errors
 ///
@@ -529,12 +534,18 @@ fn instance(identity: &str, stored: &Value) -> Result<Instance, StorageError> {
     })
 }
 
-/// Sets `members.verified` from the leaves and what is known of them.
+/// Sets `members.verified` from the leaves and what is known of them. Of a member
+/// with no confirmed instance, the name of its comparison goes too.
 fn mark(tx: &mut dyn Tx, group_id: &str, known: &Admissions) -> Result<(), StorageError> {
     for m in members::of(tx, group_id)? {
-        let mut verified = !m.instances.is_empty();
+        let (mut verified, mut any) = (!m.instances.is_empty(), false);
         for i in &m.instances {
-            verified &= known.confirmed(&instance(&m.identity, i)?);
+            let confirmed = known.confirmed(&instance(&m.identity, i)?);
+            verified &= confirmed;
+            any |= confirmed;
+        }
+        if !any {
+            super::names::clear_verified(tx, group_id, &m.identity)?;
         }
         if verified != m.verified {
             tx.execute(

@@ -426,8 +426,8 @@ const INFO = {
   policy: { require_verified: true },
   trust_state: { self: "unverified", members: 2 },
   members: [
-    { identity: ME, fingerprint: "1234", short_id: "1234-0000-0000-0000", role: "owner", self: true, verified: false, display_name: "Ada" },
-    { identity: "ac:v0:other", fingerprint: "5678", short_id: "5678-0000-0000-0000", role: "new", self: false, verified: true, display_name: null },
+    { identity: ME, fingerprint: "1234", short_id: "1234-0000-0000-0000", role: "owner", self: true, verified: false, display_name: "Ada", instances: [] },
+    { identity: "ac:v0:other", fingerprint: "5678", short_id: "5678-0000-0000-0000", role: "new", self: false, verified: true, display_name: null, instances: [{ verified: true }, { verified: false }] },
   ],
 };
 
@@ -458,8 +458,32 @@ test("groups say what others wrote under untrusted only", async () => {
     role: "member",
     self: false,
     verified: true,
-    untrusted: { name: null },
+    verifiedNameRecorded: true,
+    devices: { verified: 1, all: 2 },
+    untrusted: { name: null, nameWhenVerified: null, lastKnownName: null, previousName: null },
   });
+  routes.group = ok({
+    ...INFO,
+    members: [
+      INFO.members[0],
+      {
+        ...INFO.members[1],
+        display_name: "Marko",
+        name_when_verified: "Priya",
+        last_known_name: "Vera",
+        previous_display_name: "Priya",
+        verified_name_recorded: false,
+      },
+    ],
+  });
+  const renamed = await member.groupInfo("g");
+  assert.deepEqual(renamed.people[1].untrusted, {
+    name: "Marko",
+    nameWhenVerified: "Priya",
+    lastKnownName: "Vera",
+    previousName: "Priya",
+  });
+  assert.equal(renamed.people[1].verifiedNameRecorded, false);
 });
 
 test("an invite is read and accepted", async () => {

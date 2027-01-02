@@ -50,6 +50,7 @@ const KINDS: Readonly<Record<string, string>> = {
   held_dropped: "Messages that waited for approval were dropped: there were too many, or their sender's device is gone from the group.",
   held_expired: "A message waited for approval for too long and was dropped.",
   held_set_aside: "A message that waited for approval can't be read any more. It is never delivered.",
+  member_renamed: "A member changed its name. Check who it is in the group's list.",
   member_silent: "A device that was let into the group has sent nothing for a day. Ask its person whether it works.",
   message_failed: "A message couldn't be handled and is lost. Ask its sender to send it again.",
   message_held: "A message is held back until a person approves it. This app can't do that.",
@@ -83,6 +84,8 @@ const LEFT: Readonly<Record<string, string>> = {
 };
 
 const UNSEEN_AT_LIMIT = " If this member loses track of the group now, it may need a new invite.";
+const RENAMED_VERIFIED =
+  "A member that you confirmed changed its name. Check the group's list, and compare codes again if you want the new name confirmed.";
 
 /** The kinds that have a text of their own. */
 export const NOTICES: readonly string[] = Object.keys(KINDS);
@@ -91,6 +94,7 @@ export function notice(kind: string, data: Readonly<Record<string, unknown>>): s
   const outcome = data["outcome"];
   if (kind === "mismatch_leave" && typeof outcome === "string" && Object.hasOwn(LEFT, outcome)) return LEFT[outcome] as string;
   if (kind === "changes_unseen" && data["at_limit"] === true) return `${KINDS[kind]}${UNSEEN_AT_LIMIT}`;
+  if (kind === "member_renamed" && data["verified"] === true) return RENAMED_VERIFIED;
   if (Object.hasOwn(KINDS, kind)) return KINDS[kind] as string;
   return "Something happened that this version of the app has no text for.";
 }
@@ -178,18 +182,39 @@ export function cleanName(raw: string | null | undefined): string | null {
   return cut;
 }
 
+/** What became of the name under which the codes were compared. */
+export interface MemberLabelOptions {
+  readonly nameWhenVerified?: string | null | undefined;
+  readonly verifiedNameRecorded?: boolean | undefined;
+  /** For a member, not for a sender: with these, one that isn't verified because
+   * some of its devices aren't is shown with what holds for the others. */
+  readonly devices?: { readonly verified: number; readonly all: number } | undefined;
+}
+
+// The same words as the daemon's and the runtime's (`testdata/runtime-member-labels.json`).
+function stateText(state: string, now: string | null, { nameWhenVerified, verifiedNameRecorded, devices }: MemberLabelOptions): string {
+  const was = cleanName(nameWhenVerified)?.replace(DOUBLE_QUOTES, "'") ?? null;
+  let verified = "verified";
+  if (was !== null && now !== was) verified = `verified as "${was}", renamed since`;
+  else if (verifiedNameRecorded === false && now !== null) verified = "verified; its name then isn't known";
+  if (state === "verified") return verified;
+  return devices && devices.verified > 0 ? `${state}; ${devices.verified} of ${devices.all} devices ${verified}` : state;
+}
+
 /** How to show a member: `"name" [shortId] (state)`, or `[shortId] (no name; state)`.
  * The name is the one the member chose, cleaned, and can't end its quotes. */
 export function memberLabel(
   displayName: string | null | undefined,
   shortId: string,
   state?: string | null,
+  options?: MemberLabelOptions,
 ): string {
   const id = shortId || "?";
   const cleaned = cleanName(displayName);
-  if (cleaned !== null) {
-    const quoted = `"${cleaned.replace(DOUBLE_QUOTES, "'")}"`;
-    return state ? `${quoted} [${id}] (${state})` : `${quoted} [${id}]`;
+  const shown = cleaned === null ? null : cleaned.replace(DOUBLE_QUOTES, "'");
+  const effective = state && options ? stateText(state, shown, options) : state;
+  if (shown !== null) {
+    return effective ? `"${shown}" [${id}] (${effective})` : `"${shown}" [${id}]`;
   }
-  return state ? `[${id}] (no name; ${state})` : `[${id}] (no name)`;
+  return effective ? `[${id}] (no name; ${effective})` : `[${id}] (no name)`;
 }

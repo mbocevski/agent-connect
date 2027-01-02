@@ -270,14 +270,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         identity: &str,
         instance: &str,
         epoch: u64,
+        name: Option<&str>,
     ) -> Result<bool, Error> {
         let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
         Ok(store::admissions::confirm(
             &mut **self.tx,
             group_id,
             identity,
-            instance,
-            epoch,
+            (instance, epoch),
+            name,
         )?)
     }
 
@@ -1629,7 +1630,8 @@ pub(super) mod tests {
                 format!("{:016x}", node.instance().instance_id())
             );
             let mut confirm = |who: &str, instance: &str| {
-                host.confirm_instance(&group, who, instance, 3).unwrap()
+                host.confirm_instance(&group, who, instance, 3, None)
+                    .unwrap()
             };
             assert!(!confirm(&peer(), "00000000000000bb"), "another one's id");
             assert!(!confirm("ac:v0:nobody", "00000000000000aa"));
@@ -2102,6 +2104,24 @@ pub(super) mod tests {
         /// A member joined, and a comparison with it whose code is shown: the
         /// member, its instance and the run.
         async fn compared(&self) -> (String, String, String) {
+            self.compared_as(None).await
+        }
+
+        /// What the member calls itself from now on, as its card says it.
+        fn call_it(&self, them: &str, name: Option<&str>) {
+            let sql = "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?";
+            let name = name.map_or(SqlValue::Null, |n| SqlValue::Text(n.into()));
+            let group = SqlValue::Text(self.group.clone());
+            self.node
+                .tx(|tx| {
+                    tx.execute(sql, &[name, group, SqlValue::Text(them.into())])
+                        .map(drop)
+                })
+                .unwrap();
+        }
+
+        /// [`Self::compared`], with a member that has this name as it starts.
+        async fn compared_as(&self, name: Option<&str>) -> (String, String, String) {
             use agentconnect_core::rng::Rng;
 
             let (node, group) = (&*self.node, &self.group);
@@ -2109,6 +2129,7 @@ pub(super) mod tests {
             let (them, instance_id) = joined_member(node, &gid);
             let instance = format!("{instance_id:016x}");
             with_member(node, group, &them, &instance);
+            self.call_it(&them, name);
             // The peer's commitment first, so the run pairs at once.
             let theirs = Rng::for_test("node/sas route member nonce")
                 .array::<32>()
@@ -2239,6 +2260,43 @@ pub(super) mod tests {
         assert_eq!(member.verified_epoch, Some(1));
     }
 
+    /// A member that changes its name between the code and the yes is verified
+    /// under the name that its human was shown, never under the later one: the
+    /// run says so before the answer, and the answer says it too.
+    #[tokio::test]
+    async fn a_name_that_changes_before_the_yes_is_told_and_not_recorded() {
+        for (now, told) in [
+            (Some("Marko"), Some(json!("Marko"))),
+            (None, Some(Value::Null)),
+            // Looks the same.
+            (Some("  Priya "), None),
+        ] {
+            let humans = Humans::new();
+            let (them, _, run) = humans.compared_as(Some("Priya")).await;
+            let target = format!("/sas/runs/{run}");
+            let (_, before) = humans.call("GET", &target, &json!({})).await;
+            assert_eq!(before.get("renamed_to"), None, "{before}");
+            humans.call_it(&them, now);
+            let (_, shown) = humans.call("GET", &target, &json!({})).await;
+            assert_eq!(shown["peer_name"], "Priya", "{now:?}");
+            assert_eq!(shown.get("renamed_to"), told.as_ref(), "{now:?}");
+            let verify = format!("/members/{them}/verify");
+            // What a client says of the name counts for nothing.
+            let body = json!({"run": run, "name": "Marko", "peer_name": "Marko"});
+            let (status, said) = humans.call("POST", &verify, &body).await;
+            assert_eq!((status, &said["verified"]), (200, &json!(true)));
+            assert_eq!(said.get("renamed_to"), told.as_ref(), "{now:?}");
+            let (group, me) = (&humans.group, humans.node.me());
+            let view = humans
+                .node
+                .tx(|tx| crate::store::names::view(tx, group, &them, &me, now, true))
+                .unwrap();
+            let was = told.as_ref().map(|_| "Priya");
+            assert_eq!(view.name_when_verified.as_deref(), was, "{now:?}");
+            assert!(view.verified_name_recorded, "{now:?}");
+        }
+    }
+
     /// The run names the device that is confirmed, so an answer that names one
     /// itself is refused; one that takes a mark back names it whole.
     #[tokio::test]
@@ -2362,6 +2420,26 @@ pub(super) mod tests {
         }
         assert_eq!(humans.confirm(&path, &key, 1).await, refused("stale_epoch"));
         assert!(!humans.confirmed(&other));
+    }
+
+    /// A further device that is confirmed after a rename leaves the name of the
+    /// comparison as it is: nobody compared codes under the new one.
+    #[tokio::test]
+    async fn a_further_device_keeps_the_name_of_the_comparison() {
+        let humans = Humans::new();
+        let (them, _, run) = humans.compared_as(Some("Priya")).await;
+        let (other, key) = humans.device(&them, "a further device", 1);
+        humans.same(&them, &run).await;
+        humans.call_it(&them, Some("Marko"));
+        let path = format!("/sas/runs/{run}/devices");
+        assert_eq!(humans.confirm(&path, &key, 1).await, None);
+        assert!(humans.confirmed(&other));
+        let (group, me) = (&humans.group, humans.node.me());
+        let view = humans
+            .node
+            .tx(|tx| crate::store::names::view(tx, group, &them, &me, Some("Marko"), true))
+            .unwrap();
+        assert_eq!(view.name_when_verified.as_deref(), Some("Priya"));
     }
 
     /// The further devices have the time an answer has, and a newer

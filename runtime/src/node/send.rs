@@ -558,16 +558,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Sender<'_, '_, T, M> {
     /// The members of `rows`, as the group's view shows them, and this
     /// identity as the sender.
     fn candidates(&self, group_id: &str, rows: Vec<MemberRow>) -> Result<Vec<Candidate>, Stop> {
+        let known = self.stored(|tx| store::admissions::load(tx, group_id))?;
         rows.into_iter()
             .map(|r| {
                 if r.identity == self.me {
                     let others = r.instances.len() > 1;
                     return Ok(Candidate::own(r.identity, r.display_name, others));
                 }
-                let (trust, anchor) = self
-                    .stored(|tx| super::decide::trust_of(tx, group_id, &r.identity, r.verified))?;
-                let state = crate::names::sender_state(r.verified, None, &trust, anchor.as_deref());
-                Ok(Candidate::new(r.identity, r.display_name, state))
+                let verified = known
+                    .all()
+                    .iter()
+                    .filter(|a| a.in_group && a.confirmed && a.instance.identity == r.identity)
+                    .count();
+                let (trust, anchor, nv) = self.stored(|tx| {
+                    let (trust, anchor) =
+                        super::decide::trust_of(tx, group_id, &r.identity, r.verified)?;
+                    let nv = store::names::view(
+                        tx,
+                        group_id,
+                        &r.identity,
+                        &self.me,
+                        r.display_name.as_deref(),
+                        r.verified || verified > 0,
+                    )?;
+                    Ok((trust, anchor, nv))
+                })?;
+                let state = crate::names::state_text(
+                    crate::names::sender_state(r.verified, None, &trust, anchor.as_deref()),
+                    &crate::names::Said {
+                        name: r.display_name.as_deref(),
+                        when_verified: nv.name_when_verified.as_deref(),
+                        recorded: nv.verified_name_recorded,
+                        devices: Some((verified, r.instances.len())),
+                    },
+                );
+                Ok(Candidate::new(r.identity, r.display_name, &state))
             })
             .collect()
     }

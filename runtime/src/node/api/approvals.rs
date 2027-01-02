@@ -131,14 +131,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         for item in &mut waiting {
             crate::names::enrich_named_object(item, true);
         }
-        let mut automatic = self.route(|t| {
+        let automatic = self.route(|t| {
             let host = ApiHost::new(t);
-            let answer = connections::automatic(&host).map_err(Stop::Storage);
+            let answer = connections::automatic(&host)
+                .map_err(Stop::Storage)
+                .and_then(|mut all| {
+                    t.stored(|tx| {
+                        for item in &mut all {
+                            crate::names::enrich_named_object(item, true);
+                            super::trust::enrich_verified_connection(tx, item, &me)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    Ok(all)
+                });
             (answer, host.seam())
         })?;
-        for item in &mut automatic {
-            crate::names::enrich_named_object(item, true);
-        }
         Ok(Json::Object(vec![
             ("approvals".into(), Json::Array(waiting)),
             ("messages".into(), Json::Array(messages)),

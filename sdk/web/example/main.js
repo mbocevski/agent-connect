@@ -217,7 +217,12 @@ async function showGroups() {
   if (wanted) await showGroup(wanted);
 }
 
-const nameOf = ({ untrusted, shortId }, state) => memberLabel(untrusted.name, shortId, state);
+const nameOf = ({ untrusted, shortId, verifiedNameRecorded, devices }, state) =>
+  memberLabel(untrusted.name, shortId, state, {
+    nameWhenVerified: untrusted.nameWhenVerified,
+    verifiedNameRecorded,
+    devices: state === "you" ? undefined : devices,
+  });
 
 let turn = 0;
 async function showGroup(id) {
@@ -279,9 +284,12 @@ function onMessage(message) {
 // Two members can use the same name. So each message says whose it is by what
 // nobody can choose, and whether the person has compared codes with that device.
 function showMessages() {
-  const row = ({ sender, untrusted: { senderName, text }, kind, otherParts }) => {
+  const row = ({ sender, untrusted: { senderName, senderNameWhenVerified, text }, kind, otherParts }) => {
     const known = sender.verified ? "verified" : sender.newSinceVerified ? "new device, not verified" : "not verified";
-    const from = memberLabel(senderName, sender.shortId, known);
+    const from = memberLabel(senderName, sender.shortId, known, {
+      nameWhenVerified: senderNameWhenVerified,
+      verifiedNameRecorded: sender.verifiedNameRecorded,
+    });
     const more = kind === "text" && !otherParts ? "" : " [Something came that this page can't show.]";
     return [`${from}: ${text ?? ""}${more}`];
   };
@@ -355,6 +363,8 @@ async function compare({ group, one, device }) {
     throw e;
   }
   warned.delete(whom);
+  // "Yes" counts for the name that the comparison has: this one is shown.
+  one = { ...one, untrusted: { ...one.untrusted, name: first.untrusted.name } };
   compared = { group, one, device };
   answer = undefined;
   say("with", `${nameOf(one)}, in “${group.untrusted.name}”. Nobody has confirmed the name.`);
@@ -379,8 +389,16 @@ async function follow(next) {
   }
 }
 
+// "Yes" counts for the name that the person was shown, so a later one is told.
+function newName({ renamed, untrusted: { name, renamedTo } }) {
+  if (!renamed) return "";
+  const [was, now] = [name, renamedTo].map((one) => memberLabel(one, compared.one.shortId));
+  return `This member changed its name since you started to compare. It is now ${now}. What you confirm counts for ${was}.`;
+}
+
 async function showComparison(now) {
   const { state, code, help, warning, endedBy, stoppedBy, offerDifferent } = now;
+  say("renamed", newName(now));
   const blamed = [...new Set([...(endedBy ? [endedBy] : []), ...stoppedBy])];
   const known = blamed.length ? (await member.groupInfo(compared.group.id).catch(() => compared.group)).people : [];
   // Another state came meanwhile, or another comparison.
@@ -408,11 +426,15 @@ async function showComparison(now) {
 }
 
 const ofComparison = () => [compared];
-const ofCode = () => [compared, comparison?.code?.digits];
+// A press from before a new name was shown is no "yes" to it.
+const ofCode = () => [compared, comparison?.code?.digits, comparison && newName(comparison)];
 onClick("same", async () => {
   const whom = compared;
-  const { remaining } = await comparison.same();
+  const said = await comparison.same();
+  const { remaining } = said;
   if (whom !== compared) return showGroups();
+  // It may have changed just before the click.
+  say("renamed", newName(said));
   // Each device has a comparison of its own.
   compared.device = remaining?.[0];
   answer =

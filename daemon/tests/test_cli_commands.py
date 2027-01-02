@@ -18,7 +18,7 @@ from typer.main import get_command
 from typer.testing import CliRunner
 
 import agentconnect_core as ac
-from agentconnect import cli, cli_support
+from agentconnect import cli, cli_support, role_notices
 from agentconnect.apiclient import ApiClientError
 from agentconnect.base64url import b64
 from agentconnect.cli_json import SCHEMAS
@@ -886,9 +886,12 @@ def run_view(state: str = "done", **extra: Any) -> dict[str, Any]:
     return view | extra
 
 
-def sas_routes(fake: Fake, *views: dict[str, Any], gid: str = GID) -> None:
-    """Start answers ``waiting``; the polls answer ``views`` in order."""
-    fake.routes[f"POST /v0/groups/{gid}/members/{BOB}/sas"] = run_view("waiting", group_id=gid)
+def sas_routes(
+    fake: Fake, *views: dict[str, Any], gid: str = GID, name: str | None = "bob"
+) -> None:
+    """Start answers ``waiting``, with ``name``; the polls answer ``views`` in order."""
+    started = run_view("waiting", group_id=gid, peer_name=name)
+    fake.routes[f"POST /v0/groups/{gid}/members/{BOB}/sas"] = started
     fake.routes[f"GET /v0/groups/{gid}/sas/runs/{RUN}"] = list(views or (run_view(),))
     fake.routes[f"POST /v0/groups/{gid}/members/{BOB}/verify"] = {"verified": True}
     fake.routes[f"POST /v0/groups/{gid}/sas/mismatch"] = {"status": "left"}
@@ -1063,7 +1066,7 @@ def test_verify_remove_and_transfer_show_the_short_id(fake: Fake) -> None:
     unnamed = group_info()
     unnamed["members"][1]["display_name"] = ""
     fake.routes[f"GET /v0/groups/{GID}"] = unnamed
-    sas_routes(fake)
+    sas_routes(fake, name=None)
     out = fake.run("verify", GID, input="y\ny\n").stdout
     assert f"Comparing short codes with [{bob_short}] (no name; not verified) in Ops." in out
 
@@ -1595,7 +1598,7 @@ def test_verify_and_unverify_quote_hostile_names_in_every_line(fake: Fake) -> No
     me["instances"].append(me["instances"][0] | {"instance_id": "5" * 16, "self": False})
     info["members"][1]["display_name"] = hostile
     fake.routes[f"GET /v0/groups/{GID}"] = info
-    sas_routes(fake)
+    sas_routes(fake, name=hostile)
     devices_routes(fake, ME, device("0" * 16, self=True, verified=True), device("5" * 16))
     devices_routes(fake, BOB, device("1" * 16, verified=True), device("2" * 16))
     out = fake.run("verify", GID, input="y\ny\nn\n").stdout
@@ -5322,3 +5325,172 @@ def test_a_member_that_isnt_listed_has_the_rule_that_connected_it(fake: Fake) ->
     fake.routes[f"GET /v0/groups/{GID}"] = group_info(members=1)
     out = fake.run("trust", "revoke", GID, input="n\n").output
     assert "(no name; not verified, let in by a rule: pinned)" in out
+
+
+def test_renamed_verified_and_old_verified_views_in_cli(fake: Fake) -> None:
+    """`groups show`, `verify`, `events`, `approvals` and `trust connections`
+    show the name that the comparison was for, and the one before."""
+    short = _short_for(BOB)
+    info = group_info(verified=True)
+    info["members"][1] |= {
+        "display_name": "Marko's deploy bot",
+        "name_when_verified": "Priya's reviewer",
+        "previous_display_name": "Intermediate",
+        "state": "verified",
+    }
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    shown = fake.run("groups", "show", GID).stdout
+    assert (
+        f'"Marko\'s deploy bot" [{short}] (verified as "Priya\'s reviewer", renamed since)' in shown
+    )
+    assert '    name before  "Intermediate"\n' in shown
+
+    sas_routes(fake, name="Marko's deploy bot")
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    ver_out = fake.run("verify", GID, input="y\ny\n").output
+    assert (
+        f'Comparing short codes with "Marko\'s deploy bot" [{short}] '
+        '(verified as "Priya\'s reviewer", renamed since)' in " ".join(ver_out.split())
+    )
+
+    conn = {
+        **CONNECTION,
+        "group_id": GID,
+        "identity": BOB,
+        "fingerprint": _fp_for(BOB),
+        "display_name": "Marko's deploy bot",
+        "state": "verified",
+        "name_when_verified": "Priya's reviewer",
+    }
+    fake.routes["GET /v0/trust/connections"] = {"connections": [conn]}
+    assert (
+        '(verified as "Priya\'s reviewer", renamed since)'
+        in fake.run("trust", "connections").stdout
+    )
+    assert '(verified as "Priya\'s reviewer", renamed since)' in " ".join(
+        fake.run("trust", "revoke", GID, input="n\n").output.split()
+    )
+
+    # Even an 80-char `name_when_verified` wraps cleanly within 100 columns.
+    long_was = "w" * 80
+    info["members"][1] |= {"display_name": "m" * 80, "name_when_verified": long_was}
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    for line in fake.run("groups", "show", GID).stdout.splitlines():
+        assert columns(line) <= 100, line
+
+
+def test_a_member_verified_before_names_were_kept_shows_the_oldest_one_known(fake: Fake) -> None:
+    info = group_info(verified=True)
+    info["members"][1] |= {
+        "display_name": "Three",
+        "verified_name_recorded": False,
+        "last_known_name": "Vera",
+        "previous_display_name": "Two",
+        "state": "verified",
+    }
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    shown = fake.run("groups", "show", GID).stdout
+    assert f'"Three" [{_short_for(BOB)}] (verified; its name then isn\'t known)' in shown
+    assert '    last known   "Vera"\n    name before  "Two"\n' in shown
+    assert (
+        json.loads(fake.run("groups", "show", GID, "--json").stdout)["members"][1][
+            "last_known_name"
+        ]
+        == "Vera"
+    )
+
+
+def test_the_members_line_says_what_holds_for_its_verified_devices(fake: Fake) -> None:
+    info = group_info()
+    info["members"][1] |= {"display_name": "Marko", "name_when_verified": "Priya"}
+    (one,) = info["members"][1]["instances"]
+    info["members"][1]["instances"] = [one | {"verified": True}, one | {"verified": False}]
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    shown = " ".join(fake.run("groups", "show", GID).stdout.split())
+    assert '(not verified; 1 of 2 devices verified as "Priya", renamed since)' in shown
+
+
+def _renamed_routes(fake: Fake, before: dict[str, Any], after: dict[str, Any]) -> None:
+    sas_routes(fake, run_view(), run_view(**before))
+    fake.routes[f"POST /v0/groups/{GID}/members/{BOB}/verify"] = {"verified": True, **after}
+
+
+def _posts(fake: Fake, end: str) -> int:
+    return sum(path.endswith(end) for _, path, *_ in fake.calls)
+
+
+@pytest.mark.parametrize(("to", "said"), [("Marko", 'called "Marko"'), (None, "without a name")])
+def test_verify_tells_of_a_new_name_before_it_records(
+    fake: Fake, to: str | None, said: str
+) -> None:
+    _renamed_routes(fake, {"renamed_to": to}, {"renamed_to": to})
+    result = fake.run("verify", GID, input="y\ny\ny\n")
+    assert result.exit_code == 0, result.output
+    out = " ".join(result.output.split())
+    assert f'"bob" changed its name since you started to compare: it is now {said}.' in out
+    assert 'What you confirm counts for "bob".' in out
+    assert "while you answered" not in out, "told once"
+
+    _renamed_routes(fake, {"renamed_to": to}, {})
+    before = _posts(fake, "/verify")
+    result = fake.run("verify", GID, input="y\ny\nn\n")
+    assert result.exit_code == cli.EXIT_REFUSED
+    assert _posts(fake, "/verify") == before, "nothing was confirmed"
+
+
+def test_verify_tells_of_a_new_name_after_it_when_it_came_too_late(fake: Fake) -> None:
+    _renamed_routes(fake, {}, {"renamed_to": "Marko"})
+    result = fake.run("verify", GID, input="y\ny\n")
+    assert result.exit_code == 0, result.output
+    out = " ".join(result.output.split())
+    assert '"bob" changed its name while you answered: it is now called "Marko".' in out
+    assert 'What you confirmed counts for "bob".' in out
+
+
+def test_verify_shows_the_name_that_the_comparison_has(fake: Fake) -> None:
+    """It may have changed since the group was read."""
+    sas_routes(fake, name="Marko")
+    out = fake.run("verify", GID, input="y\ny\n").output
+    assert 'Comparing short codes with "Marko" [' in out
+    assert 'Does "Marko"\'s human read exactly this code?' in out
+
+
+def test_the_event_of_a_new_name_says_what_the_codes_were_compared_under() -> None:
+    short = _short_for(BOB)
+    who = f"[{short}]"
+    was = {"name_when_verified": "Priya"}
+    yes: dict[str, Any] = {"verified": True}
+    for data, said in (
+        ({"from": "Priya", "to": "Marko"}, f'"Priya" is now called "Marko" {who}.'),
+        (
+            {"from": "Priya", "to": "Marko", **yes, **was},
+            f'"Priya" is now called "Marko" {who}. You compared codes under "Priya".',
+        ),
+        (
+            {"from": "A", "to": "B", "changes": 19, **yes, **was},
+            f'"A" changed its name 19 times and is now called "B" {who}. '
+            'You compared codes under "Priya".',
+        ),
+        (
+            {"from": "A", "to": "A", "changes": 2},
+            f'"A" changed its name 2 times and is "A" again {who}.',
+        ),
+        ({"from": "A", "to": None}, f'"A" has no name any more {who}.'),
+        ({"from": None, "to": "B"}, f'A member without a name is now called "B" {who}.'),
+        (
+            {"from": None, "to": None, "changes": 2},
+            f"A member without a name changed its name 2 times and has no name again {who}.",
+        ),
+        (
+            {"from": "B", "to": "Priya", **yes},
+            f'"B" is now called "Priya" {who}. You compared codes under that name.',
+        ),
+        (
+            {"from": "A", "to": "B", **yes, "verified_name_recorded": False},
+            f'"A" is now called "B" {who}. You compared codes with it, but its name then '
+            "isn't known.",
+        ),
+    ):
+        assert role_notices._renamed(
+            {"identity": BOB, "short_id": short, "changes": 1, **data}
+        ) == [said]

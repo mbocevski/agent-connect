@@ -96,6 +96,15 @@ fn forget_kept(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<(), St
     .map(drop)
 }
 
+fn shown_for(tx: &dyn Tx, group_id: &str, identity: &str) -> Result<Option<String>, StorageError> {
+    let rows = tx.query(
+        "SELECT display_name FROM members WHERE group_id = ? AND identity = ?",
+        &[t(group_id), t(identity)],
+    )?;
+    rows.first()
+        .map_or(Ok(None), |r| opt_text(&r[0], "members.display_name"))
+}
+
 /// Show the name of the card that counts, if there is one. The mailbox of the
 /// device whose card it is.
 fn show(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<Option<String>, StorageError> {
@@ -146,11 +155,7 @@ pub fn received(
             forget_kept(tx, group_id, &sender.identity)?;
         }
         let counts = show(tx, group_id, &sender.identity)?;
-        let rows = tx.query(
-            "SELECT display_name FROM members WHERE group_id = ? AND identity = ?",
-            &[t(group_id), t(&sender.identity)],
-        )?;
-        let new = opt_text(&rows[0][0], "members.display_name")?;
+        let new = shown_for(tx, group_id, &sender.identity)?;
         Ok(Some(Named {
             old: member.display_name,
             new,
@@ -172,9 +177,28 @@ pub fn keep(
     seq: i64,
     card: &Json,
 ) -> Result<bool, StorageError> {
-    if member_of(&*tx, group_id, sender)?.is_none() {
-        return Ok(false);
-    }
+    keep_named(tx, group_id, sender, seq, card).map(|r| r.is_some())
+}
+
+/// `(old_display_name, new_display_name)` when a card step changed or kept it.
+pub type NamePair = (Option<String>, Option<String>);
+
+/// [`keep`], answering `(old_display_name, new_display_name)` when the card is
+/// kept.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn keep_named(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    sender: &Instance,
+    seq: i64,
+    card: &Json,
+) -> Result<Option<NamePair>, StorageError> {
+    let Some(member) = member_of(&*tx, group_id, sender)? else {
+        return Ok(None);
+    };
     let name = match card.get("name") {
         Some(Json::String(name)) => crate::names::clean(name),
         _ => None,
@@ -183,19 +207,21 @@ pub fn keep(
         if !took_effect(tx, group_id, sender, (seq, true, name.as_deref()))?
             || show(tx, group_id, &sender.identity)?.as_deref() != Some(&sender.mailbox_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         tx.execute(
             "UPDATE card_names SET kept = (mailbox = ?) WHERE group_id = ? AND identity = ?",
             &[t(&sender.mailbox_id), t(group_id), t(&sender.identity)],
         )?;
         super::membership::put_card(tx, group_id, &sender.identity, card)?;
-        Ok(true)
+        let new = shown_for(tx, group_id, &sender.identity)?;
+        Ok(Some((member.display_name, new)))
     })
 }
 
 /// The cards of `identity`'s devices that aren't among `instances` any more
-/// count no more.
+/// count no more; `(old_display_name, new_display_name)` if another device's
+/// card replaced the shown name.
 ///
 /// # Errors
 ///
@@ -205,7 +231,8 @@ pub(super) fn only_of(
     group_id: &str,
     identity: &str,
     instances: &Json,
-) -> Result<(), StorageError> {
+) -> Result<Option<NamePair>, StorageError> {
+    let before = shown_for(tx, group_id, identity)?;
     let gone = tx.execute(
         "DELETE FROM card_names WHERE group_id = ? AND identity = ? AND mailbox NOT IN \
          (SELECT json_extract(value, '$.mailbox_id') FROM json_each(?) \
@@ -219,8 +246,12 @@ pub(super) fn only_of(
     if gone.changes > 0 {
         forget_kept(tx, group_id, identity)?;
         show(tx, group_id, identity)?;
+        let after = shown_for(tx, group_id, identity)?;
+        if before != after {
+            return Ok(Some((before, after)));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The hold of the newest full card of `sender` that the human was asked about,

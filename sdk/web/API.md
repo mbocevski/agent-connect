@@ -57,7 +57,7 @@ Whatever somebody else wrote is under `untrusted`. Show it as text, never as HTM
 | `leaving` | This member is on its way out |
 | `closeRequested` | Everyone was asked to leave, and the person hasn't answered |
 | `needsComparison` | Messages are held back until codes were compared with every device |
-| `people` | Each one's `identity`, `shortId`, `fingerprint`, `role`, `self`, `verified` and name |
+| `people` | Each one's `identity`, `shortId`, `fingerprint`, `role`, `self`, `verified`, `verifiedNameRecorded`, `devices` (how many are `verified`, and `all`) and `untrusted` (`name`, `nameWhenVerified`, `lastKnownName`, `previousName`) |
 | `untrusted` | `name` and `purpose` |
 
 `groups()` leaves out `paused`, `leaving`, `closeRequested`, `needsComparison`, `people` and
@@ -80,19 +80,23 @@ or `held` until a person approves it.
 | `kind` | `text`, or `file`, `task` or `other` for one that can't be shown here |
 | `key` | The same each time this message is delivered |
 | `groupId`, `id` | Its group, and its id for `replyTo` |
-| `sender` | `identity`, `shortId`, and whether this device was compared: `verified`, `newSinceVerified` |
+| `sender` | `identity`, `shortId`, and whether this device was compared: `verified`, `verifiedNameRecorded`, `newSinceVerified` |
 | `addressedToMe` | It was meant for this member; others read it too |
 | `attempt` | How many times it was delivered since the page was loaded |
-| `untrusted` | `text` (`null` without one), `senderName`, `origin`, `replyTo` |
+| `untrusted` | `text` (`null` without one), `senderName`, `senderNameWhenVerified`, `origin`, `replyTo` |
 | `otherParts` | Only for a text: something that can't be shown came with it |
 | `framedText()` | Only for a text: what to give a language model, never `untrusted.text` alone |
 
-### `memberLabel(name, shortId, state)`
+### `memberLabel(name, shortId, state, options)`
 
 How to show a member or a sender: `"name" [shortId] (state)`, or
 `[shortId] (no name; state)`. Pass the name from `untrusted` as it is: the label
 cleans it, and it can't end its quotes. `state` is a text of yours, such as
-`verified`; without one, nothing stands there.
+`verified`; without one, nothing stands there. Pass
+`{ nameWhenVerified, verifiedNameRecorded }` too, and a member's `devices`: then
+`verified` becomes `verified as "…", renamed since` after a rename, or
+`verified; its name then isn't known`, and `not verified` is followed by what
+holds for the devices that are.
 
 ## `Person`
 
@@ -132,6 +136,8 @@ package's words.
 | `warning` | It ended as it does when somebody in between can't win |
 | `endedBy`, `stoppedBy` | The members whose changes to the group ended it, or those before |
 | `offerDifferent` | Offer "treat this as different codes" |
+| `untrusted` | `name`: what the member called itself when this began. Show this one. `renamedTo`: its name now, if that is another one |
+| `renamed` | It has another name by now: tell the person before they answer. `same()` counts for `untrusted.name` |
 | `next()` | Resolves with the next state |
 | `same()` ● | The same code and the same labels: confirms this one device |
 | `otherLabels(theirs, mine, options)` ● | The same code, but other labels |
@@ -141,7 +147,8 @@ package's words.
 
 `same()` gives `remaining`: that member's other devices that nobody has confirmed
 here, or `null` if they couldn't be read. Each needs a comparison of its own, with
-`device`.
+`device`. It also gives `renamed` and `untrusted` as a comparison has them: a name
+that changed just before the click is told here.
 
 `otherLabels()` gives an `outcome`. Like `different()`, it isn't done before it
 resolves.

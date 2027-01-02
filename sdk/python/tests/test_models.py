@@ -42,7 +42,45 @@ def test_the_sender_says_whether_its_instance_is_new(make_payload: Payload) -> N
     for case in cases:
         msg = parse_payload(make_payload(sender=case["sender"]))
         assert isinstance(msg, Message)
-        assert asdict(msg.sender) == case["sender"], case["name"]
+        expected = {"name_when_verified": None, "verified_name_recorded": True, **case["sender"]}
+        assert asdict(msg.sender) == expected, case["name"]
+
+
+def test_the_sender_carries_rename_and_unrecorded_verification_state(
+    make_payload: Payload,
+) -> None:
+    renamed = parse_payload(
+        make_payload(
+            sender={
+                "identity": "ac:v0:peer",
+                "instance_id": "1",
+                "display_name": "Marko",
+                "verified": True,
+                "trust": "verified",
+                "name_when_verified": "Priya",
+            }
+        )
+    )
+    assert isinstance(renamed, Message)
+    assert renamed.sender.name_when_verified == "Priya"
+    assert renamed.sender.verified_name_recorded is True
+    assert renamed.sender.label == '"Marko" [ac:v0:peer] (verified as "Priya", renamed since)'
+
+    unrecorded = parse_payload(
+        make_payload(
+            sender={
+                "identity": "ac:v0:peer",
+                "instance_id": "1",
+                "display_name": "Vera",
+                "verified": True,
+                "trust": "verified",
+                "verified_name_recorded": False,
+            }
+        )
+    )
+    assert isinstance(unrecorded, Message)
+    assert unrecorded.sender.verified_name_recorded is False
+    assert unrecorded.sender.label == '"Vera" [ac:v0:peer] (verified; its name then isn\'t known)'
 
 
 @pytest.mark.parametrize("verified", [True, False])

@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from agentconnect.adapter import identity_short_id, short_id_from_fingerprint, shown_name
 from agentconnect.cli_support import clean, when
 from agentconnect.return_notices import RETURN, way_back
 
@@ -164,6 +165,41 @@ def _unverified(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _renamed(data: Mapping[str, Any]) -> list[str]:
+    def quoted(field: str) -> str | None:
+        raw = data.get(field)
+        shown = shown_name(raw) if isinstance(raw, str) else None
+        return None if shown is None else f'"{shown}"'
+
+    before, now, compared = quoted("from"), quoted("to"), quoted("name_when_verified")
+    identity = str(data.get("identity") or "")
+    short = short_id_from_fingerprint(str(data.get("short_id") or "")) or identity_short_id(
+        identity
+    )
+    who = f"[{short or clean(identity or '?')}]"
+    changes = data.get("changes")
+    several = isinstance(changes, int) and not isinstance(changes, bool) and changes > 1
+    said = before or "A member without a name"
+    if several:
+        said += f" changed its name {changes} times and"
+    if now is None:
+        said += f" has no name {'again' if several and before is None else 'any more'} {who}."
+    elif several and now == before:
+        said += f" is {now} again {who}."
+    else:
+        said += f" is now called {now} {who}."
+    if compared is not None:
+        said += f" You compared codes under {compared}."
+    elif data.get("verified") is True:
+        known = data.get("verified_name_recorded") is not False
+        said += (
+            " You compared codes under that name."
+            if known
+            else " You compared codes with it, but its name then isn't known."
+        )
+    return [said]
+
+
 def _by_device(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     group = clean(event.get("group_id"))
     lines = [clean(data["reason"])] if data.get("reason") else []
@@ -308,14 +344,17 @@ _AFTER_ALL = {
 
 
 def _unanswered(event: Mapping[str, Any], kind: object, data: Mapping[str, Any]) -> list[str]:
+    by_data = {
+        "auto_connection_end_failed": _still_held,
+        "changes_unseen": _unseen,
+        "member_renamed": _renamed,
+    }
     if kind == "send_failed" and data.get("sent") is False:
         return ["This message was never sent: nobody has it."]
     if kind == "commit_failed" and data.get("outcome") == "unknown":
         return _failed_change(data)
-    if kind == "auto_connection_end_failed":
-        return _still_held(data)
-    if kind == "changes_unseen":
-        return _unseen(data)
+    if handler := by_data.get(str(kind)):
+        return handler(data)
     if kind in _WAITS:
         return _waiting(event, kind, data)
     return _AFTER_ALL.get(str(kind), [])

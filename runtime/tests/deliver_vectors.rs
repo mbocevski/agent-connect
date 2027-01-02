@@ -324,6 +324,8 @@ impl Host for Fake<'_> {
                 verified: m["verified"].as_bool().unwrap(),
                 new_since_verified: Some(false),
                 display_name: m["display_name"].as_str().map(Into::into),
+                name_when_verified: None,
+                verified_name_recorded: true,
             }))
     }
 

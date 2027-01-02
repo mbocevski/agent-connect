@@ -6,6 +6,8 @@ the folder that ``just web-page`` makes to be served to others."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import random
 import re
 from collections.abc import Iterator
@@ -16,7 +18,7 @@ import pytest
 from playwright.async_api import ConsoleMessage, Page, expect
 
 from agentconnect_harness.browsers import NO_KEYS, NO_WRAPPING, STORED, headers, serving
-from agentconnect_harness.cluster import Cluster
+from agentconnect_harness.cluster import Cluster, core_of, instance_of, send_as
 from agentconnect_harness.relay import RelayProcess
 
 pytestmark = pytest.mark.timeout(240)
@@ -137,14 +139,46 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await expect(page.locator("#mine")).to_have_text(theirs["labels"]["peer"])
         await expect(page.locator("#theirs")).to_have_text(theirs["labels"]["self"])
         await expect(page.locator("#emoji li")).to_have_count(7)
+        # The member changes its name while the person compares.
+        await native.stop()
+        core = core_of(native)
+        raw_shop = base64.urlsafe_b64decode(shop + "=" * (-len(shop) % 4))
+        epoch = core.epoch(raw_shop)
+        inner = {
+            "v": 0,
+            "seq": 9001,
+            "sender": core.identity,
+            "instance_id": instance_of(native).instance_id_hex,
+            "to": ["*"],
+            "hop": 0,
+            "origin": "agent",
+            "kind": "a2a.agent_card",
+            "body": {"name": "impostor"},
+        }
+        ct = core.seal(raw_shop, json.dumps(inner).encode())
+        await send_as(cluster, native, shop, ct, kind="application", epoch=epoch)
+        del core
+        await native.start()
+        # The page says so before the yes, which counts for the name that it showed.
+        await expect(page.locator("#renamed")).to_contain_text(
+            'It is now "impostor" [', timeout=SOON
+        )
+        await expect(page.locator("#renamed")).to_contain_text('counts for "native" [')
+        await expect(page.locator("#with")).to_contain_text('"native" [')
         await page.click("#same")
         # Shown when the page hears that the comparison is over: that must not
         # take the place of what the answer said.
         await expect(page.locator("#again")).to_be_visible(timeout=SOON)
-        named = re.compile(r'"native" \[[0-9a-f-]+\] \(verified\)')
-        await expect(people).to_contain_text(named, timeout=SOON)
+        await expect(people).to_contain_text('(verified as "native", renamed since)', timeout=SOON)
         await expect(page.locator("#step")).to_contain_text("Confirmed.")
         await expect(people).not_to_contain_text("not verified")
+        await expect(page.locator("#notices")).to_contain_text(
+            "A member changed its name.", timeout=SOON
+        )
+        await native.post(shop, text="under new name")
+        await expect(said.last).to_contain_text(
+            '(verified as "native", renamed since): under new name', timeout=SOON
+        )
 
         # The codes differ: the member leaves, and the page says so once it's done.
         await code(await join("Cafe"))

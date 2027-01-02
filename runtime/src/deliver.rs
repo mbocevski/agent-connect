@@ -98,12 +98,16 @@ pub struct Member {
     pub new_since_verified: Option<bool>,
     /// Its display name, if known.
     pub display_name: Option<String>,
+    /// The name when verified, while `verified` and the shown name differs.
+    pub name_when_verified: Option<String>,
+    /// `false` if `verified`, and what it was called then isn't known.
+    pub verified_name_recorded: bool,
 }
 
 // A member's display name is what the peer calls itself.
 crate::redact::redacting_debug!(Member {
-    shown: [verified, new_since_verified],
-    hidden: [display_name],
+    shown: [verified, new_since_verified, verified_name_recorded],
+    hidden: [display_name, name_when_verified],
 });
 
 /// What an adapter made of a hand-over.
@@ -529,6 +533,8 @@ struct Stored {
     anchor: Option<String>,
     new_since_verified: Option<bool>,
     short_id: String,
+    name_when_verified: Option<String>,
+    verified_name_recorded: bool,
     to: Vec<Json>,
     addressed_to_me: bool,
     scope: String,
@@ -554,6 +560,7 @@ crate::redact::redacting_debug!(Stored {
         anchor,
         new_since_verified,
         short_id,
+        verified_name_recorded,
         to,
         addressed_to_me,
         scope,
@@ -564,7 +571,7 @@ crate::redact::redacting_debug!(Stored {
         frame_text,
         tier
     ],
-    hidden: [body, inner],
+    hidden: [body, inner, name_when_verified],
 });
 
 impl Stored {
@@ -596,6 +603,15 @@ impl Stored {
             Some(Json::String(s)) if !s.is_empty() => s.clone(),
             _ => crate::names::identity_short_id(&identity).unwrap_or_default(),
         };
+        let name_when_verified = opt_string(
+            sender.get("name_when_verified"),
+            "sender.name_when_verified",
+        )?;
+        let verified_name_recorded = boolean(
+            sender.get("verified_name_recorded"),
+            Some(true),
+            "sender.verified_name_recorded",
+        )?;
         Ok(Self {
             group_id: string(d.get("group_id"), "group_id")?,
             msg_id: string(d.get("msg_id"), "msg_id")?,
@@ -609,6 +625,8 @@ impl Stored {
             anchor: opt_string(sender.get("anchor"), "sender.anchor")?,
             new_since_verified,
             short_id,
+            name_when_verified,
+            verified_name_recorded,
             to,
             addressed_to_me: boolean(d.get("addressed_to_me"), None, "addressed_to_me")?,
             scope: string(d.get("scope"), "scope")?,
@@ -625,27 +643,31 @@ impl Stored {
     /// `Delivery.to_json`: its fields in the dataclass's order.
     fn to_json(&self) -> Json {
         let s = |v: &str| Json::String(v.to_owned());
+        let mut sender_fields = vec![
+            ("identity".into(), s(&self.identity)),
+            ("instance_id".into(), s(&self.instance_id)),
+            ("display_name".into(), opt(self.display_name.as_ref())),
+            ("verified".into(), Json::Bool(self.verified)),
+            ("trust".into(), s(&self.trust)),
+            ("anchor".into(), opt(self.anchor.as_ref())),
+            (
+                "new_since_verified".into(),
+                self.new_since_verified.map_or(Json::Null, Json::Bool),
+            ),
+            ("short_id".into(), s(&self.short_id)),
+        ];
+        if let Some(ref was) = self.name_when_verified {
+            sender_fields.push(("name_when_verified".into(), s(was)));
+        }
+        if !self.verified_name_recorded {
+            sender_fields.push(("verified_name_recorded".into(), Json::Bool(false)));
+        }
         Json::Object(vec![
             ("group_id".into(), s(&self.group_id)),
             ("msg_id".into(), s(&self.msg_id)),
             ("kind".into(), s(&self.kind)),
             ("body".into(), Json::Object(self.body.clone())),
-            (
-                "sender".into(),
-                Json::Object(vec![
-                    ("identity".into(), s(&self.identity)),
-                    ("instance_id".into(), s(&self.instance_id)),
-                    ("display_name".into(), opt(self.display_name.as_ref())),
-                    ("verified".into(), Json::Bool(self.verified)),
-                    ("trust".into(), s(&self.trust)),
-                    ("anchor".into(), opt(self.anchor.as_ref())),
-                    (
-                        "new_since_verified".into(),
-                        self.new_since_verified.map_or(Json::Null, Json::Bool),
-                    ),
-                    ("short_id".into(), s(&self.short_id)),
-                ]),
-            ),
+            ("sender".into(), Json::Object(sender_fields)),
             ("to".into(), Json::Array(self.to.clone())),
             ("addressed_to_me".into(), Json::Bool(self.addressed_to_me)),
             ("scope".into(), s(&self.scope)),
@@ -780,6 +802,11 @@ fn framed(
     delivery.new_since_verified = known.as_ref().map_or(Some(false), |m| m.new_since_verified);
     if let Some(known) = known {
         delivery.display_name = known.display_name;
+        delivery.name_when_verified = known.name_when_verified;
+        delivery.verified_name_recorded = known.verified_name_recorded;
+    } else {
+        delivery.name_when_verified = None;
+        delivery.verified_name_recorded = true;
     }
     delivery.trust_state = host.trust_state(group)?;
     if host.restricted(group)? {
@@ -1269,6 +1296,8 @@ mod debug_tests {
             anchor: None,
             new_since_verified: Some(false),
             short_id: String::new(),
+            name_when_verified: Some("the-hidden-content-0xC0FFEE".into()),
+            verified_name_recorded: true,
             to: vec![],
             addressed_to_me: true,
             scope: "group".into(),

@@ -128,6 +128,8 @@ fn what_a_member_calls_itself_is_hidden() {
         new_since_verified: None,
         verified: true,
         display_name: Some(text()),
+        name_when_verified: Some(text()),
+        verified_name_recorded: true,
     };
     hides(&format!("{member:?}"));
     let verified = crate::joins::receive::Verified {

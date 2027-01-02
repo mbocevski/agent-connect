@@ -595,15 +595,27 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
     ) -> Result<(Vec<String>, Vec<String>), GroupError> {
         // The core's: after a return the store still has the one from before.
         let epoch = MemberHost::epoch(self, group_id)?;
-        let changed = self.stored(|tx| {
-            let changed = membership::set_members(tx, group_id, members)?;
+        let (joined, gone, renamed) = self.stored(|tx| {
+            let changed = membership::set_members_named(tx, group_id, members)?;
             admissions::follow(tx, group_id, &self.mailbox, epoch)?;
             Ok(changed)
         })?;
+        for (identity, old, new) in renamed {
+            let cause = format!("epoch:{epoch}:{identity}");
+            super::renames::after_name_change(
+                self.t,
+                group_id,
+                &identity,
+                old.as_deref(),
+                new.as_deref(),
+                &cause,
+            )
+            .map_err(|f| GroupError::Failed(f.reason))?;
+        }
         super::way_back::removal::settle(self.t, group_id)
             .and_then(|()| super::way_back::by_word::added(self.t, group_id))
             .map_err(|f| GroupError::Failed(f.reason))?;
-        Ok(changed)
+        Ok((joined, gone))
     }
 
     fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError> {
@@ -1244,7 +1256,7 @@ mod tests {
         });
         assert_eq!(told(), std::slice::from_ref(&removal));
         // One that came back, whoever answered it.
-        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 4))
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", ("0b", 4), None))
             .unwrap();
         commit(5, "0b", json!([leaf("0b")]), json!([leaf("0b")]));
         let returned = json!({
@@ -1253,7 +1265,7 @@ mod tests {
         assert_eq!(told(), [removal, returned]);
         // A notice that can't be recorded fails the commit's step, which is
         // done again: the human isn't left without it.
-        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 5))
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", ("0b", 5), None))
             .unwrap();
         let summary = Json::from(&json!({
             "epoch": 6, "committer": leaf("0b"), "added": [leaf("0b")], "removed": [leaf("0b")],
