@@ -23,6 +23,7 @@ from agentconnect_harness.cluster import (
     Node,
     converged,
     inbox_pending,
+    names_sent,
     status,
 )
 from agentconnect_harness.rust_node import ApiCallError
@@ -63,6 +64,7 @@ async def members(cluster: Cluster, count: int) -> tuple[list[Node], str]:
     await first.idle()
     for n in others:
         await cluster.invite(first, n, gid)
+    await names_sent(cluster, gid)
     return [first, *others], gid
 
 
@@ -601,11 +603,14 @@ async def test_a_counter_out_of_range_is_a_malformed_grant(cluster: Cluster) -> 
     assert audited(c, gid) == ["malformed", "malformed"]
 
 
-async def test_an_agents_grants_count_against_its_send_rate(group: GroupFixture) -> None:
+async def test_an_agents_grants_count_against_its_send_rate(
+    group: GroupFixture, advance: Callable[[float], Awaitable[None]]
+) -> None:
     """A grant from the agent is a message the agent sends: past its send
     rate it is refused, while the human's grants are not counted."""
     (a, b, c), gid = await group(3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
+    await advance(60)  # its name card counted too
     for i in range(30):  # the default sender_per_minute
         await b.grant_floor(gid, (a.me, c.me)[i % 2])
     with pytest.raises(ApiCallError) as e:

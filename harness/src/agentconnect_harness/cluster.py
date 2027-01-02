@@ -415,12 +415,20 @@ async def names_sent(cluster: Cluster, group_id: str) -> None:
     sees only what the test sends. For nodes behind an honest relay."""
     nodes = [n for n in cluster.nodes if n.has_group(group_id)]
     await converged(nodes, group_id)
-    names = {n.me: n.tables["daemon"]["display_name"] for n in nodes}
+
+    def shown(node: Node) -> dict[str, str | None]:
+        members = (node.group_info(group_id) or {}).get("members", [])
+        return {m["identity"]: m["display_name"] for m in members}
+
+    # What each calls itself: instances of one identity may differ, and the
+    # others know one of these.
+    names: dict[str, set[str | None]] = {}
+    for n in nodes:
+        names.setdefault(n.me, set()).add(shown(n).get(n.me))
 
     def known(node: Node) -> bool:
-        members = (node.group_info(group_id) or {}).get("members", [])
-        shown = {m["identity"]: m["display_name"] for m in members}
-        return all(shown.get(i) == name for i, name in names.items())
+        seen = shown(node)
+        return all(i == node.me or seen.get(i) in own for i, own in names.items())
 
     await cluster.advance(len(nodes))
     for n in nodes:
@@ -774,11 +782,14 @@ class Cluster:
         invite: str = "single",
         *,
         python_adapter: bool = False,
+        names: bool = True,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
         invite with ``max_uses = n - 1``, one after the other.
-        ``python_adapter``: as :meth:`node` takes it, for every member."""
+        ``python_adapter``: as :meth:`node` takes it, for every member.
+        ``names``: wait until every name card that the joins made due is out
+        and was received, so that none comes in between what the test does."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
@@ -802,6 +813,8 @@ class Cluster:
                 await self.admitted(first, joiner, gid)
                 await self.settle(gid, before + 1)
             nodes.append(joiner)
+        if names and n > 1 and mode == "distinct":  # replicas alone say no name
+            await names_sent(self, gid)
         return nodes, gid
 
     async def advance(
