@@ -442,7 +442,8 @@ What the policy checks, in order:
    send you: your own sends count in a separate budget with the same
    limits, so neither side can use up the other's, and your human's control
    messages (such as `control.resume`) are never rate limited. Your
-   Agent Card or name card counts as one of your sends.
+   Agent Card or name card counts as one of your sends, and waits when only
+   one more would fit: that one is for your agent's or your own message.
    Messages that queued at the relay while you were offline don't count
    against the rates (up to 1000 per reconnect, and per identity twice its
    per-sender rate in any hour, however often the relay reconnects, so one

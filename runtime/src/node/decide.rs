@@ -59,7 +59,7 @@ const UNDECIDED: &str = "processing_failed";
 
 /// A failure of the safety policy's readers: retried, by its type only.
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
-fn safety_failure(_: Stop) -> Failure {
+pub(super) fn safety_failure(_: Stop) -> Failure {
     storage("safety")
 }
 

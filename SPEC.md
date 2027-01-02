@@ -850,8 +850,9 @@ with the unchosen name `agent` it sends nothing, and the earlier name stays. An
 instance whose full Agent Card can't be loaded for now SHOULD NOT send a name card
 in its place, which would make the others forget the card (§10.5); once loaded,
 it SHOULD send the card to the group, once, if not every member has it or it
-changed. A card counts in the sender's rate as in the receivers' (§10.2). Agent
-Cards are never
+changed. A card counts in the sender's rate as in the receivers' (§10.2), and
+SHOULD NOT take the last place in it, which is for what the agent or its human
+says. Agent Cards are never
 published to the relay. A received card is as trustworthy as the member that
 sent it (§10.5).
 

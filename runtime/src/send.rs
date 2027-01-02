@@ -1222,6 +1222,28 @@ impl Safety {
         })
     }
 
+    /// Whether the rates take an own card of `instance` of `me` in `group_id`
+    /// and a message after it.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or a limiter left poisoned by a panic.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        allow(dead_code, reason = "only the node sends its card")
+    )]
+    pub(crate) fn takes_card_and_message(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        me: &str,
+        instance: &str,
+    ) -> Result<bool, Stop> {
+        self.with_policy(tx, group_id, |policy, _| {
+            policy.room(group_id, me, instance) >= 2
+        })
+    }
+
     /// The policy for `group_id`, assembled from the group's own settings,
     /// the daemon's one rate limiter and the tier's budgets, for `f`, with
     /// the held queue's answer. Both readers run on `tx`.

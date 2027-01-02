@@ -442,6 +442,28 @@ async def test_a_name_card_counts_as_one_of_the_senders_messages(cluster: Cluste
         assert not [r for r in _audit_in(peer, gid) if r["reason"] == "rate_limited"]
 
 
+async def test_a_name_card_leaves_the_last_place_to_a_person(cluster: Cluster) -> None:
+    """One more message fits the rate as somebody joins: the person's cancel goes
+    at the first try, and the name a minute later."""
+    (a, b, _c), gid = await cluster.group(3)
+    await cluster.advance(5)
+    await converged(list(cluster.nodes), gid)
+    await cluster.advance(61)
+    for i in range(SENDER_PER_MINUTE - 1):
+        await b.send(gid, {"text": str(i)})
+    d = await cluster.node("d")
+    await cluster.invite(a, d, gid)
+    await converged(list(cluster.nodes), gid)
+    cards = len(_audit_out_cards(b, gid))
+    await cluster.advance(5)  # the name is due
+    cancel = {"kind": "a2a.task_cancel", "body": {"id": "t-1"}}
+    assert (await b.api("POST", f"/v0/groups/{gid}/messages", cancel))["status"] == "queued"
+    assert len([r for r in _audit_out_cards(b, gid) if r["decision"] != "drop"]) == cards
+    await cluster.advance(61)
+    await cluster.advance(5)
+    await d.wait(lambda: _member_names(d, gid)[b.me] == b.name)
+
+
 @pytest.mark.parametrize("older_answers", [True, False])
 async def test_a_younger_replica_names_itself_only_when_the_older_didnt(
     cluster: Cluster, older_answers: bool

@@ -948,6 +948,25 @@ impl RateLimiter {
         ok
     }
 
+    /// How many more messages [`Self::allow`] would count now.
+    pub fn room(
+        &mut self,
+        group_id: &str,
+        sender: &str,
+        limits: &Limits,
+        identity: Option<&str>,
+        direction: &str,
+    ) -> usize {
+        let now = self.now();
+        let windows = Self::windows(group_id, sender, identity, limits, direction);
+        let room = windows
+            .iter()
+            .map(|(key, limit)| limit.saturating_sub(self.count(key, now)))
+            .min();
+        self.sweep(now);
+        room.unwrap_or_default()
+    }
+
     /// Count one inner message against its budget (SPEC §10.2). A task
     /// update that isn't `requested` counts against the message rates, in
     /// windows of their own. Any other task update counts against its

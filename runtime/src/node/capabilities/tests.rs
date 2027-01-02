@@ -288,6 +288,102 @@ async fn an_own_card_over_the_rate_goes_a_minute_later() {
     }
 }
 
+/// At most `limit` messages a minute of each sender in the group.
+fn a_minute(node: &Native, group: &str, limit: i64) {
+    let set = serde_json::json!({"sender_per_minute": limit});
+    node.tx(|tx| crate::store::policy::set_safety_overrides(tx, group, set.as_object().unwrap()))
+        .unwrap();
+}
+
+/// What the agent says, and a person's or a moderator's word.
+fn spoken(group: &str) -> [crate::send::Message; 4] {
+    let person = |kind: &str, body: Json| crate::send::Message {
+        body,
+        kind: kind.into(),
+        origin: "human".into(),
+        ..says(group)
+    };
+    let floor = crate::send::Message {
+        body: crate::json_object! {"holder": "ac:v0:p1", "counter": Json::Number(1.into())},
+        kind: "control.floor".into(),
+        floor_grant: true,
+        ..says(group)
+    };
+    [
+        says(group),
+        person("a2a.task_cancel", crate::json_object! {"id": "t-1"}),
+        floor,
+        person("control.close", crate::json_object! {}),
+    ]
+}
+
+/// The rate has one place left and an own card is due: the message goes at the
+/// first try, whoever says it, and the card waits. The group's timer leaves that
+/// place free too, unless it is the only one.
+#[tokio::test(flavor = "current_thread")]
+async fn an_own_card_never_costs_a_message_the_last_place() {
+    use crate::node::send::Queued;
+
+    for (full, limit, which) in [false, true].into_iter().flat_map(|full| {
+        [1_i64, 3]
+            .into_iter()
+            .flat_map(move |limit| (0..4).map(move |which| (full, limit, which)))
+    }) {
+        let a2a = Fake {
+            name: "a2a",
+            capabilities: capabilities(&["text"], full.then(|| card("Planner"))),
+        };
+        let (_dir, node, group) = started(vec![a2a], true);
+        members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+        let send = |m: &crate::send::Message| {
+            let sent = node.transact(None, |t| t.queue_message(m)).unwrap();
+            if let Queued::Refused(e) = sent {
+                panic!("{} {full} {limit}: {}", m.kind, e.message);
+            }
+        };
+        node.tx(|tx| crate::store::kv::delete(tx, &crate::capabilities::name_due_key(&group)))
+            .unwrap();
+        a_minute(&node, &group, limit);
+        for _ in 1..limit {
+            send(&says(&group));
+        }
+        let before = queued(&node).len();
+        set_due(&node, &group, "0");
+        if limit > 1 {
+            let later = node.now_secs() + 60;
+            assert_eq!(step(&node, &group), Some(later), "the timer's waits");
+            set_due(&node, &group, "0");
+        }
+        let messages = spoken(&group);
+        send(&messages[which]);
+        assert_eq!(cards_after(&node, before), []);
+        assert_eq!(due(&node, &group).as_deref(), Some("0"));
+
+        // There is room again: it goes, ahead of a message, not of a control.
+        a_minute(&node, &group, limit + 3);
+        send(&messages[3]);
+        assert_eq!(cards_after(&node, before), []);
+        send(&messages[1]);
+        assert_eq!(cards_after(&node, before).len(), 1);
+        assert_eq!(due(&node, &group), None);
+        node.stop().await;
+    }
+}
+
+/// With a rate of one a minute the timer's card takes the only place there is:
+/// it would never go out otherwise.
+#[tokio::test(flavor = "current_thread")]
+async fn an_own_card_takes_the_only_place_when_nothing_is_said() {
+    let (_dir, node, group) = started(Vec::new(), true);
+    members(&node, &group, "Priya's helper", &["p1", "p2"], &[]);
+    a_minute(&node, &group, 1);
+    set_due(&node, &group, "0");
+    let before = queued(&node).len();
+    assert_eq!(step(&node, &group), None);
+    assert_eq!(cards_after(&node, before).len(), 1);
+    node.stop().await;
+}
+
 /// A younger replica notes a join, and says its name ahead of its first
 /// message unless another replica's card came.
 #[tokio::test(flavor = "current_thread")]

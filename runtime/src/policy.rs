@@ -1127,9 +1127,17 @@ impl Policy<'_> {
         Decision::deliver()
     }
 
+    /// How many more messages of `instance` of `sender` its own rate takes now.
+    pub(crate) fn room(&mut self, group_id: &str, sender: &str, instance: &str) -> usize {
+        let limits = self.settings.limits(Some(sender));
+        self.limiter
+            .room(group_id, instance, &limits, Some(sender), "out")
+    }
+
     /// The decision for a message the agent (or the human) sends. Counts it
     /// against this sender's rate unless it is the daemon's own, other than
-    /// its Agent Card.
+    /// its Agent Card. That one leaves the last place to what the agent or the
+    /// human says, unless there is only one.
     pub fn outbound(&mut self, m: &Outbound, hold: &mut Hold<'_>) -> Decision {
         let settings = self.settings;
         let limits = settings.limits(Some(&m.sender));
@@ -1143,6 +1151,13 @@ impl Policy<'_> {
         }
         // The receivers count an own card, so it counts here too.
         let own = m.internal && kind != "a2a.agent_card";
+        if m.internal
+            && !own
+            && limits.sender_per_minute.min(limits.group_per_minute) > 1
+            && self.room(&m.group_id, &m.sender, &m.instance) < 2
+        {
+            return Decision::drop("rate_limited");
+        }
         let exempt = own || m.trigger || (human && kind.starts_with("control."));
         if !exempt
             && !self.limiter.allow_inner(

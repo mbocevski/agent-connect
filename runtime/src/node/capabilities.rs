@@ -544,17 +544,26 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     }
 
     /// Send the own card that is due in `m.group_id` ahead of `m`, if `m` is
-    /// what the agent or the human says.
+    /// what the agent or the human says and the rates take both. Else the card
+    /// waits: it never costs the message.
     pub(super) fn flush_due_name_before(&self, m: &Message) -> Result<(), Failure> {
-        if m.internal
-            || m.daemon_control
-            || m.floor_grant
-            || m.kind == "control.pause"
-            || m.kind == "control.resume"
-        {
+        if m.internal || m.daemon_control || m.kind.starts_with("control.") {
             return Ok(());
         }
-        self.flush_due_name(&m.group_id)
+        let due = name_due_key(&m.group_id);
+        if self.stored(|tx| kv::get(tx, &due))?.is_none() {
+            return Ok(());
+        }
+        let (me, instance, _) = self.my_ids();
+        let both = self
+            .node
+            .safety
+            .takes_card_and_message(&mut **self.lend(), &m.group_id, &me, &instance)
+            .map_err(super::decide::safety_failure)?;
+        if both {
+            self.flush_due_name(&m.group_id)?;
+        }
+        Ok(())
     }
 
     /// Send the own card that is due in `group_id` now.
