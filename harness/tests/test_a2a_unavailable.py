@@ -68,7 +68,7 @@ async def _node_with_url(
     return await cluster.node(name, default_adapter="a2a", make_adapters=make, serve_api=True)
 
 
-async def test_dead_address_and_address_with_password_warn_human_only(
+async def test_dead_address_and_address_with_password_warn_plain_and_human(
     cluster: Cluster, rng: random.Random
 ) -> None:
     port = _unused_port()
@@ -80,32 +80,47 @@ async def test_dead_address_and_address_with_password_warn_human_only(
         f"your agent's card at http://127.0.0.1:{port} hasn't loaded (refused); "
         "start the agent or check a2a.local_agent_url"
     )
+    plain_msg = (
+        "your agent's card hasn't loaded, so others can't see it; "
+        "for the reason: agentconnect status --human"
+    )
     want_obj = {
         "endpoint": f"http://127.0.0.1:{port}",
         "reason": "refused",
         "warning": want_msg,
     }
 
-    # Human token sees it; agent token (API, SDK/Runtime.status, plain CLI) does not.
+    # Human token gets endpoint + reason; agent token (API, SDK) gets only own_card_unloaded: True.
     st_human, human_data = await a.request("GET", "/v0/status", token=a.token("human"))
     assert st_human == 200
     assert human_data.get("own_card_unavailable") == want_obj
+    assert "own_card_unloaded" not in human_data
 
     st_agent, agent_data = await a.request("GET", "/v0/status", token=a.token("agent"))
     assert st_agent == 200
+    assert agent_data.get("own_card_unloaded") is True
     assert "own_card_unavailable" not in agent_data
     async with AgentConnect(data_dir=a.data_dir, socket=a.socket) as sdk:
-        assert "own_card_unavailable" not in await sdk.status()
+        sdk_status = await sdk.status()
+        assert sdk_status.get("own_card_unloaded") is True
+        assert "own_card_unavailable" not in sdk_status
 
     code_h, out_h = await _cli(cfg, "status", "--human")
     assert code_h == 0
     assert f"warning      {want_msg}" in out_h
+    assert plain_msg not in out_h
+    assert out_h.count("warning") == 1
 
     code_a, out_a = await _cli(cfg, "status")
     assert code_a == 0
-    assert "hasn't loaded" not in out_a
+    assert f"warning      {plain_msg}" in out_a
+    assert want_msg not in out_a
+    assert out_a.count("warning") == 1
 
-    serialized = json.dumps(human_data) + out_h
+    agent_serialized = json.dumps(agent_data) + out_a
+    for leaked in (f"127.0.0.1:{port}", str(port), "refused"):
+        assert leaked not in agent_serialized
+    serialized = json.dumps(human_data) + out_h + agent_serialized
     for secret in ("opuser", pw, "private-path", "frag"):
         assert secret not in serialized
 
@@ -177,6 +192,8 @@ async def test_agent_started_later_loads_on_newcomer_join_and_clears_warning(
         await b.wait(lambda: a2a_of(b).capabilities().agent_card is not None)
         _, after = await b.request("GET", "/v0/status", token=b.token("human"))
         assert "own_card_unavailable" not in after
+        _, after_agent = await b.request("GET", "/v0/status", token=b.token("agent"))
+        assert "own_card_unloaded" not in after_agent
 
         await cluster.advance(5)
         for viewer in (a, c):
@@ -233,6 +250,8 @@ async def test_agent_started_later_loads_on_facade_send_and_clears_warning(
         await b.wait(lambda: a2a_of(b).capabilities().agent_card is not None)
         _, after = await b.request("GET", "/v0/status", token=b.token("human"))
         assert "own_card_unavailable" not in after
+        _, after_agent = await b.request("GET", "/v0/status", token=b.token("agent"))
+        assert "own_card_unloaded" not in after_agent
         await cluster.advance(5)
         await a.wait(
             lambda: (

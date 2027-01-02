@@ -245,6 +245,10 @@ _RELAY_LACKS = {
     "resync_request": "This relay doesn't support returning to a group yet. "
     "Ask its operator to update it.",
 }
+_CARD_UNLOADED_WARNING = (
+    "your agent's card hasn't loaded, so others can't see it; "
+    "for the reason: agentconnect status --human"
+)
 
 
 @app.command()
@@ -254,7 +258,7 @@ def status(
         typer.Option(
             "--human",
             help="Your own view, with the human token: counts what the agent isn't shown, "
-            "and warns when this computer's clock and the relay's differ or a local "
+            "and warns when this computer's clock and the relay's differ or with why a local "
             "agent's card hasn't loaded.",
         ),
     ] = False,
@@ -264,9 +268,10 @@ def status(
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
-    deliver, warns when your agent's card can't be sent, for example because it has too
-    many skills, warns when the relay lacks something that this version uses, and
-    warns of a database that can't be used: which file it is and what helps."""
+    deliver, warns when your agent's card hasn't loaded or can't be sent, for
+    example because it has too many skills, warns when the relay lacks something
+    that this version uses, and warns of a database that can't be used: which
+    file it is and what helps."""
     with guard(as_json):
         try:
             info = connect(config, human=human).request("GET", "/v0/status")
@@ -304,7 +309,8 @@ def status(
             (info.get("offline") or {}).get("warning"),
             info.get("clock_warning"),
             (info.get("own_card_refused") or {}).get("warning"),
-            (info.get("own_card_unavailable") or {}).get("warning"),
+            (info.get("own_card_unavailable") or {}).get("warning")
+            or (_CARD_UNLOADED_WARNING if info.get("own_card_unloaded") else None),
         ):
             if line:
                 typer.echo(f"warning      {line}")

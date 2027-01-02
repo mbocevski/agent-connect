@@ -199,7 +199,7 @@ pub fn shown_endpoint(url: &str) -> String {
         if h.is_empty()
             || !h
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         {
             return UNPARSABLE_ENDPOINT.to_owned();
         }

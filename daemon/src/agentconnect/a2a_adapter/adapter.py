@@ -37,6 +37,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Coroutine, Mapping
@@ -974,8 +975,11 @@ class A2AAdapter:
                 configured_endpoint=_origin(self.options.local_agent_url),
                 card_endpoint=_origin(elsewhere),
             )
+            parsed = _endpoint(elsewhere)
             self._note_unavailable(
-                "not_agent_card" if _endpoint(elsewhere) is None else "other_agent"
+                "not_agent_card"
+                if parsed is None or not parsed[0] or not parsed[1]
+                else "other_agent"
             )
             return False
         status = cards.signature_status(card, self.options.card_keys)
@@ -1068,42 +1072,16 @@ def _card_reason(e: BaseException) -> str:
     return "not_agent_card"
 
 
-_SCHEME_RE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789+-.")
-_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
-_IPV6_CHARS = frozenset("0123456789abcdef:.")
-
-
 def _endpoint(url: str) -> tuple[str, str, int | None] | None:
     """Scheme, host and port of ``url``; ``None`` when it can't be parsed
-    (a port out of range or not a number, an IPv6 host without brackets, or
-    an unencoded ``@`` outside the authority)."""
+    (a port out of range or not a number, an IPv6 host without brackets)."""
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
         return None
-    if port == 0 or any(
-        "@" in s or "\uff20" in s or "\ufe6b" in s
-        for s in (parts.path, parts.query, parts.fragment)
-    ):
-        return None
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if (
-        not scheme
-        or not scheme[0].isascii()
-        or not scheme[0].isalpha()
-        or not set(scheme) <= _SCHEME_RE_CHARS
-        or not host
-    ):
-        return None
-    if ":" in host:
-        if not set(host) <= _IPV6_CHARS:
-            return None
-    elif not set(host) <= _HOST_CHARS:
-        return None
-    default = {"http": 80, "https": 443}.get(scheme)
-    return scheme, host, port or default
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, (parts.hostname or "").lower(), port or default
 
 
 def _read_token(file: Path) -> str | None:
@@ -1118,15 +1096,27 @@ def _read_token(file: Path) -> str | None:
     raise ConfigError(msg)
 
 
+_SHOWN_URL = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.\-]*)://"
+    r"(?:[^/?#]*@)?"
+    r"([A-Za-z0-9._\-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\])"
+    r"(?::([0-9]+))?"
+    r"(?:[/?#][^@\ufe6b\uff20]*)?"
+)
+
+
 def _origin(url: str) -> str:
-    """``scheme://host:port`` of ``url``: what is compared, and safe to log
-    (no path, query or credentials)."""
-    endpoint = _endpoint(url)
-    if endpoint is None or endpoint[2] is None:
+    """``scheme://host:port`` of ``url`` as shown in logs and status (no
+    path, query or credentials); ``(unparsable)`` when it can't be reduced
+    safely."""
+    m = _SHOWN_URL.fullmatch(url)
+    if m is None:
         return "(unparsable)"
-    scheme, host, port = endpoint
-    shown_host = f"[{host}]" if ":" in host else host
-    return f"{scheme}://{shown_host}:{port}"
+    scheme, host, port_text = m.group(1).lower(), m.group(2).lower(), m.group(3)
+    port = {"http": 80, "https": 443}.get(scheme) if port_text is None else int(port_text)
+    if port is None or not (1 <= port <= 65535):  # noqa: PLR2004
+        return "(unparsable)"
+    return f"{scheme}://{host}:{port}"
 
 
 def _other_endpoint(card: AgentCard, configured: str | None) -> str | None:

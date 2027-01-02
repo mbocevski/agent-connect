@@ -638,14 +638,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         {
             fields.push(("own_card_refused".into(), own_card_refused_view(refusal)));
         }
-        if let (Caller::Human(_), Some(running), crate::pyjson::Json::Object(fields)) =
-            (caller, self.adapters.running.get(), &mut status)
-            && let Some(unavailable) = running.registry.own_card_unavailable()
+        if let (Some(running), crate::pyjson::Json::Object(fields)) =
+            (self.adapters.running.get(), &mut status)
+            && let Some(unavailable) = running
+                .registry
+                .own_card_unavailable(scope == status::Scope::Human)
         {
-            fields.push((
-                "own_card_unavailable".into(),
-                own_card_unavailable_view(unavailable),
-            ));
+            match scope {
+                status::Scope::Human => fields.push((
+                    "own_card_unavailable".into(),
+                    own_card_unavailable_view(unavailable),
+                )),
+                status::Scope::Agent => {
+                    fields.push(("own_card_unloaded".into(), crate::pyjson::Json::Bool(true)));
+                }
+            }
         }
         Ok(status)
     }

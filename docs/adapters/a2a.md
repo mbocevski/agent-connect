@@ -85,15 +85,17 @@ card in your agent, then restart the daemon: it reads the card once.
 
 ### If the others don't see your agent
 
-Run `agentconnect status --human`:
+Run `agentconnect status`, and `agentconnect status --human` for the reason:
 
-- While `local_agent_url` is set and no card has loaded yet, `status --human`
-  (`own_card_unavailable` on `GET /v0/status` with the human token) warns with
-  the configured `scheme://host:port`, the reason (`refused`, `timed out`, `not
-  an Agent Card` or `another agent than configured`) and what to do. Your agent
-  doesn't receive this field.
+- While `local_agent_url` is set and no card has loaded yet, plain `agentconnect
+  status` warns that the card hasn't loaded and points to `agentconnect status
+  --human` (`own_card_unloaded` is `true` on `GET /v0/status` with the agent
+  token, with no address or reason). `status --human` (`own_card_unavailable` on
+  `GET /v0/status` with the human token) names the configured
+  `scheme://host:port`, the reason (`refused`, `timed out`, `not an Agent Card`
+  or `another agent than configured`) and what to do.
 - Starting the daemon and your agent together logs no warning while the agent
-  comes up; `status --human` shows it until the card loads.
+  comes up; `status` and `status --human` show it until the card loads.
 - Without polling, the adapter tries the card again, one try at a time and
   without delaying the operation, when another member or device joins a group or
   when your client sends through the facade, as well as when you join or a

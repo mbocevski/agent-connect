@@ -217,20 +217,24 @@ impl<M: Timer + 'static> Adapters<M> {
             })
     }
 
-    /// The first registered adapter that is set up to have an Agent Card and
-    /// has none loaded, with its reported endpoint and reason if any.
-    pub(super) fn own_card_unavailable(&self) -> Option<CardMissing> {
-        self.entries.iter().find_map(|e| {
-            let caps = lock(&e.capabilities);
-            if !(caps.card_expected && caps.agent_card.is_none()) {
-                return None;
-            }
-            Some(
-                caps.card_unavailable
-                    .clone()
-                    .map_or(CardMissing::Awaited, CardMissing::Known),
-            )
-        })
+    /// The first registered adapter visible to the caller (`include_restricted`
+    /// includes restricted-tier adapters) that is set up to have an Agent Card
+    /// and has none loaded, with its reported endpoint and reason if any.
+    pub(super) fn own_card_unavailable(&self, include_restricted: bool) -> Option<CardMissing> {
+        self.entries
+            .iter()
+            .filter(|e| include_restricted || !e.restricted)
+            .find_map(|e| {
+                let caps = lock(&e.capabilities);
+                if !(caps.card_expected && caps.agent_card.is_none()) {
+                    return None;
+                }
+                Some(
+                    caps.card_unavailable
+                        .clone()
+                        .map_or(CardMissing::Awaited, CardMissing::Known),
+                )
+            })
     }
 }
 

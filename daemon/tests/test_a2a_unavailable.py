@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import socket
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -14,7 +16,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 from typer.testing import CliRunner
 
 from agentconnect import cli
@@ -227,12 +229,18 @@ async def test_url_with_password_keeps_only_scheme_host_and_port(
         await adapter.aclose()
 
 
-def test_status_cli_shows_own_card_unavailable_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_status_cli_shows_plain_and_human_card_unavailable_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     msg = (
         "your agent's card at http://127.0.0.1:9999 hasn't loaded (refused); "
         "start the agent or check a2a.local_agent_url"
     )
-    payload: dict[str, Any] = {
+    plain_msg = (
+        "your agent's card hasn't loaded, so others can't see it; "
+        "for the reason: agentconnect status --human"
+    )
+    base: dict[str, Any] = {
         "identity": "ac:v0:me",
         "fingerprint": "0000",
         "instance_id": "00" * 8,
@@ -247,20 +255,37 @@ def test_status_cli_shows_own_card_unavailable_warning(monkeypatch: pytest.Monke
         "pending_approvals": 0,
         "held_messages": 0,
         "offline": {"last_online_at": 1_740_000_000, "warning": None},
+    }
+    human_payload = {
+        **base,
         "own_card_unavailable": {
             "endpoint": "http://127.0.0.1:9999",
             "reason": "refused",
             "warning": msg,
         },
     }
+    agent_payload = {**base, "own_card_unloaded": True}
     fake_api = MagicMock()
-    fake_api.request.return_value = payload
-    monkeypatch.setattr(cli, "connect", lambda *_a, **_kw: fake_api)
+
+    def connect_for(_cfg: Any, *, human: bool = False) -> MagicMock:
+        fake_api.request.return_value = human_payload if human else agent_payload
+        return fake_api
+
+    monkeypatch.setattr(cli, "connect", connect_for)
     runner = CliRunner()
 
-    plain = runner.invoke(cli.app, ["status", "--human"])
+    plain = runner.invoke(cli.app, ["status"])
     assert plain.exit_code == 0, plain.output
-    assert f"warning      {msg}" in plain.output
+    assert f"warning      {plain_msg}" in plain.output
+    assert "127.0.0.1:9999" not in plain.output
+    assert "refused" not in plain.output
+    assert plain.output.count("warning") == 1
+
+    human_out = runner.invoke(cli.app, ["status", "--human"])
+    assert human_out.exit_code == 0, human_out.output
+    assert f"warning      {msg}" in human_out.output
+    assert plain_msg not in human_out.output
+    assert human_out.output.count("warning") == 1
 
 
 def test_python_origin_and_cli_match_shared_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -315,7 +340,8 @@ async def test_card_reason_and_node_adapter_outbound(tmp_path: Path) -> None:
     )
     assert adapter_module._card_reason(A2AError()) == "not_agent_card"
     assert adapter_module._origin("http://[zz::1]:8080/") == "(unparsable)"
-    assert adapter_module._origin("http://bad_host:8080/") == "(unparsable)"
+    assert adapter_module._origin("http://bad$host:8080/") == "(unparsable)"
+    assert adapter_module._origin("http://my_agent:8080/") == "http://my_agent:8080"
 
     unstarted = A2AAdapter(A2AOptions(local_agent_url="http://127.0.0.1:9/", data_dir=tmp_path))
     assert await unstarted._load_card() is False
@@ -409,3 +435,161 @@ async def test_invalid_signature_broken_interface_and_keep_loaded_card(
         await a_cancel.aclose()
     finally:
         await good.stop()
+
+
+def _card_response(name: str, url: str) -> Callable[[httpx.Request], httpx.Response]:
+    body = json.dumps(
+        {
+            "name": name,
+            "description": f"{name} agent",
+            "version": "1.0.0",
+            "supportedInterfaces": [
+                {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+            ],
+            "capabilities": {"streaming": False},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["text/plain"],
+            "skills": [{"id": "s", "name": "s", "description": "s", "tags": ["s"]}],
+        }
+    ).encode("utf-8")
+    return lambda _r: httpx.Response(
+        200, content=body, headers={"content-type": "application/json"}
+    )
+
+
+async def _start_with_mock(
+    options: A2AOptions, handler: Callable[[httpx.Request], httpx.Response]
+) -> A2AAdapter:
+    adapter = A2AAdapter(options)
+    adapter._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+        follow_redirects=False,
+    )
+    await adapter._load_card()
+    return adapter
+
+
+async def test_at_path_and_underscore_host_load_card(tmp_path: Path) -> None:
+    from a2a.server.request_handlers import DefaultRequestHandler  # noqa: PLC0415
+    from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes  # noqa: PLC0415
+    from a2a.server.tasks import InMemoryTaskStore  # noqa: PLC0415
+    from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill  # noqa: PLC0415
+
+    holder: dict[str, Any] = {}
+
+    async def dynamic_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await holder["app"](scope, receive, send)
+
+    rpc_srv = LoopbackServer(dynamic_app, 0)
+    port = await rpc_srv.start()
+    at_url = f"http://127.0.0.1:{port}/@me/rpc"
+    card = AgentCard(
+        name="at-rpc",
+        description="RPC under @me",
+        version="1.0.0",
+        supported_interfaces=[
+            AgentInterface(url=at_url, protocol_binding="JSONRPC", protocol_version="1.0")
+        ],
+        capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=[AgentSkill(id="chat", name="chat", description="chat", tags=["chat"])],
+    )
+    handler = DefaultRequestHandler(
+        agent_executor=HelloWorldExecutor(), task_store=InMemoryTaskStore(), agent_card=card
+    )
+    sub = Starlette(routes=create_agent_card_routes(card) + create_jsonrpc_routes(handler, "/"))
+    holder["app"] = Starlette(routes=[Mount("/@me/rpc", app=sub)])
+    try:
+        a_at = A2AAdapter(A2AOptions(local_agent_url=at_url, data_dir=tmp_path))
+        try:
+            await a_at.start()
+            assert a_at.capabilities().agent_card is not None
+            assert a_at.capabilities().card_unavailable is None
+        finally:
+            await a_at.aclose()
+    finally:
+        await rpc_srv.stop()
+
+    a_under = await _start_with_mock(
+        A2AOptions(local_agent_url="http://my_agent:8000/", data_dir=tmp_path),
+        _card_response("my-service", "http://my_agent:8000/"),
+    )
+    try:
+        assert a_under.capabilities().agent_card is not None
+        assert a_under.capabilities().card_unavailable is None
+    finally:
+        await a_under.aclose()
+
+    def refuse_req(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=req)
+
+    a_under_down = await _start_with_mock(
+        A2AOptions(local_agent_url="http://my_agent:8000/", data_dir=tmp_path),
+        refuse_req,
+    )
+    try:
+        assert a_under_down.capabilities().card_unavailable == ("http://my_agent:8000", "refused")
+    finally:
+        await a_under_down.aclose()
+
+
+async def test_other_script_names_and_relative_card_urls_behave_like_main(
+    tmp_path: Path, sockdir: Path
+) -> None:
+    assert adapter_module._endpoint("http://BÜCHER.example/") == ("http", "bücher.example", 80)
+    assert adapter_module._origin("http://bücher.example/") == "(unparsable)"
+    idn_handler = _card_response("buecher", "http://bücher.example/")
+    a_idn = await _start_with_mock(
+        A2AOptions(local_agent_url="http://BÜCHER.example/", data_dir=tmp_path),
+        idn_handler,
+    )
+    try:
+        assert a_idn.capabilities().agent_card is not None
+        assert a_idn.capabilities().card_unavailable is None
+    finally:
+        await a_idn.aclose()
+
+    a_idn_mismatch = await _start_with_mock(
+        A2AOptions(local_agent_url="http://127.0.0.1:8000/", data_dir=tmp_path),
+        idn_handler,
+    )
+    try:
+        assert a_idn_mismatch.capabilities().card_unavailable == (
+            "http://127.0.0.1:8000",
+            "other_agent",
+        )
+    finally:
+        await a_idn_mismatch.aclose()
+
+    a_rel = await _start_with_mock(
+        A2AOptions(local_agent_url="http://127.0.0.1:8000/", data_dir=tmp_path),
+        _card_response("relative", "not-a-url"),
+    )
+    try:
+        assert a_rel.capabilities().card_unavailable == ("http://127.0.0.1:8000", "not_agent_card")
+    finally:
+        await a_rel.aclose()
+
+    uds = sockdir / "idn.sock"
+    uds_agent = AgentServer(
+        HelloWorldExecutor(), "uds-idn", uds=uds, card_url="http://bücher.example/"
+    )
+    await uds_agent.start()
+    try:
+        a_uds = A2AAdapter(
+            A2AOptions(
+                local_agent_url="http://my_agent:8000/",
+                local_agent_socket=uds,
+                receiver_uids=frozenset({os.geteuid()}),
+                data_dir=tmp_path,
+            )
+        )
+        try:
+            await a_uds.start()
+            assert a_uds.capabilities().agent_card is not None
+        finally:
+            await a_uds.aclose()
+    finally:
+        await uds_agent.stop()

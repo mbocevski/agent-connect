@@ -1,5 +1,6 @@
 //! Contract vector `testdata/runtime-card-unavailable.json` and `Node::status`
-//! reporting of `own_card_unavailable` (human token only, cleared once loaded).
+//! reporting of `own_card_unavailable` (human token) and `own_card_unloaded`
+//! (agent token, non-restricted adapters only), both cleared once loaded.
 #![cfg(feature = "native")]
 
 #[path = "common/replay.rs"]
@@ -109,7 +110,7 @@ fn endpoints_and_warnings_match_shared_vectors() {
 }
 
 #[tokio::test]
-async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded() {
+async fn node_status_warns_human_and_agent_strips_credentials_and_clears_when_loaded() {
     let dir = tempfile::tempdir().unwrap();
     for name in [MLS_DB, DAEMON_DB] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
@@ -158,17 +159,43 @@ async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded(
     let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
     let settings = Settings::default();
     let url = format!("http://alice:{pw}@127.0.0.1:9999/secret?k={pw}#frag");
+    let loaded_card = Json::from(&json!({
+        "name": "Loaded",
+        "description": "Ready.",
+        "version": "1.0.0",
+        "supportedInterfaces": [{"url": "http://localhost/", "protocolBinding": "JSONRPC"}],
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [],
+    }));
     node.start_adapters(
-        vec![Arc::new(StubAdapter {
-            restricted: true,
-            caps: Capabilities {
-                card_expected: true,
-                card_unavailable: Some(CardUnavailable::new(&url, CardUnavailableReason::Refused)),
-                ..Capabilities::default()
-            },
-        })],
+        vec![
+            Arc::new(StubAdapter {
+                restricted: false,
+                caps: Capabilities {
+                    card_expected: true,
+                    card_unavailable: Some(CardUnavailable::new(
+                        &url,
+                        CardUnavailableReason::Refused,
+                    )),
+                    ..Capabilities::default()
+                },
+            }),
+            Arc::new(StubAdapter {
+                restricted: true,
+                caps: Capabilities {
+                    card_expected: true,
+                    card_unavailable: Some(CardUnavailable::new(
+                        &url,
+                        CardUnavailableReason::TimedOut,
+                    )),
+                    ..Capabilities::default()
+                },
+            }),
+        ],
         settings,
-        vec!["restricted-a2a".into()],
+        vec!["a2a".into(), "restricted-a2a".into()],
         &spawn,
     )
     .unwrap();
@@ -188,6 +215,7 @@ async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded(
     let human_status = Value::from(&node.status(&caller_human).unwrap());
     assert!(!human_status.to_string().contains(&pw));
     assert!(!human_status.to_string().contains("alice"));
+    assert_eq!(human_status["own_card_unloaded"], Value::Null);
     assert_eq!(
         human_status["own_card_unavailable"],
         json!({
@@ -198,13 +226,17 @@ async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded(
         })
     );
 
-    // Agent caller never receives `own_card_unavailable`.
+    // Agent caller receives `own_card_unloaded: true` only — no address, no reason.
     let agent_status = Value::from(&node.status(&Caller::Agent).unwrap());
+    assert_eq!(agent_status["own_card_unloaded"], json!(true));
     assert_eq!(agent_status["own_card_unavailable"], Value::Null);
+    for leaked in [&pw, "alice", "127.0.0.1:9999", "9999", "refused"] {
+        assert!(!agent_status.to_string().contains(leaked), "{leaked}");
+    }
 
-    // Awaited without details still warns the human.
+    // Awaited without details warns the human and still marks `own_card_unloaded` for the agent.
     node.set_capabilities(
-        "restricted-a2a",
+        "a2a",
         Capabilities {
             card_expected: true,
             card_unavailable: None,
@@ -217,22 +249,38 @@ async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded(
         awaited["own_card_unavailable"],
         json!({"warning": CARD_AWAITED_WARNING})
     );
+    assert_eq!(awaited["own_card_unloaded"], Value::Null);
+    assert_eq!(
+        Value::from(&node.status(&Caller::Agent).unwrap())["own_card_unloaded"],
+        json!(true)
+    );
 
-    // Once the card loads, the warning is gone.
+    // Once the main agent's card loads, `Caller::Agent` sees neither field, while
+    // `Caller::Human` still sees the restricted tier's unloaded card until it loads too.
+    node.set_capabilities(
+        "a2a",
+        Capabilities {
+            card_expected: true,
+            agent_card: Some(loaded_card.clone()),
+            card_unavailable: None,
+            ..Capabilities::default()
+        },
+    )
+    .unwrap();
+    let agent_after_main = Value::from(&node.status(&Caller::Agent).unwrap());
+    assert_eq!(agent_after_main["own_card_unloaded"], Value::Null);
+    assert_eq!(agent_after_main["own_card_unavailable"], Value::Null);
+    let human_with_restricted = Value::from(&node.status(&caller_human).unwrap());
+    assert_eq!(
+        human_with_restricted["own_card_unavailable"]["reason"],
+        json!("timed_out")
+    );
+
     node.set_capabilities(
         "restricted-a2a",
         Capabilities {
             card_expected: true,
-            agent_card: Some(Json::from(&json!({
-                "name": "Loaded",
-                "description": "Ready.",
-                "version": "1.0.0",
-                "supportedInterfaces": [{"url": "http://localhost/", "protocolBinding": "JSONRPC"}],
-                "capabilities": {},
-                "defaultInputModes": ["text/plain"],
-                "defaultOutputModes": ["text/plain"],
-                "skills": [],
-            }))),
+            agent_card: Some(loaded_card),
             card_unavailable: None,
             ..Capabilities::default()
         },
@@ -240,4 +288,5 @@ async fn node_status_warns_human_only_strips_credentials_and_clears_when_loaded(
     .unwrap();
     let loaded = Value::from(&node.status(&caller_human).unwrap());
     assert_eq!(loaded["own_card_unavailable"], Value::Null);
+    assert_eq!(loaded["own_card_unloaded"], Value::Null);
 }
