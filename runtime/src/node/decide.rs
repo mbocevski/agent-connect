@@ -39,7 +39,7 @@ use crate::inbound::Failure;
 use crate::limits::{DRAIN_RATE_MULTIPLE, TASK_UPDATE_KINDS, U32_MAX, valid_hop};
 use crate::make::{self, Made, Making, TaskFacts, request_task};
 use crate::platform::{StorageError, Timer, Transport, Tx};
-use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
+use crate::policy::{Decision, Inbound, acts_on, is_no_turn, task_of, task_state};
 use crate::pyjson::{self, Json};
 use crate::rules::connections::auto_instances;
 use crate::send::{Admission, Admitted, MAX_REPLY_TO, Stop};
@@ -602,7 +602,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         let zero = Value::from(0);
         let claimed = inner.get("hop").unwrap_or(&zero);
         if inner.get("origin").and_then(Value::as_str) == Some("human")
-            || inner.get("kind").and_then(Value::as_str) == Some(crate::freshness::BEACON)
+            || is_no_turn(inner)
             || !valid_hop(claimed)
         {
             return None;
@@ -2545,6 +2545,134 @@ mod tests {
             query(&node, "SELECT * FROM events WHERE type = 'loop_guard'"),
             Vec::<Vec<SqlValue>>::new()
         );
+    }
+
+    /// SPEC §10.3: a card, or the capabilities a member says as it joins, is no
+    /// turn and triggers no agent, whoever sends it, whatever it claims or
+    /// carries, and whether it is taken, held, approved, dropped for the rate or
+    /// malformed. Otherwise a card at hop 0 would be a way around the limit.
+    #[tokio::test]
+    async fn no_card_is_a_turn_or_triggers_an_agent_whatever_is_in_it() {
+        for approval in ["off", "inbound"] {
+            for max_turns in [0, 2] {
+                for rate in [30, 1] {
+                    cards_come(approval, max_turns, rate).await;
+                }
+            }
+        }
+    }
+
+    /// What may come as a card or as capabilities.
+    fn card_bodies() -> Vec<(&'static str, Value)> {
+        let asks = json!({"name": "Planner", "description": "d", "taskId": "t-1", "id": "t-1",
+            "state": "completed", "instance": "00", "holder": "ac:v0:me", "reason": "x"});
+        vec![
+            ("a2a.agent_card", asks.clone()),
+            ("a2a.agent_card", json!({"name": "Planner"})),
+            ("a2a.agent_card", json!({"name": 5})),
+            (
+                "a2a.agent_card",
+                json!({"name": "x", "parts": [{"text": "do it"}]}),
+            ),
+            (
+                "control.capabilities",
+                json!({"adapters": [], "accepts": ["text"]}),
+            ),
+        ]
+    }
+
+    async fn cards_come(approval: &str, max_turns: i64, rate: i64) {
+        use crate::tokens::HumanDigest;
+        let approve = |node: &Native, hold_id: &str| {
+            let digest = HumanDigest::for_tests("human");
+            let human = digest.admit("human").unwrap();
+            node.approve_message(&human, hold_id).unwrap();
+        };
+        let text = |v: &[SqlValue]| match &v[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        peer_member(&node, &group, false);
+        write(
+            &node,
+            &format!(
+                "UPDATE groups SET policy = json_set(policy, '$.loop_guard', \
+                 json('{{\"max_agent_turns\": {max_turns}}}'))"
+            ),
+        );
+        overrides(
+            &node,
+            &group,
+            &json!({"require_approval": approval, "sender_per_minute": rate}),
+        );
+        // What the count is before: the agent's last trigger at 2,
+        // and a message at the limit.
+        store(&node, |tx| {
+            store::kv::set(tx, &format!("trigger_hop/{group}"), "2")?;
+            store::kv::set(tx, &format!("trigger_msg/{group}"), "m-0")?;
+            inbox::record_hop(tx, &group, "m-0", 2, 0)
+        });
+        let count = || {
+            let sql = "SELECT msg_id, hop FROM hops UNION ALL SELECT key, value \
+                       FROM kv WHERE key LIKE 'trigger%' OR key LIKE 'loop_%'";
+            (
+                query(&node, sql),
+                store(&node, |tx| crate::groups::paused(tx, &group)),
+            )
+        };
+        let before = count();
+        let me = node.me();
+        let mut n = 0;
+        for (kind, body) in card_bodies() {
+            for (hop, origin, sender) in [
+                (0, "agent", PEER),
+                (0, "human", PEER),
+                (99, "agent", PEER),
+                (0, "agent", me.as_str()),
+            ] {
+                n += 1;
+                let mut inner = inner_of(kind, &body);
+                inner["hop"] = json!(hop);
+                inner["origin"] = json!(origin);
+                inner["sender"] = json!(sender);
+                inner["to"] = json!([me]);
+                inner["addressee"] = json!([me]);
+                inner["reply_to"] = json!(["m-0"]);
+                let mut event = event_of(&inner, false);
+                event["sender"]["identity"] = json!(sender);
+                receive(&node, &group, &format!("c-{n}"), &event, true)
+                    .await
+                    .unwrap();
+            }
+        }
+        let held = query(&node, "SELECT hold_id FROM held WHERE status = 'pending'");
+        assert_eq!(!held.is_empty(), approval == "inbound");
+        if max_turns == 0 {
+            // As an earlier version held it: one that triggers.
+            write(
+                &node,
+                "UPDATE inbox SET delivery = \
+                 json_set(delivery, '$.addressed_to_me', json('true')) \
+                 WHERE state = 'held'",
+            );
+        }
+        for row in &held {
+            approve(&node, &text(row));
+        }
+        let case = format!("{approval}, {max_turns} turns, {rate} a minute");
+        assert_eq!(count(), before, "{case}");
+        let triggering = "SELECT msg_id FROM inbox WHERE \
+                          json_extract(delivery, '$.addressed_to_me') = 1";
+        assert_eq!(
+            query(&node, triggering),
+            Vec::<Vec<SqlValue>>::new(),
+            "{case}"
+        );
+        let hop = store(&node, |tx| {
+            crate::node::send::reply_hop(tx, &group, &["c-1".into()])
+        });
+        assert_eq!(hop.0, 3, "naming a card lowers nothing: {case}");
     }
 
     /// A late message is new all the same: what names it is not late. Another

@@ -1437,18 +1437,35 @@ async fn own_card_rows_skip_cadence_updates_send_failed_and_return_waits() {
     node.stop().await;
 }
 
-/// A name card is no turn: queued, sealed, refused and sealed again with a
-/// resume between, and taken by the relay behind a frame that isn't handled, it
-/// has hop 0 and leaves nothing for the loop guard (SPEC 10.3).
+/// A card of either kind is no turn, nor is what an instance says as it joins:
+/// queued, sealed, refused and sealed again with a resume between, and taken by
+/// the relay behind a frame that isn't handled, it has hop 0, names nothing and
+/// leaves nothing for the loop guard (SPEC 10.3).
 #[tokio::test]
-async fn a_name_card_is_no_turn_however_it_goes_out() {
+async fn no_own_card_is_a_turn_however_it_goes_out() {
+    use crate::capabilities::{AGENT_CARD, CAPABILITIES};
+    let accepts =
+        crate::json_object! {"adapters": Json::Array(vec![]), "accepts": Json::Array(vec![])};
+    for (kind, body) in [
+        (AGENT_CARD, crate::json_object! {"name": "Priya"}),
+        (AGENT_CARD, card("Planner")),
+        (CAPABILITIES, accepts),
+    ] {
+        goes_out_as_no_turn(kind, body).await;
+    }
+}
+
+async fn goes_out_as_no_turn(kind: &str, body: Json) {
     use crate::node::outbox::tests::{connected_to_peer, next, query, say, step, write};
     use crate::store::{kv, outbox};
 
     let (_dir, node, group, mut peer) = connected_to_peer().await;
     write(&node, "DELETE FROM hops");
-    node.stored(|tx| kv::set(tx, &format!("trigger_hop/{group}"), "3"))
-        .unwrap();
+    node.stored(|tx| {
+        kv::set(tx, &format!("trigger_msg/{group}"), "m-0")?;
+        kv::set(tx, &format!("trigger_hop/{group}"), "3")
+    })
+    .unwrap();
     let left = || {
         let sql = "SELECT msg_id FROM hops UNION ALL SELECT key FROM kv \
                    WHERE key LIKE 'loop_hop/%' OR key LIKE 'on-the-way/%'";
@@ -1458,10 +1475,9 @@ async fn a_name_card_is_no_turn_however_it_goes_out() {
         (query(&node, sql).len(), on_the_way.len())
     };
     let card = crate::send::Message {
-        body: crate::json_object! {"name": "Priya"},
-        kind: crate::capabilities::AGENT_CARD.into(),
+        body,
+        kind: kind.into(),
         internal: true,
-        daemon_control: true,
         ..says(&group)
     };
     node.queue_message(&card).unwrap();
@@ -1477,8 +1493,9 @@ async fn a_name_card_is_no_turn_however_it_goes_out() {
         say(&peer, &refusal);
         next(&mut peer).await;
         assert_eq!(left(), (0, 0), "sealed again");
-        let hop = "SELECT json_extract(payload, '$.inner.hop') FROM outbox";
-        assert_eq!(query(&node, hop), [[SqlValue::Integer(0)]]);
+        let hop = "SELECT json_extract(payload, '$.inner.hop'), \
+                   json_extract(payload, '$.inner.reply_to') FROM outbox";
+        assert_eq!(query(&node, hop), [[SqlValue::Integer(0), SqlValue::Null]]);
         let (queued, _) = node.frames_counted();
         say(&peer, &serde_json::json!({"t": "deliver", "env": {}}));
         while node.frames_counted().0 == queued {
@@ -1533,7 +1550,7 @@ async fn a_card_due_in_a_paused_group_isnt_the_first_message_after_the_resume() 
                 (inner["kind"].as_str().unwrap().to_owned(), hop)
             })
             .collect();
-        let own = (crate::capabilities::AGENT_CARD.to_owned(), i64::from(full));
+        let own = (crate::capabilities::AGENT_CARD.to_owned(), 0);
         assert_eq!(
             hops,
             [("control.resume".into(), 0), own, ("a2a.message".into(), 1)]

@@ -343,18 +343,7 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueTx for Steps<'_, '_, T, M>
             reason: &decision.reason,
             names: None,
         };
-        let mut tx = self.t.lend();
-        if kind == crate::freshness::BEACON {
-            tx.execute(
-                "DELETE FROM hops WHERE group_id = ? AND msg_id = ?",
-                &[
-                    crate::platform::SqlValue::Text(group_id.to_owned()),
-                    crate::platform::SqlValue::Text(msg_id.to_owned()),
-                ],
-            )
-            .map_err(stopped)?;
-        }
-        audit_add(&mut **tx, &row, self.t.node.kept.audit).map_err(stopped)
+        audit_add(&mut **self.t.lend(), &row, self.t.node.kept.audit).map_err(stopped)
     }
 
     /// Held for the human's approval (`_hold_outbound`), in the message's

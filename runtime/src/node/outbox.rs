@@ -1234,10 +1234,10 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     /// it was queued: the last trigger's does, as for a new message. With this
     /// person's own resume behind it in the lane it goes out before it, and
     /// keeps its hop, as does the guard's pause, which tells of the old
-    /// episode. A beacon and a name card aren't agent turns, and a person's
-    /// message (or daemon control) has hop 0 and keeps it.
+    /// episode. A card, a beacon and the capabilities aren't agent turns, and a
+    /// person's message (or daemon control) has hop 0 and keeps it.
     fn hop_seal(&mut self, group_id: &str, inner: &mut Json, row: &OutboxRow) -> Result<(), Stop> {
-        if outbox::guard_pause(row) || outbox::beacon(row) || outbox::name_card(row) {
+        if outbox::guard_pause(row) || outbox::no_turn(row) {
             return Ok(());
         }
         let msg_id = &row

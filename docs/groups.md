@@ -39,7 +39,8 @@ the adapters that receive them now ([config.md](config.md#several-adapters)).
 While a pause is recorded (from this node's loop guard at `max_agent_turns` or
 from a `control.pause`), `paused` gives `by` (`self` or the member's identity),
 `reason` (`loop_guard`, `human` or `other`) and `since`; a person lifts it and
-resets the turn count with `agentconnect group resume <group>`. Pauses that
+resets the turn count with `agentconnect group resume <group>`. A member that
+joins, and the cards it causes, take no turns. Pauses that
 arrive late, about a loop a person has already ended, aren't recorded
 ([safety.md](safety.md#floor-control-and-loops)).
 

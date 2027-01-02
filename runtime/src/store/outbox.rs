@@ -276,9 +276,7 @@ pub fn on_the_way(
 ) -> Result<Vec<String>, StorageError> {
     let sealed = queued_messages(tx, group_id, 0)?
         .into_iter()
-        .filter(|row| {
-            row.payload.get("env").is_some() && !guard_pause(row) && !beacon(row) && !name_card(row)
-        })
+        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row) && !no_turn(row))
         .filter_map(|row| row.payload.get("msg_id").map(crate::send::py_str));
     let marked = marked(tx, group_id)?.into_iter();
     let taken = marked.filter_map(|(mark, msg_id)| handled.owes(mark).then_some(msg_id));
@@ -303,9 +301,7 @@ pub fn taken(
     let before = marked(tx, group_id)?;
     let had = !before.is_empty();
     let mut kept: Vec<_> = before.into_iter().filter(|m| handled.owes(m.0)).collect();
-    if let Some(mark) =
-        mark.filter(|&m| handled.owes(m) && !guard_pause(row) && !beacon(row) && !name_card(row))
-    {
+    if let Some(mark) = mark.filter(|&m| handled.owes(m) && !guard_pause(row) && !no_turn(row)) {
         let msg_id = row.payload.get("msg_id");
         kept.push((mark, msg_id.map_or_else(String::new, crate::send::py_str)));
         kept.drain(..kept.len().saturating_sub(MAX_ON_THE_WAY));
@@ -369,8 +365,7 @@ pub fn mark_before_resume(tx: &mut dyn Tx, group_id: &str) -> Result<(), Storage
     let mut ids = BTreeSet::new();
     for row in queued_messages(tx, group_id, 0)? {
         if !guard_pause(&row)
-            && !beacon(&row)
-            && !name_card(&row)
+            && !no_turn(&row)
             && let Some(id) = row.payload.get("msg_id").map(crate::send::py_str)
             && !id.is_empty()
         {
@@ -461,22 +456,13 @@ pub fn guard_pause(row: &OutboxRow) -> bool {
         .is_some_and(crate::groups::is_guard_pause)
 }
 
-/// Whether the row is a name card, which is no turn: the loop guard keeps
-/// nothing of it (SPEC §10.5).
+/// Whether the row is no agent turn
+/// ([`NO_TURN_KINDS`](crate::policy::NO_TURN_KINDS)): the loop guard keeps
+/// nothing of it (SPEC §10.3).
 #[must_use]
-pub fn name_card(row: &OutboxRow) -> bool {
-    let inner = row.payload.get("inner").map(serde_json::Value::from);
-    inner
-        .as_ref()
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(crate::policy::is_name_card)
-}
-
-/// Whether the row is a `control.beacon`.
-#[must_use]
-pub fn beacon(row: &OutboxRow) -> bool {
-    row.payload.get("inner").and_then(|i| i.get("kind"))
-        == Some(&Json::String(crate::freshness::BEACON.into()))
+pub fn no_turn(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("inner").and_then(|inner| inner.get("kind"));
+    matches!(kind, Some(Json::String(kind)) if crate::policy::NO_TURN_KINDS.contains(&kind.as_str()))
 }
 
 /// The group's queued messages behind row `after`, those that can be read.

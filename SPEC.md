@@ -3446,8 +3446,12 @@ After a SAS mismatch (§11.5) nothing can be released: what was held is dropped.
   policy (§10.2) accepts the message, so that the pause tells the sender
   nothing about that policy. For the same reason a message that its policy
   dropped counts as received everywhere in this section.
-- A beacon (§9.5) isn't an agent turn: it neither counts toward the guard
-  nor resets it, whatever its `hop` or `body`, even when dropped.
+- An Agent Card or name card (§10.5), a `control.capabilities` and a beacon
+  (§9.5) aren't agent turns. Their sender gives them hop 0 and no `reply_to`.
+  They neither count toward the guard nor reset it, and neither side records a
+  hop for them, whatever their `hop` or `body`, also when they are held,
+  dropped or malformed. So a join never pauses a group. They MUST NOT trigger
+  an agent, a card that a human approved (§10.6) included.
 
 A `control.resume` starts the count again:
 
@@ -3532,12 +3536,12 @@ and no more: its name, description and skills are untrusted content
   it is in the group and sends no name card (§6.5).
 - An `a2a.agent_card` whose `body` contains only `name` is a **name card**.
   After size and rate checks (§10.2), an endpoint records the cleaned `name`
-  and finishes the message without storing a card, recording a hop, counting
-  a turn or delivering an `a2a.agent_card` message to adapters. Its sender
-  gives it hop 0 and records none either. A card with
+  and finishes the message without storing a card or delivering an
+  `a2a.agent_card` message to adapters. A card with
   any other field in `body` is a full Agent Card: its cleaned `name` is
   recorded on receipt, or on delivery if local policy held the card (§10.6).
-  §6.5 says which recorded name is the member's.
+  §6.5 says which recorded name is the member's. Neither kind is an agent turn
+  (§10.3).
 
 A listing (§13.1) is self-certifying. Its JWS is checked against the key its
 `kid` names, which proves only authorship. This is not a key a peer

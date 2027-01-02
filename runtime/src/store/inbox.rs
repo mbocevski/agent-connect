@@ -630,6 +630,20 @@ pub fn reached(tx: &dyn Tx, group_id: &str, limit: i64) -> Result<bool, StorageE
             .is_empty())
 }
 
+/// The delivery of the row `seq` doesn't trigger this instance's agent.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn not_addressed(tx: &mut dyn Tx, seq: i64) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE inbox SET delivery = json_set(delivery, '$.addressed_to_me', json('false')) \
+         WHERE seq = ?",
+        &[SqlValue::Integer(seq)],
+    )
+    .map(drop)
+}
+
 /// The known `hop` of messages sent or received in a group, in the order
 /// asked, skipping the unknown ([`FROM_BEFORE`] for one from before the last
 /// resume).

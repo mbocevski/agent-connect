@@ -25,7 +25,9 @@ use serde_json::{Map, Value};
 use crate::admissions::Instance;
 use crate::inbound::Failure;
 use crate::limits::{self, KNOWN_KINDS, MAX_DEPTH, MAX_TASK_ID};
-use crate::policy::{Decision, HUMAN_ONLY_KINDS, Inbound, TERMINAL_STATES, Verdict};
+use crate::policy::{
+    Decision, HUMAN_ONLY_KINDS, Inbound, NO_TURN_KINDS, NON_CONTENT_KINDS, TERMINAL_STATES, Verdict,
+};
 use crate::pyjson::{self, Json};
 use crate::schemas;
 use crate::store::cards::Named;
@@ -278,9 +280,9 @@ pub fn make<M: Making + ?Sized>(
         "unknown"
     }
     .to_owned();
-    let beacon = raw_kind == crate::freshness::BEACON;
+    let no_turn = NO_TURN_KINDS.contains(&raw_kind);
     if limits::inner_problem(&inner).is_some() {
-        let hop = (!beacon).then(|| m.dropped_hop(msg_id, &inner)).flatten();
+        let hop = (!no_turn).then(|| m.dropped_hop(msg_id, &inner)).flatten();
         return Ok(Made {
             delivery: None,
             decision: drop("malformed"),
@@ -311,13 +313,10 @@ pub fn make<M: Making + ?Sized>(
     let requested = facts.granting.is_some();
     let name_card = crate::policy::is_name_card(&inner);
     // SPEC §10.3: what an ended episode left behind doesn't pause the group
-    // again; a beacon never counts toward the guard.
-    let late = !beacon && m.late(&inner, facts.hop);
+    // again; what is no turn never counts toward the guard.
+    let late = !no_turn && m.late(&inner, facts.hop);
     let known = crate::groups::remembered(&inner, facts.hop, late);
-    let counts = !name_card
-        && !beacon
-        && !late
-        && inner.get("origin").and_then(Value::as_str) != Some("human");
+    let counts = !no_turn && !late && inner.get("origin").and_then(Value::as_str) != Some("human");
     let guard_hop = counts.then_some(facts.hop);
     let mut message = Inbound {
         group_id: m.group_id().to_owned(),
@@ -343,7 +342,7 @@ pub fn make<M: Making + ?Sized>(
     if let Some(refused) = m.ending(identity, instance).or_else(|| m.admit(&message)) {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %refused.reason, "message_dropped");
-        if !beacon {
+        if !no_turn {
             m.record_dropped(msg_id, known)?;
         }
         return Ok(Made {
@@ -392,7 +391,7 @@ pub fn make<M: Making + ?Sized>(
     if decision.verdict == Verdict::Drop {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %decision.reason, "message_dropped");
-        if !name_card && !beacon {
+        if !no_turn {
             m.record_dropped(msg_id, known)?;
         }
         if decision.reason == "card_pending"
@@ -424,7 +423,7 @@ pub fn make<M: Making + ?Sized>(
         });
     }
     let hop = facts.hop;
-    if !beacon {
+    if !no_turn {
         m.record_hop(msg_id, known)?;
     }
     if REQUEST_KINDS.contains(&raw_kind) && facts.addressed && identity != m.me() {
@@ -443,9 +442,11 @@ pub fn make<M: Making + ?Sized>(
     if decision.verdict == Verdict::Deliver {
         m.triggered(hop, msg_id, identity)?;
     }
-    // A held message triggers once approved if it would trigger now.
+    // A held message triggers once approved if it would trigger now: never a
+    // card, which is context whoever approves it.
     let triggers = decision.verdict == Verdict::Deliver
         || (decision.verdict == Verdict::HoldForApproval
+            && !NON_CONTENT_KINDS.contains(&raw_kind)
             && facts.addressed
             && hop <= m.max_turns());
     if let (Some(granting), true, true) = (&facts.granting, facts.trigger, triggers) {

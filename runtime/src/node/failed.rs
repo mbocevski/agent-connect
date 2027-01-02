@@ -508,9 +508,7 @@ pub(super) fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
     identity: &str,
     inner: &serde_json::Map<String, Value>,
 ) {
-    if inner.get("kind").and_then(Value::as_str) == Some(crate::freshness::BEACON)
-        || crate::limits::inner_problem(inner).is_some()
-    {
+    if crate::policy::is_no_turn(inner) || crate::limits::inner_problem(inner).is_some() {
         return;
     }
     let tripped = t.step(|| {
@@ -1150,6 +1148,14 @@ mod tests {
     fn a_failed_message_past_the_limit_trips_the_loop_guard() {
         let (_dir, node, group) = crate::node::test_support::node_caught_up();
         let inner = json!({"v": 1, "kind": "a2a.message", "hop": 999, "body": {}});
+        // Not a card: it is no turn.
+        let card = json!({"v": 1, "kind": "a2a.agent_card", "hop": 999, "body": {}});
+        let (env, event) = application(&group, "mbox-peer", "m-c", &card);
+        node.fail_message(&env, &failure(), Some(&event), None, true)
+            .unwrap();
+        assert_eq!(events(&node, "loop_guard"), Vec::<Value>::new());
+        let known = "SELECT 1 FROM hops WHERE msg_id = 'm-c'";
+        assert_eq!(query(&node, known), Vec::<Vec<SqlValue>>::new());
         let (looping, looped) = application(&group, "mbox-peer", "m-l", &inner);
         let state = node
             .fail_message(&looping, &failure(), Some(&looped), None, true)

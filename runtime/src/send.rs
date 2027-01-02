@@ -1692,7 +1692,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
         host.recipients(m)?
     };
     let mut body = with_instance(&m.kind, &m.body, m.instance.as_deref())?;
-    let (hop, refs, task_refs) = if m.daemon_control {
+    let no_turn = crate::policy::NO_TURN_KINDS.contains(&m.kind.as_str());
+    let (hop, refs, task_refs) = if m.daemon_control || no_turn {
         (0, Vec::new(), Vec::new())
     } else if m.origin == "human" {
         let refs: Vec<String> = m
@@ -1783,8 +1784,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     let for_human = decision.verdict == crate::policy::Verdict::HoldForApproval;
     let now = host.now();
     let events = host.record(&mut |tx| {
-        // A name card is no turn (SPEC §10.5).
-        if !crate::policy::is_name_card(&outbound.inner) {
+        // The loop guard keeps nothing of what is no turn (SPEC §10.3).
+        if !no_turn {
             tx.record_hop(&group.group_id, &msg_id, hop, now)?;
         }
         tx.record_task_links(&group, &msg_id, &m.kind, &inner, &task_refs)?;

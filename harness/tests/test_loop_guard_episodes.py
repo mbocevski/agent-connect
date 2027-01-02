@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from agentconnect.adapter import RecordingAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged
 from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.proxy import Frame, RelayProxy
@@ -875,3 +876,73 @@ async def test_a_missing_drain_does_not_keep_sent_messages_past_a_resume(
     assert triggered(a, reply)
     await trio.heard(await a.post(trio.gid, scope="human", text="end"), b, c)
     assert trio.paused() == [None, None, None]
+
+
+def planner(name: str) -> dict[str, Any]:
+    return {"name": name, "description": "Plans releases.", "version": "1.0"}
+
+
+@pytest.mark.parametrize("turns", [0, LIMIT])
+@pytest.mark.parametrize("full", [True, False])
+async def test_a_join_never_pauses_a_group(cluster: Cluster, full: bool, turns: int) -> None:
+    """Somebody joins when the agents have used all their turns, or may take
+    none: everybody's card goes out, and the agents have as many turns as before."""
+
+    async def member(name: str) -> Node:
+        adapter: Any = RecordingAdapter(card=planner(name)) if full else True
+        return await cluster.node(name, display_name=name, python_adapter=adapter)
+
+    a, b, c = nodes = [await member(name) for name in ("a", "b", "c")]
+    gid = await a.create_group("Trio", "Joins are no turns")
+    await cluster.invite(a, b, gid)
+    await cluster.invite(a, c, gid)
+    await a.change_policy(gid, {"max_agent_turns": turns})
+    await cluster.advance(10)
+    await converged(nodes, gid)
+    group = Group(nodes, gid)
+    last = ([None, *await group.talk(a, b, turns)])[-1]
+    d = await member("d")
+    await cluster.invite(a, d, gid)
+    nodes.append(d)
+    await cluster.advance(10)
+    await converged(nodes, gid)
+
+    for viewer in nodes:
+        want = {n.me: n.name for n in nodes}
+        await viewer.wait(
+            lambda v=viewer, w=want: (
+                {m["identity"]: m["display_name"] for m in members(v, gid)} == w
+            )
+        )
+    await group.settled(*nodes)
+    assert group.paused() == [None] * 4
+    assert [told(n) for n in nodes] == [0] * 4
+    past = await a.post(gid, text="past", to=[b.me], reply_to=None if last is None else [last])
+    await group.heard(past, b)
+    assert not triggered(b, past)
+    await group.paused_everywhere()
+
+
+async def test_a_hostile_members_cards_are_no_turns(trio: Group, advance: Advance) -> None:
+    """Whatever a card claims, it neither pauses the group nor counts, also
+    when it is malformed or over the rate; nor does it trigger anyone."""
+    a, b, c = trio.nodes
+    await a.set_safety(trio.gid, {"sender_per_minute": 4}, sender=c.me)
+    bodies: list[dict[str, Any]] = [
+        planner("Planner"),
+        {**planner("Planner"), "taskId": "t", "version": "2"},
+        {"name": "Planner"},
+        {"name": 5},
+    ]
+    for body in [*bodies, *bodies]:
+        c.queue_inner(trio.gid, "a2a.agent_card", body, hop=99, to=[a.me, b.me], addressee=[a.me])
+    await trio.settled(a, b)
+    await c.idle()
+    await trio.settled(a, b)
+    assert trio.paused() == [None] * 3
+    await advance(61)  # the rate has room again
+    for n in (a, b):
+        cards = [d for d in n.adapter.deliveries if d.kind == "a2a.agent_card"]
+        assert cards
+        assert not any(d.addressed_to_me for d in cards)
+        assert hop(n, await trio.heard(await c.post(trio.gid, text=f"hi {n.name}"), n)) == 1

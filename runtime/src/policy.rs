@@ -43,6 +43,10 @@ pub const NON_CONTENT_KINDS: [&str; 8] = [
     "control.beacon",
     "a2a.agent_card",
 ];
+/// The kinds that are no agent turn (SPEC §10.3): the runtime sends them by
+/// itself, and nothing in them triggers an agent ([`NON_CONTENT_KINDS`]). The
+/// loop guard neither counts nor remembers them, sent or received.
+pub const NO_TURN_KINDS: [&str; 3] = ["a2a.agent_card", "control.beacon", "control.capabilities"];
 /// The values of `require_approval`.
 pub const APPROVAL_MODES: [&str; 4] = ["off", "inbound", "outbound", "both"];
 /// The settings' defaults that are also read where a stored setting is
@@ -758,6 +762,15 @@ impl Inbound {
     fn human(&self) -> bool {
         self.inner.get("origin") == Some(&Value::from("human"))
     }
+}
+
+/// Whether `inner` is no agent turn ([`NO_TURN_KINDS`]).
+#[must_use]
+pub fn is_no_turn(inner: &Map<String, Value>) -> bool {
+    inner
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| NO_TURN_KINDS.contains(&kind))
 }
 
 /// Whether `inner` is a minimal name card: an `a2a.agent_card` whose `body`
