@@ -1109,6 +1109,7 @@ fn an_adapters_capabilities_default_to_the_pythons() {
                     "name".into(),
                     Json::String("Planner".into()),
                 )])),
+                card_expected: false,
                 answers: false,
             }
         }

@@ -21,6 +21,7 @@ from agentconnect_harness.cluster import (
     Node,
     converged,
     core_of,
+    names_sent,
     on_the_store,
 )
 from agentconnect_harness.rust_node import RustNode
@@ -65,7 +66,7 @@ async def members(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node
     await nodes[0].idle()
     for node in nodes[1:]:
         await cluster.invite(nodes[0], node, gid)
-    await converged(nodes, gid)
+    await names_sent(cluster, gid)
     return nodes, gid
 
 

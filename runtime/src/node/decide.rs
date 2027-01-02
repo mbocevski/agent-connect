@@ -729,6 +729,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         name_card: bool,
     ) -> Result<Option<Named>, Failure> {
         if sender.identity == self.me {
+            self.t.sibling_named(self.group_id_())?;
             return Ok(None);
         }
         self.t.stored(|tx| {
@@ -804,7 +805,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
             let on_the_way =
                 crate::store::outbox::on_the_way(tx, self.group_id_(), self.t.node.handled())?;
             crate::groups::reset_loop_guard(tx, self.group_id_(), &on_the_way)
-        })
+        })?;
+        self.t.node.wake_groups();
+        Ok(())
     }
 
     fn pause_group(&self, by: &str, reason: &str) -> Result<(), Failure> {

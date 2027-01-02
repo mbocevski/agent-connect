@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from agentconnect.limits import MAX_MESSAGE_BYTES, SENDER_PER_MINUTE
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import Cluster, Node, names_sent
 from agentconnect_harness.rust_node import ApiCallError
 
 Advance = Callable[[float], Awaitable[None]]
@@ -38,6 +38,9 @@ async def test_receivers_drop_what_breaks_the_limits(cluster: Cluster) -> None:
 
 async def test_receivers_rate_limit_a_flooding_sender(cluster: Cluster, advance: Advance) -> None:
     (a, b), gid = await cluster.group(2)
+    await a.idle()
+    await b.idle()
+    await advance(60)
     ids = [
         a.queue_inner(gid, "a2a.message", {"text": str(i)}) for i in range(SENDER_PER_MINUTE + 5)
     ]
@@ -52,6 +55,8 @@ async def test_receivers_rate_limit_a_flooding_sender(cluster: Cluster, advance:
 
 async def test_senders_refuse_to_break_the_limits(cluster: Cluster, advance: Advance) -> None:
     (a, _b), gid = await cluster.group(2)
+    await names_sent(cluster, gid)
+    await advance(60)  # a's name card counts as well
     with pytest.raises(ApiCallError, match="unknown message kind"):
         await a.post(gid, kind="control.nope", body={})
     with pytest.raises(ApiCallError, match="text and data"):
@@ -73,6 +78,9 @@ async def test_messages_queued_during_an_outage_are_exempt_but_a_live_flood_is_n
     heal: Callable[[Node], Awaitable[None]],
 ) -> None:
     (a, b), gid = await cluster.group(2)
+    await a.idle()
+    await b.idle()
+    await cluster.advance(60)
     # A lower per-sender rate (the group's policy) keeps the test under the
     # relay's own 50/s.
     limit = 5

@@ -210,7 +210,7 @@ pub fn on_the_way(
 ) -> Result<Vec<String>, StorageError> {
     let sealed = queued_messages(tx, group_id, 0)?
         .into_iter()
-        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row))
+        .filter(|row| row.payload.get("env").is_some() && !guard_pause(row) && !name_card(row))
         .filter_map(|row| row.payload.get("msg_id").map(crate::send::py_str));
     let marked = marked(tx, group_id)?.into_iter();
     let taken = marked.filter_map(|(mark, msg_id)| handled.owes(mark).then_some(msg_id));
@@ -235,7 +235,7 @@ pub fn taken(
     let before = marked(tx, group_id)?;
     let had = !before.is_empty();
     let mut kept: Vec<_> = before.into_iter().filter(|m| handled.owes(m.0)).collect();
-    let remembered = handled.owes(mark) && !guard_pause(row);
+    let remembered = handled.owes(mark) && !guard_pause(row) && !name_card(row);
     if remembered {
         let msg_id = row.payload.get("msg_id");
         kept.push((mark, msg_id.map_or_else(String::new, crate::send::py_str)));
@@ -300,6 +300,17 @@ pub fn guard_pause(row: &OutboxRow) -> bool {
         .as_ref()
         .and_then(serde_json::Value::as_object)
         .is_some_and(crate::groups::is_guard_pause)
+}
+
+/// Whether the row is a name card, which is no turn: the loop guard keeps
+/// nothing of it (SPEC §10.5).
+#[must_use]
+pub fn name_card(row: &OutboxRow) -> bool {
+    let inner = row.payload.get("inner").map(serde_json::Value::from);
+    inner
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(crate::policy::is_name_card)
 }
 
 /// The group's queued messages behind row `after`, those that can be read.
@@ -418,7 +429,9 @@ pub fn waits_after_return(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageEr
         let own = row.payload.get("intent").and_then(|i| i.get("type")).is_some_and(
             |kind| matches!(kind, Json::String(k) if crate::commit::OWN_INTENTS.contains(&k.as_str())),
         );
-        if !own && !crate::resync::is_beacon(&row) && super::membership::holds(tx, group_id, &row)?
+        if !own
+            && !crate::resync::is_runtime_own(&row)
+            && super::membership::holds(tx, group_id, &row)?
         {
             return Ok(true);
         }

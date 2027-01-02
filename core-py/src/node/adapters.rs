@@ -341,11 +341,15 @@ impl Boundary {
         self: &Arc<Self>,
         py: Python<'py>,
         starts: Vec<Start>,
+        node: Weak<super::Native>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let weak = Arc::downgrade(self);
-        let ready = PyCFunction::new_closure(py, None, None, move |_, _| {
+        let ready = PyCFunction::new_closure(py, None, None, move |args, _| {
             if let Some(boundary) = weak.upgrade() {
                 boundary.ready.send_replace(true);
+            }
+            if let Some(node) = node.upgrade() {
+                args.py().detach(|| node.mark_adapters_ready());
             }
         })?;
         self.bridge
@@ -595,8 +599,9 @@ pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
             }
             ("agent_card", Json::Null) => caps.agent_card = None,
             ("agent_card", card @ Json::Object(_)) => caps.agent_card = Some(card),
+            ("card_expected", Json::Bool(b)) => caps.card_expected = b,
             ("answers", Json::Bool(b)) => caps.answers = b,
-            ("accepts" | "agent_card" | "answers", _) => return None,
+            ("accepts" | "agent_card" | "card_expected" | "answers", _) => return None,
             _ => {}
         }
     }
@@ -1049,6 +1054,13 @@ mod tests {
         assert_eq!(caps.agent_card, None);
         assert_eq!(capabilities(r#"{"accepts": "text"}"#), None);
         assert_eq!(capabilities(r#"{"answers": 1}"#), None);
+        assert!(!caps.card_expected);
+        assert!(
+            capabilities(r#"{"card_expected": true}"#)
+                .unwrap()
+                .card_expected
+        );
+        assert_eq!(capabilities(r#"{"card_expected": 1}"#), None);
         assert_eq!(capabilities("[]"), None);
     }
 

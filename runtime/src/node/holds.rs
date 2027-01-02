@@ -489,6 +489,7 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     /// transcript row, in the approval's transaction; the outbox wakes once
     /// it commits.
     fn enqueue_send(&self, group_id: &str, payload: &Json) -> Result<(), Failure> {
+        self.t.flush_due_name(group_id)?;
         let now = self.t.now_secs();
         let text = |k: &str| match payload.get(k) {
             Some(Json::String(v)) => v.clone(),

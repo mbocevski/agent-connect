@@ -327,6 +327,7 @@ impl crate::delivery::Adapter for Carded {
                 "defaultOutputModes": ["text/plain"],
                 "skills": [{"id": "plan", "name": "Plan", "description": "Plans.", "tags": ["plan"]}],
             }))),
+            card_expected: false,
             answers: true,
         }
     }

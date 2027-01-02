@@ -1115,7 +1115,8 @@ impl Policy<'_> {
     }
 
     /// The decision for a message the agent (or the human) sends. Counts it
-    /// against this sender's rate unless it is the daemon's own.
+    /// against this sender's rate unless it is the daemon's own, other than
+    /// its Agent Card.
     pub fn outbound(&mut self, m: &Outbound, hold: &mut Hold<'_>) -> Decision {
         let settings = self.settings;
         let limits = settings.limits(Some(&m.sender));
@@ -1127,7 +1128,9 @@ impl Policy<'_> {
         if NON_CONTENT_KINDS.contains(&kind) && !m.internal && !human && !m.grant {
             return Decision::drop("not_for_agents");
         }
-        let exempt = m.internal || m.trigger || (human && kind.starts_with("control."));
+        // The receivers count an own card, so it counts here too.
+        let own = m.internal && kind != "a2a.agent_card";
+        let exempt = own || m.trigger || (human && kind.starts_with("control."));
         if !exempt
             && !self.limiter.allow_inner(
                 &m.group_id,

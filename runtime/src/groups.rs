@@ -2420,6 +2420,17 @@ pub trait FollowupHost: MemberHost {
     /// Send this instance's Agent Card to `to` (`_send_card`).
     fn send_card<'a>(&'a self, group_id: &'a str, to: Vec<String>) -> Followup<'a>;
 
+    /// Schedule this instance's delayed name card when a member or instance of
+    /// another identity joined (`schedule_join_name`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn schedule_join_name(&self, group_id: &str) -> Result<(), GroupError> {
+        let _ = group_id;
+        Ok(())
+    }
+
     /// Succession after the commit (`Succession.after_commit`).
     fn succession_after_commit<'a>(&'a self, group_id: &'a str, summary: &'a Json) -> Followup<'a>;
 
@@ -3328,6 +3339,9 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
         if kind == "member_joined" || kind == "instance_joined" {
             joined.push(identity);
         }
+    }
+    if joined.iter().any(|i| i != host.me()) {
+        host.schedule_join_name(group_id)?;
     }
     if summary.get("policy_changed").is_some_and(truthy) {
         let current = host.policy(group_id)?;

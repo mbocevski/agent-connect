@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node, advance_until, status
+from agentconnect_harness.cluster import Cluster, Node, advance_until, names_sent, status
 from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.wire import new_msg_id
@@ -166,9 +166,12 @@ async def test_a_refused_add_that_landed_lets_the_joiner_in_only_if_still_wanted
         assert joiner.me in members(a, gid)
 
 
-async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: Advance) -> None:
+async def test_not_now_holds_the_groups_messages(
+    cluster: Cluster, group: GroupFixture, advance: Advance
+) -> None:
     """While the answer is open, nothing is sealed beside the commit."""
     (a, b, c), gid = await group(3)
+    await names_sent(cluster, gid)
     lie = Lie(a, "internal")
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
@@ -188,10 +191,11 @@ async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: A
 
 
 async def test_a_commit_the_relay_never_answers_doesnt_hold_the_group_for_good(
-    group: GroupFixture, advance: Advance
+    cluster: Cluster, group: GroupFixture, advance: Advance
 ) -> None:
     """The human hears that it waits, and then that it failed. The rest goes on."""
     (a, b, c), gid = await group(3)
+    await names_sent(cluster, gid)
     lie = Lie(a, "internal")
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")

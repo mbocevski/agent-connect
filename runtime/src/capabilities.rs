@@ -5,10 +5,12 @@
 //!
 //! The adapters' capabilities are read as they stand at the send, from the
 //! snapshot the host keeps up to date ([`Capabilities`]); the card is
-//! checked then, never when the snapshot changes, and a change never sends
-//! anything by itself. The card goes to the group asked for, to whom it was
-//! asked for, and nowhere else. Neither the card nor a body is ever logged:
+//! checked then. A card that loads later, or a changed one, falls due in the
+//! groups that don't have it. The card goes to the group asked for, to whom it
+//! was asked for, and nowhere else. Neither the card nor a body is ever logged:
 //! an adapter's name, or a refusal's code, at most.
+
+use sha2::{Digest as _, Sha256};
 
 use crate::delivery::Capabilities;
 use crate::inbound::Failure;
@@ -23,6 +25,10 @@ pub const AGENT_CARD: &str = "a2a.agent_card";
 /// A queue refusal that holds the message while a connection in the group
 /// ends: the card is kept back for later.
 const NOT_SENT: &str = "not_sent";
+
+/// A queue refusal over this instance's own rate: the card goes a minute
+/// later, when the receivers would take it.
+const RATE_LIMITED: &str = "rate_limited";
 
 /// What sending them asks of the runtime.
 pub trait CardHost {
@@ -87,6 +93,27 @@ pub trait CardHost {
         let _ = over;
         self.warn("own_card_refused", ("code", "bad_request"));
     }
+
+    /// Note that this instance queued its full Agent Card in `group_id`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn full_card_queued(&self, group_id: &str, card: &Json, to: &[String]) -> Result<(), Failure> {
+        let _ = (group_id, card, to);
+        Ok(())
+    }
+
+    /// The card is over this instance's rate now: send it to the whole group
+    /// later.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn card_later(&self, group_id: &str) -> Result<(), Failure> {
+        let _ = group_id;
+        Ok(())
+    }
 }
 
 /// Why an own Agent Card can't be sent.
@@ -128,10 +155,152 @@ pub fn card_refusal(card: &Json) -> Option<CardRefusal> {
     (!fits).then_some(CardRefusal::Malformed)
 }
 
+/// The full Agent Card that speaks for a group, as its adapters stand now. It
+/// has no `Debug`, which would print the card.
+#[derive(Clone, PartialEq)]
+pub enum OwnCard {
+    /// It can be sent.
+    Full(Json),
+    /// An adapter is set up to have one and hasn't loaded it: nothing stands
+    /// in for it.
+    Awaited,
+    /// There is none, or it can't be sent: the name goes instead.
+    None,
+}
+
+/// The card of the first of `adapters` that has one or is set up to.
+#[must_use]
+pub fn own_card(adapters: Vec<(String, Capabilities)>) -> OwnCard {
+    adapters
+        .into_iter()
+        .find_map(|(_, c)| match c.agent_card {
+            Some(card) if card_refusal(&card).is_none() => Some(OwnCard::Full(card)),
+            Some(_) => Some(OwnCard::None),
+            None => c.card_expected.then_some(OwnCard::Awaited),
+        })
+        .unwrap_or(OwnCard::None)
+}
+
+/// What tells one full card from another: kept instead of the card.
+#[must_use]
+pub fn card_digest(card: &Json) -> String {
+    agentconnect_core::encoding::b64(&Sha256::digest(crate::send::canonical(card)))
+}
+
 /// Where a card kept back while a connection in `group_id` ends is marked.
 #[must_use]
 pub fn held_key(group_id: &str) -> String {
     format!("card_held/{group_id}")
+}
+
+/// When this instance's own card to `group_id` is due (unix seconds), or
+/// [`BEFORE_MESSAGE`]: its full card if it has one by then, else its name.
+#[must_use]
+pub fn name_due_key(group_id: &str) -> String {
+    format!("name_due/{group_id}")
+}
+
+/// In [`name_due_key`]: an older replica is the one to answer a join, so this
+/// one says its name only ahead of its own first message, and only if no other
+/// replica's card came before.
+pub const BEFORE_MESSAGE: &str = "before_message";
+
+/// The name this instance last told `group_id` (or that its pair already has).
+#[must_use]
+pub fn name_told_key(group_id: &str) -> String {
+    format!("name_told/{group_id}")
+}
+
+/// When this instance last queued a name card in `group_id` (unix seconds).
+#[must_use]
+pub fn name_sent_at_key(group_id: &str) -> String {
+    format!("name_sent_at/{group_id}")
+}
+
+/// Set while this instance's newest sent card in `group_id` was a full card:
+/// the [`card_digest`] of the one that every member was sent, or
+/// [`NOT_TO_ALL`].
+#[must_use]
+pub fn card_full_key(group_id: &str) -> String {
+    format!("card_full/{group_id}")
+}
+
+/// In [`card_full_key`]: somebody has a full card, but not every member has
+/// the newest.
+pub const NOT_TO_ALL: &str = "-";
+
+/// Other instances of this identity already in `group_id` when this one joined.
+#[must_use]
+pub fn before_me_key(group_id: &str) -> String {
+    format!("before_me/{group_id}")
+}
+
+/// The last cleaned `daemon.display_name` this data directory started with.
+pub const CONFIGURED_NAME_KEY: &str = "configured_display_name";
+
+/// The unchosen default `daemon.display_name` (`"agent"`), which is never sent
+/// as a name card.
+pub const UNCHOSEN_NAME: &str = "agent";
+
+/// The cleaned own name to send as a name card, or `None` when none was chosen
+/// (`None`, blank, id-shaped, or the unchosen default [`UNCHOSEN_NAME`]).
+#[must_use]
+pub fn chosen_own_name(raw: Option<&str>) -> Option<String> {
+    raw.and_then(crate::names::clean)
+        .filter(|name| name != UNCHOSEN_NAME)
+}
+
+/// Whether `group` began from an approved knock (`origin.kind == "knock"`).
+#[must_use]
+pub fn is_knock_origin(origin: Option<&serde_json::Value>) -> bool {
+    origin
+        .and_then(|o| o.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("knock")
+}
+
+/// Whether another active instance of `me_member` came before `(my_instance_id,
+/// my_mailbox)` (`before_me`, else `(joined_epoch, instance_id, mailbox_id)`).
+#[must_use]
+pub fn older_replica_in_group(
+    me_member: &crate::store::MemberRow,
+    my_instance_id: &str,
+    my_mailbox: &str,
+    before_me: &[String],
+) -> bool {
+    fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    }
+    let epoch_field = |v: &serde_json::Value| {
+        v.get("joined_epoch")
+            .and_then(crate::groups::py_int_value)
+            .unwrap_or(0)
+    };
+    let Some(mine) = me_member
+        .instances
+        .iter()
+        .find(|i| str_field(i, "mailbox_id") == my_mailbox)
+    else {
+        return false;
+    };
+    let my_epoch = epoch_field(mine);
+    for other in &me_member.instances {
+        let other_mb = str_field(other, "mailbox_id");
+        if other_mb.is_empty() || other_mb == my_mailbox {
+            continue;
+        }
+        if before_me.contains(&other_mb.to_owned()) {
+            return true;
+        }
+        let other_ep = epoch_field(other);
+        let other_id = str_field(other, "instance_id");
+        if (other_ep, other_id, other_mb) < (my_epoch, my_instance_id, my_mailbox) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Tell the group what this instance's adapters accept (SPEC 7.3,
@@ -200,9 +369,14 @@ pub fn queue_card<H: CardHost + ?Sized>(
         return Ok(());
     }
     match host.queue(group_id, AGENT_CARD, &card, Some(to))? {
-        Ok(()) => {}
+        Ok(()) => host.full_card_queued(group_id, &card, to)?,
         Err(code) if code == NOT_SENT => host.kv_set(&held_key(group_id), "1")?,
-        Err(code) => host.warn("own_card_refused", ("code", &code)),
+        Err(code) => {
+            host.warn("own_card_refused", ("code", &code));
+            if code == RATE_LIMITED {
+                host.card_later(group_id)?;
+            }
+        }
     }
     Ok(())
 }

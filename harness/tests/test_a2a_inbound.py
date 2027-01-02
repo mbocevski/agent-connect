@@ -180,8 +180,9 @@ async def test_a_long_stream_is_not_cut_off_but_a_flood_is(
     except ApiError as e:
         code = e.code
     assert code == "rate_limited"
-    # a's own messages so far this minute: the request, then the flood.
-    assert sent == SENDER_PER_MINUTE - 1
+    # a's own messages so far this minute: its name card, the request, then
+    # the flood.
+    assert sent == SENDER_PER_MINUTE - 2
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -406,7 +407,8 @@ async def test_the_group_policy_sets_the_framing_of_the_a2a_call(cluster: Cluste
             "Exercise the A2A adapter",
             True,
         )
-        assert '(no name; not verified; scope: "Exercise the A2A adapter")' in notice
+        assert '"a" [' in notice
+        assert '(not verified; scope: "Exercise the A2A adapter")' in notice
         assert [p.text for p in first.message.parts] == [notice, "framed"]
         # b's human turns framing off for this group: the scope and the
         # notice stay in metadata, the parts are the peer's alone.

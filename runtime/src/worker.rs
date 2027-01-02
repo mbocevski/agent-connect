@@ -311,6 +311,10 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         return Ok(());
     };
     if row.kind == "app" {
+        let kind = row.payload.get("inner").and_then(|i| i.get("kind"));
+        if matches!(kind, Some(Json::String(k)) if k == crate::capabilities::AGENT_CARD) {
+            return Ok(());
+        }
         let mut data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
         if truthy(row.payload.get(NEVER_SENT))
             && let Json::Object(members) = &mut data

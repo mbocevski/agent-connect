@@ -218,6 +218,8 @@ async def test_an_unreachable_agent_is_retried(tmp_path: Path) -> None:
     d = delivery("m1", text("anyone?"))
     assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.RETRY
     assert adapter.capabilities().agent_card is None
+    assert adapter.capabilities().card_expected, "no name card stands in for it"
+    assert not A2AAdapter(A2AOptions(local_agent_url=None)).capabilities().card_expected
     await adapter.aclose()
     assert sent.calls == []
 

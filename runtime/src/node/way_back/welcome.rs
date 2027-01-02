@@ -219,6 +219,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             join.wake_freshness_later();
             join.send_capabilities(group_id)?;
             join.send_card(group_id, &["*"])?;
+            t.joined_name(group_id, true)?;
             // The commit that takes it out of the group needs no new key.
             if !join.leave_again(group_id)? {
                 renew_key(t, group_id)?;

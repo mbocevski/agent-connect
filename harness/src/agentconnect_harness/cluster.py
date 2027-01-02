@@ -409,6 +409,37 @@ async def converged(nodes: list[Node], group_id: str) -> None:
     await nodes[0].wait(same)
 
 
+async def names_sent(cluster: Cluster, group_id: str) -> None:
+    """Let every name card that the joins made due go out, and every node
+    process all that the others sent: a filter put into a proxy after this
+    sees only what the test sends. For nodes behind an honest relay."""
+    nodes = [n for n in cluster.nodes if n.has_group(group_id)]
+    await converged(nodes, group_id)
+
+    def shown(node: Node) -> dict[str, str | None]:
+        members = (node.group_info(group_id) or {}).get("members", [])
+        return {m["identity"]: m["display_name"] for m in members}
+
+    # What each calls itself: instances of one identity may differ, and the
+    # others know one of these.
+    names: dict[str, set[str | None]] = {}
+    for n in nodes:
+        names.setdefault(n.me, set()).add(shown(n).get(n.me))
+
+    def known(node: Node) -> bool:
+        seen = shown(node)
+        return all(i == node.me or seen.get(i) in own for i, own in names.items())
+
+    await cluster.advance(len(nodes))
+    for n in nodes:
+        await n.wait(lambda n=n: known(n))
+    await converged(nodes, group_id)
+    for n in nodes:
+        # The last of each only: one from before this node joined never comes.
+        others = [m for o in nodes if o is not n for m in o.proxy.sent_application[-1:]]
+        await n.wait(lambda n=n, others=others: n.proxy.acked.issuperset(others))
+
+
 def share_identity(original: Node, data_dir: Path) -> None:
     """Give the node of ``data_dir`` the identity of ``original``, before its
     first start: it becomes another instance of it."""
@@ -582,7 +613,7 @@ class Cluster:
             "relay": {"url": proxy.url, "host": self.relay.host},
             "daemon": {
                 "data_dir": str(data_dir),
-                "display_name": name,
+                "display_name": settings.get("display_name", name),
                 "default_adapter": listed,
                 "keystore": "file",
             },
@@ -751,11 +782,14 @@ class Cluster:
         invite: str = "single",
         *,
         python_adapter: bool = False,
+        names: bool = True,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
         invite with ``max_uses = n - 1``, one after the other.
-        ``python_adapter``: as :meth:`node` takes it, for every member."""
+        ``python_adapter``: as :meth:`node` takes it, for every member.
+        ``names``: wait until every name card that the joins made due is out
+        and was received, so that none comes in between what the test does."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
@@ -779,6 +813,8 @@ class Cluster:
                 await self.admitted(first, joiner, gid)
                 await self.settle(gid, before + 1)
             nodes.append(joiner)
+        if names and n > 1 and mode == "distinct":  # replicas alone say no name
+            await names_sent(self, gid)
         return nodes, gid
 
     async def advance(

@@ -94,6 +94,17 @@ pub fn is_beacon(row: &OutboxRow) -> bool {
     matches!(kind, Some(Json::String(kind)) if kind == BEACON)
 }
 
+/// Whether the outbox row is a beacon or an Agent Card the runtime sends by
+/// itself, rather than something the agent or the human asked to send.
+#[must_use]
+pub fn is_runtime_own(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("inner").and_then(|inner| inner.get("kind"));
+    matches!(
+        kind,
+        Some(Json::String(k)) if k == BEACON || k == crate::capabilities::AGENT_CARD
+    )
+}
+
 /// [`goes_unconfirmed`] for a commit, by its `intent`: only this instance's own
 /// new key, which changes nothing for anybody.
 #[must_use]

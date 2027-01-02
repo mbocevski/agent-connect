@@ -490,6 +490,8 @@ pub struct Node<T: Transport, M: Timer> {
     sas: Mutex<crate::sas::run::Runs>,
     /// The source of the runs' and their messages' ids.
     sas_ids: Rng,
+    /// The source of jitter for delayed outbound name cards.
+    name_rng: Rng,
     /// The delivery queue the MCP host registers as its adapter
     /// ([`Node::delivery_queue`]).
     delivery_queue: Arc<crate::delivery_queue::DeliveryQueue<M>>,
@@ -824,6 +826,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,
+            name_rng: rng(options.testing, "name-cards")?,
             delivery_queue,
             sse_hubs,
             sas_state: sas::SasState::default(),
