@@ -514,7 +514,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let frame = json_object! {"t": "send", "env": env};
         match self.outbox_request(&frame, &msg_id).await {
-            Ok(Ok(())) => Sent::Taken,
+            Ok(Ok(_)) => Sent::Taken,
             Ok(Err(refusal)) if NO_MEMBER.contains(&&*refusal.code) => Sent::NoMember,
             Ok(Err(refusal)) if !crate::outbox::retryable(&refusal.code) => Sent::Refused,
             Err(Stop::Error(_)) => Sent::Refused,

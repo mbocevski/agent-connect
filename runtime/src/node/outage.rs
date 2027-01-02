@@ -354,6 +354,17 @@ struct State {
     all_closed: Option<u64>,
 }
 
+/// A message that a join may lose: enough of its frame to ask whether it is
+/// safe (`None` if it isn't), and what tells of its loss.
+type MayLose = (Option<Value>, Value);
+
+/// What tells of the first message that isn't `safe`.
+fn first_lost(asked: Vec<MayLose>, safe: impl Fn(&Value) -> bool) -> Option<Value> {
+    let mut asked = asked.into_iter();
+    let first = asked.find(|(frame, _)| frame.as_ref().is_none_or(|frame| !safe(frame)));
+    first.map(|(_, lost)| lost)
+}
+
 impl State {
     /// Whether every group waits, or was refused something on `connection`,
     /// for the journal's entries.
@@ -482,27 +493,26 @@ impl State {
         })
     }
 
-    /// What tells of what the join of the Welcome at `place` loses, which
-    /// passes the message its group waits for: that one, or the first refused
-    /// between the two. `None` if none is an application message; one that is
-    /// `safe` isn't lost, also if nobody could tell when it was refused.
-    fn lost_by(&self, place: &Place<'_>, safe: impl Fn(&Value) -> bool) -> Option<Value> {
-        let shut = self.groups.get(place.group)?;
+    /// What the join of the Welcome at `place` may lose, which passes the
+    /// message its group waits for: that one, then those refused between the
+    /// two, the application messages among them. The first that isn't safe is
+    /// lost ([`first_lost`]), also if nobody could tell when it was refused.
+    fn may_lose(&self, place: &Place<'_>) -> Vec<MayLose> {
+        let Some(shut) = self.groups.get(place.group) else {
+            return Vec::new();
+        };
         let waiting = shut.waiting.as_ref();
         let failed = self
             .kept
             .iter()
             .find(|k| waiting.is_some_and(|w| w.key == k.key));
-        let mut refused = shut
+        let refused = shut
             .refused
             .iter()
             .filter(|r| r.connection == place.came.connection && r.arrival < place.came.arrival);
-        let failed = failed.filter(|k| !safe(&k.frame));
-        let failed = failed.and_then(|k| lost(&k.frame));
-        failed.or_else(|| {
-            let first = refused.find(|r| r.ask.as_ref().is_none_or(|frame| !safe(frame)));
-            first.map(|r| r.lost.clone())
-        })
+        let failed = failed.and_then(|k| Some((Some(k.frame.clone()), lost(&k.frame)?)));
+        let refused = refused.map(|r| (r.ask.clone(), r.lost.clone()));
+        failed.into_iter().chain(refused).collect()
     }
 
     fn forget(&mut self, key: &str) -> Option<Value> {
@@ -839,8 +849,12 @@ impl Outage {
         let turn = state.turn(&place, now, self.has_drained(now), hand.follows.as_deref());
         match turn {
             Turn::Passes => {
-                let lost = state.lost_by(&place, safe);
-                state.passed.insert(group.to_owned(), lost);
+                // `safe` reads the store, and a transaction reads this state
+                // ([`Node::handled`]): never the store with this lock held.
+                let asked = state.may_lose(&place);
+                drop(state);
+                let lost = first_lost(asked, safe);
+                self.state().passed.insert(group.to_owned(), lost);
             }
             // It passes nothing any more. What a join that got as far as the
             // core lost is in its journal entry.

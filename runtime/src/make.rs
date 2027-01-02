@@ -278,8 +278,9 @@ pub fn make<M: Making + ?Sized>(
         "unknown"
     }
     .to_owned();
+    let beacon = raw_kind == crate::freshness::BEACON;
     if limits::inner_problem(&inner).is_some() {
-        let hop = m.dropped_hop(msg_id, &inner);
+        let hop = (!beacon).then(|| m.dropped_hop(msg_id, &inner)).flatten();
         return Ok(Made {
             delivery: None,
             decision: drop("malformed"),
@@ -310,11 +311,13 @@ pub fn make<M: Making + ?Sized>(
     let requested = facts.granting.is_some();
     let name_card = crate::policy::is_name_card(&inner);
     // SPEC §10.3: what an ended episode left behind doesn't pause the group
-    // again.
-    let late = m.late(&inner, facts.hop);
+    // again; a beacon never counts toward the guard.
+    let late = !beacon && m.late(&inner, facts.hop);
     let known = crate::groups::remembered(&inner, facts.hop, late);
-    let counts =
-        !name_card && !late && inner.get("origin").and_then(Value::as_str) != Some("human");
+    let counts = !name_card
+        && !beacon
+        && !late
+        && inner.get("origin").and_then(Value::as_str) != Some("human");
     let guard_hop = counts.then_some(facts.hop);
     let mut message = Inbound {
         group_id: m.group_id().to_owned(),
@@ -340,7 +343,9 @@ pub fn make<M: Making + ?Sized>(
     if let Some(refused) = m.ending(identity, instance).or_else(|| m.admit(&message)) {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %refused.reason, "message_dropped");
-        m.record_dropped(msg_id, known)?;
+        if !beacon {
+            m.record_dropped(msg_id, known)?;
+        }
         return Ok(Made {
             delivery: None,
             decision: refused,
@@ -387,7 +392,7 @@ pub fn make<M: Making + ?Sized>(
     if decision.verdict == Verdict::Drop {
         let group = crate::log::hid_str(Some(m.group_id()));
         tracing::info!(group = %group, reason = %decision.reason, "message_dropped");
-        if !name_card {
+        if !name_card && !beacon {
             m.record_dropped(msg_id, known)?;
         }
         if decision.reason == "card_pending"
@@ -419,7 +424,9 @@ pub fn make<M: Making + ?Sized>(
         });
     }
     let hop = facts.hop;
-    m.record_hop(msg_id, known)?;
+    if !beacon {
+        m.record_hop(msg_id, known)?;
+    }
     if REQUEST_KINDS.contains(&raw_kind) && facts.addressed && identity != m.me() {
         m.record_asked(msg_id, request_task(raw_kind, body), identity)?;
     }

@@ -268,7 +268,7 @@ impl<T: Transport + 'static, M: Timer + 'static> TimerHost for FreshTx<'_, '_, T
             internal: true,
             addressee: None,
             floor_grant: false,
-            daemon_control: false,
+            daemon_control: kind == BEACON,
             instance: None,
         };
         match self.t.queue_message(&m) {

@@ -49,7 +49,12 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameHost for Frames<'_, T, M> 
         frame: &'a Json,
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
-        Box::pin(self.node.outbox_request(frame, msg_id))
+        Box::pin(async move {
+            self.node
+                .outbox_request(frame, msg_id)
+                .await
+                .map(|r| r.map(drop))
+        })
     }
 
     /// A knock's row: the node's knocker sends it.

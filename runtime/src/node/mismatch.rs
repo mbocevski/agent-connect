@@ -126,7 +126,7 @@ impl<T: Transport + 'static, M: Timer + 'static> HandOverHost for HandOverNode<'
             let until = self.node.clock.now() + Duration::from_secs_f64(secs);
             tokio::select! {
                 biased;
-                sent = self.node.outbox_request(&frame, msg_id) => matches!(sent, Ok(Ok(()))),
+                sent = self.node.outbox_request(&frame, msg_id) => matches!(sent, Ok(Ok(_))),
                 () = self.node.timer.sleep_until(until) => {
                     tracing::info!("ownership_transfer_timed_out");
                     false

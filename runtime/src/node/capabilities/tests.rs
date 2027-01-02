@@ -1453,7 +1453,7 @@ async fn a_name_card_is_no_turn_however_it_goes_out() {
         let sql = "SELECT msg_id FROM hops UNION ALL SELECT key FROM kv \
                    WHERE key LIKE 'loop_hop/%' OR key LIKE 'on-the-way/%'";
         let on_the_way = node
-            .stored(|tx| outbox::on_the_way(tx, &group, node.handled()))
+            .stored(|tx| outbox::on_the_way(tx, &group, node.handled(&group)))
             .unwrap();
         (query(&node, sql).len(), on_the_way.len())
     };

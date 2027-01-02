@@ -1202,7 +1202,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     // Counted however it ends, a panic included, so an own
                     // commit's wait for the frames before its answer never
                     // waits for one no longer being handled.
-                    let _counted = self.counted_when_done();
+                    let _counted = self.counted_when_done(&frame);
                     worker.take(frame).await;
                 }
             }

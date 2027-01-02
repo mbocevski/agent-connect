@@ -30,7 +30,6 @@
 //! So does this instance's leave proposal ([`super::proposals`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -51,7 +50,7 @@ use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
 use crate::send::{self, AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop};
-use crate::store::outbox::{self, Handled, OutboxRow};
+use crate::store::outbox::{self, Handled, Mark, OutboxRow};
 use crate::store::{self, GroupRow, inbox, membership};
 use crate::worker::{self, Sched, WorkerHost};
 
@@ -70,11 +69,8 @@ pub(super) fn unit(rng: &Rng) -> f64 {
 /// What the outbox worker keeps on the node.
 pub(super) struct OutboxState {
     sched: Mutex<Scheduler>,
-    /// The last message the relay took, and its mark ([`outbox::ON_THE_WAY`]),
-    /// until its row ends.
-    took: Mutex<Option<(String, u64)>>,
-    /// The largest mark remembered, 0 if none is.
-    largest_mark: AtomicU64,
+    /// Per group: the marks of messages remembered in [`outbox::ON_THE_WAY`].
+    taken: Mutex<BTreeMap<String, Vec<Mark>>>,
     /// Called each time a message's run has read its group's epoch, for a
     /// test to move the group on before the message is sealed.
     #[cfg(test)]
@@ -83,6 +79,10 @@ pub(super) struct OutboxState {
     /// at the group done.
     #[cfg(test)]
     before_seal: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Called once the transaction that forgets marks has ended, for a test to
+    /// end a message's row just then.
+    #[cfg(test)]
+    forgotten: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl OutboxState {
@@ -90,12 +90,13 @@ impl OutboxState {
     pub(super) fn new(rng: Rng) -> Self {
         Self {
             sched: Mutex::new(Scheduler::new(Box::new(move || unit(&rng)))),
-            took: Mutex::new(None),
-            largest_mark: AtomicU64::new(0),
+            taken: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             epoch_read: Mutex::new(None),
             #[cfg(test)]
             before_seal: Mutex::new(None),
+            #[cfg(test)]
+            forgotten: Mutex::new(None),
         }
     }
 }
@@ -131,20 +132,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         ms / 1000.0
     }
 
-    /// Send `frame` on the link and wait for the relay's answer: `Err`
-    /// with its refusal, if it refused (`_request`).
+    /// Send `frame` on the link and wait for the relay's answer: `Ok(Ok(mark))`
+    /// with the answer's frame mark, or `Ok(Err(refusal))` if refused (`_request`).
     pub(super) async fn outbox_request(
         &self,
         frame: &Json,
         msg_id: &str,
-    ) -> Result<Result<(), Refusal>, Stop> {
+    ) -> Result<Result<Option<Mark>, Refusal>, Stop> {
         let frame: Value =
             serde_json::from_str(&pyjson::dumps(frame)).map_err(|_| Stop::Error("frame".into()))?;
         match self.link.request(&frame, msg_id, || {}).await {
             Ok(answer) => {
-                let mark = answer.get(crate::relay::FRAMES_KEY).and_then(Value::as_u64);
-                *lock(&self.outbox.took) = mark.map(|mark| (msg_id.to_owned(), mark));
-                Ok(Ok(()))
+                let mark = answer
+                    .get(crate::relay::FRAMES_KEY)
+                    .and_then(Value::as_u64)
+                    .map(|frames| Mark {
+                        connection: answer
+                            .get(crate::relay::CONNECTION_KEY)
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default(),
+                        frames,
+                    });
+                Ok(Ok(mark))
             }
             Err(RelayError::Refused {
                 code,
@@ -170,63 +179,97 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// The frames handled, as the marks of messages are compared with them.
-    pub(super) fn handled(&self) -> Handled {
-        let connections = self.link.connections();
+    /// The frames handled, as the marks of `group_id`'s messages are compared
+    /// with them.
+    pub(super) fn handled(&self, group_id: &str) -> Handled {
         Handled {
+            connection: self.link.connections(),
             frames: self.frames_counted().1,
-            caught_up: connections > 0 && self.drained() == connections,
+            drained: self.inbound_drained(),
+            unsettled: self.group_unsettled(group_id),
         }
     }
 
-    /// The relay took the message of `row`, whose row ends in `t`
-    /// ([`outbox::taken`]).
-    fn message_taken(&self, tx: &mut dyn Tx, row: &OutboxRow) -> Result<(), StorageError> {
-        let msg_id = row.payload.get("msg_id").map(send::py_str);
-        let took = lock(&self.outbox.took).clone();
-        let Some((_, mark)) = took.filter(|(id, _)| Some(id) == msg_id.as_ref()) else {
-            return Ok(());
-        };
-        if outbox::taken(tx, row, mark, self.handled())? {
-            self.outbox
-                .largest_mark
-                .fetch_max(mark.max(1), Ordering::SeqCst);
+    /// The relay took the message of `row` with `mark`, whose row ends in `tx`
+    /// ([`outbox::taken`]). Its marks are noted in the same transaction, so
+    /// that [`Self::forget_taken`] never undoes it. If `tx` rolls back, a mark
+    /// noted too many does nothing; none is taken away here.
+    fn message_taken(
+        &self,
+        tx: &mut dyn Tx,
+        row: &OutboxRow,
+        mark: Option<Mark>,
+    ) -> Result<(), StorageError> {
+        let group_id = row.group_id.as_deref().unwrap_or_default();
+        let marks = outbox::taken(tx, row, mark, self.handled(group_id))?;
+        if !marks.is_empty() {
+            lock(&self.outbox.taken).insert(group_id.to_owned(), marks);
         }
         Ok(())
     }
 
     /// After a restart ([`outbox::recover_taken`]).
     pub(super) fn recover_taken(&self) -> Result<(), Failure> {
-        if self.tx(outbox::recover_taken)? {
-            self.outbox.largest_mark.store(1, Ordering::SeqCst);
+        self.reset_inbound_drained();
+        let groups = self.tx(outbox::recover_taken)?;
+        let mut taken = lock(&self.outbox.taken);
+        taken.clear();
+        for group_id in groups {
+            taken.insert(
+                group_id,
+                vec![Mark {
+                    connection: 0,
+                    frames: 0,
+                }],
+            );
         }
         Ok(())
     }
 
-    /// After each frame: once all that a remembered message waited for is
-    /// handled, none is remembered. Left behind, one would count as on its way
-    /// at the next reconnect. A failure is tried again after the next frame.
+    /// After each frame: once all that a group's remembered messages waited for
+    /// is handled, none is remembered for that group. Left behind, one would
+    /// count as on its way at the next reconnect. A failure is tried again
+    /// after the next frame.
     pub(super) fn forget_taken(&self) {
-        // Judged in the transaction, as a message is remembered in its own.
-        let over = || {
-            !self
-                .handled()
-                .owes(self.outbox.largest_mark.load(Ordering::SeqCst))
+        let ready: Vec<(String, Vec<Mark>)> = {
+            let taken = lock(&self.outbox.taken);
+            if taken.is_empty() {
+                return;
+            }
+            taken
+                .iter()
+                .filter(|(group_id, marks)| {
+                    let handled = self.handled(group_id);
+                    marks.iter().all(|&m| !handled.owes(m))
+                })
+                .map(|(group_id, marks)| (group_id.clone(), marks.clone()))
+                .collect()
         };
-        if self.outbox.largest_mark.load(Ordering::SeqCst) == 0 || !over() {
+        if ready.is_empty() {
             return;
         }
         let forgotten = self.tx(|tx| {
-            if over() {
-                outbox::forget_taken(tx)?;
-                self.outbox.largest_mark.store(0, Ordering::SeqCst);
+            for (group_id, _) in &ready {
+                let marks = outbox::forget_group_taken(tx, group_id, self.handled(group_id))?;
+                let mut taken = lock(&self.outbox.taken);
+                if marks.is_empty() {
+                    taken.remove(group_id);
+                } else {
+                    taken.insert(group_id.clone(), marks);
+                }
             }
             Ok(())
         });
+        #[cfg(test)]
+        if let Some(then) = lock(&self.outbox.forgotten).take() {
+            then();
+        }
         if let Err(failure) = forgotten {
-            // Cleared, perhaps, in a transaction that then failed.
-            self.outbox.largest_mark.fetch_max(1, Ordering::SeqCst);
             tracing::warn!(reason = %failure.reason, "taken_messages_not_forgotten");
+            let mut taken = lock(&self.outbox.taken);
+            for (group_id, marks) in ready {
+                taken.entry(group_id).or_insert(marks);
+            }
         }
     }
 
@@ -291,7 +334,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) async fn outbox_worker(&self) {
         loop {
             let mut sched = NodeSched { node: self };
-            let host = Worker { node: self };
+            let host = Worker::new(self);
             if let Err(stop) = worker::step(&host, &mut sched).await {
                 tracing::warn!(error = ?stop_code(&stop), "outbox_step_failed");
                 return;
@@ -470,13 +513,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Sched for NodeSched<'_, T, M> {
 /// [`worker::step`]'s host on the node.
 struct Worker<'n, T: Transport + 'static, M: Timer + 'static> {
     node: &'n Node<T, M>,
+    /// The mark returned by `outbox_request` for this step's `app` row.
+    took: Mutex<Option<(String, Mark)>>,
 }
 
 fn ready<'a, R: Send + 'a>(value: R) -> BoxFuture<'a, R> {
     Box::pin(async move { value })
 }
 
-impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
+impl<'n, T: Transport + 'static, M: Timer + 'static> Worker<'n, T, M> {
+    fn new(node: &'n Node<T, M>) -> Self {
+        Self {
+            node,
+            took: Mutex::new(None),
+        }
+    }
+
     /// Whether one that the removal `intent` names, an identity or some of its
     /// instances, is in the group; `None` if that can't be told.
     fn named_member(&self, group_id: &str, intent: &Json) -> Option<bool> {
@@ -518,13 +570,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
             }
             _ => None,
         };
+        let msg_id = row.payload.get("msg_id").map(send::py_str);
+        let mark = lock(&self.took)
+            .clone()
+            .filter(|(id, _)| Some(id) == msg_id.as_ref())
+            .map(|(_, mark)| mark);
         let ended = |t: &InTx<'_, T, M>| {
             t.stored(|tx| match state {
                 outbox::REFUSED => outbox::set_refused(tx, row.seq, None),
                 _ => outbox::update(tx, row.seq, None, Some(state)),
             })?;
+            if row.kind == "app"
+                && let Some((group_id, id)) = row.group_id.as_deref().zip(msg_id.as_deref())
+            {
+                t.stored(|tx| outbox::forget_before_resume(tx, group_id, id))?;
+            }
             if state == "done" && row.kind == "app" {
-                t.stored(|tx| self.node.message_taken(tx, row))?;
+                t.stored(|tx| self.node.message_taken(tx, row, mark))?;
             }
             unsent.map_or(Ok(()), |(group_id, msg_id)| {
                 super::floor::unsent(t, group_id, msg_id)
@@ -726,6 +788,9 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
             let app = App::new(self.node);
             let group_id = group.group_id.clone();
             let ran = app.answer(send::run_app(&app, row, group).await);
+            if ran == Ok(Ran::Done) {
+                *lock(&self.took) = lock(&app.took).take();
+            }
             if ran == Err(Stop::Transient) {
                 // What kept it from being sealed may be a commit no row holds.
                 self.node.discard_unsent_commit(&group_id);
@@ -811,6 +876,7 @@ pub(super) struct App<'n, T: Transport + 'static, M: Timer + 'static> {
     node: &'n Node<T, M>,
     mailbox: String,
     seam: Mutex<Option<&'static str>>,
+    took: Mutex<Option<(String, Mark)>>,
 }
 
 impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
@@ -819,6 +885,7 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> App<'n, T, M> {
             node,
             mailbox: node.mailbox(),
             seam: Mutex::new(None),
+            took: Mutex::new(None),
         }
     }
 
@@ -1027,7 +1094,13 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
             if self.hit_any() {
                 return Err(Stop::Transient);
             }
-            self.node.outbox_request(&frame, msg_id).await
+            match self.node.outbox_request(&frame, msg_id).await? {
+                Ok(mark) => {
+                    *lock(&self.took) = mark.map(|mark| (msg_id.to_owned(), mark));
+                    Ok(Ok(()))
+                }
+                Err(refusal) => Ok(Err(refusal)),
+            }
         })
     }
 
@@ -1042,10 +1115,13 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         sealed: u64,
         late: bool,
     ) -> Result<Conflict, Stop> {
-        // It was never sent, so its hop is worked out as a new message's.
+        // If a resume came since it was queued, it was never sent and counts as
+        // from before the resume; otherwise it keeps at least its queued hop.
         let msg_id = payload.get("msg_id").map_or_else(String::new, send::py_str);
         self.node.outbox_stored(|tx| {
-            inbox::from_before(tx, group_id, &msg_id)?;
+            if outbox::queued_before_resume(tx, group_id, &msg_id)? {
+                inbox::from_before(tx, group_id, &msg_id)?;
+            }
             outbox::update(tx, seq, Some(payload), None)
         })?;
         let (at, leaving) =
@@ -1154,15 +1230,14 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     }
 
     /// One more than the largest hop it names as known now, and not below the
-    /// one it was queued with. That one counts no more once a resume was
-    /// handled since, or the relay refused the message, which was never sent
-    /// then: the last trigger's does, as for a new message. With this person's
-    /// own resume behind it in the lane it goes out before it, and keeps its
-    /// hop, as does the guard's pause, which tells of the old episode. A
-    /// person's message (or daemon control) has hop 0 and keeps it. A name card
-    /// does too, and isn't remembered.
+    /// one it was queued with. That one counts no more once a resume came since
+    /// it was queued: the last trigger's does, as for a new message. With this
+    /// person's own resume behind it in the lane it goes out before it, and
+    /// keeps its hop, as does the guard's pause, which tells of the old
+    /// episode. A beacon and a name card aren't agent turns, and a person's
+    /// message (or daemon control) has hop 0 and keeps it.
     fn hop_seal(&mut self, group_id: &str, inner: &mut Json, row: &OutboxRow) -> Result<(), Stop> {
-        if outbox::name_card(row) {
+        if outbox::guard_pause(row) || outbox::beacon(row) || outbox::name_card(row) {
             return Ok(());
         }
         let msg_id = &row
@@ -1171,10 +1246,9 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
             .map_or_else(String::new, send::py_str);
         let now = self.t.now_secs();
         let mut tx = self.t.lend();
-        let before = inbox::only_from_before(&**tx, group_id, &[msg_id]).map_err(retried)?;
-        if outbox::guard_pause(row)
-            || (before && outbox::resume_behind(&**tx, group_id, row.seq).map_err(retried)?)
-        {
+        let before = inbox::only_from_before(&**tx, group_id, &[msg_id]).map_err(retried)?
+            || outbox::queued_before_resume(&**tx, group_id, msg_id).map_err(retried)?;
+        if before && outbox::resume_behind(&**tx, group_id, row.seq).map_err(retried)? {
             return Ok(());
         }
         let map = Value::from(&*inner);
@@ -1400,7 +1474,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::node) async fn turn(node: &Memory) -> Result<(), Stop> {
-        worker::step(&Worker { node }, &mut NodeSched { node }).await
+        worker::step(&Worker::new(node), &mut NodeSched { node }).await
     }
 
     fn row(node: &Memory, msg_id: &str) -> Vec<SqlValue> {
@@ -1641,10 +1715,19 @@ pub(super) mod tests {
             &node,
             "UPDATE outbox SET payload = json_set(payload, '$.inner.hop', 4)",
         );
+        write(
+            &node,
+            &format!(
+                "INSERT INTO held (hold_id, group_id, direction, sender, instance, msg_id, \
+                 kind, size, created_at, expires_at, status) \
+                 VALUES ('h-1', '{group}', 'out', 'ac:v0:me', '00', 'held-1', \
+                 'a2a.message', 10, 0, 100, 'pending')"
+            ),
+        );
         let relay = async {
             next(&mut peer).await;
             node.stored(|tx| {
-                let on_the_way = outbox::on_the_way(tx, &group, node.handled())?;
+                let on_the_way = outbox::on_the_way(tx, &group, node.handled(&group))?;
                 crate::groups::reset_loop_guard(tx, &group, &on_the_way)
             })
             .unwrap();
@@ -1663,6 +1746,43 @@ pub(super) mod tests {
             hops,
             [4, 1].map(|hop| [0, 1].map(|_| SqlValue::Integer(hop)))
         );
+        node.stored(|tx| {
+            assert!(outbox::queued_before_resume(tx, &group, "held-1")?);
+            assert!(!outbox::queued_before_resume(tx, &group, &msg_id)?);
+            outbox::forget_before_resume(tx, &group, "unknown")?;
+            outbox::forget_before_resume(tx, &group, "held-1")?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Without a resume since the message was queued, a refusal never lowers
+    /// its hop below the queued count, even if a hop-0 message lowered the
+    /// last trigger meanwhile.
+    #[tokio::test]
+    async fn a_refused_message_without_a_resume_keeps_its_queued_hop() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        write(
+            &node,
+            "UPDATE outbox SET payload = json_set(payload, '$.inner.hop', 5)",
+        );
+        write(&node, "UPDATE hops SET hop = 5");
+        let relay = async {
+            next(&mut peer).await;
+            node.stored(|tx| store::kv::set(tx, &format!("trigger_hop/{group}"), "0"))
+                .unwrap();
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 0}),
+            );
+            next(&mut peer).await;
+            let after = hops_of(&node, &msg_id);
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            after
+        };
+        let ((), after) = tokio::join!(step(&node), relay);
+        assert_eq!(after, [SqlValue::Integer(5), SqlValue::Integer(5)]);
     }
 
     /// The relay's end: it has delivered `frames` before it takes `msg_id`.
@@ -1689,7 +1809,7 @@ pub(super) mod tests {
     }
 
     fn on_the_way(node: &Memory, group: &str) -> Vec<String> {
-        node.stored(|tx| outbox::on_the_way(tx, group, node.handled()))
+        node.stored(|tx| outbox::on_the_way(tx, group, node.handled(group)))
             .unwrap()
     }
 
@@ -1757,6 +1877,149 @@ pub(super) mod tests {
         assert_eq!(on_the_way(&node, &group), [""; 0]);
         let kept = "SELECT COUNT(*) FROM kv WHERE key LIKE 'on-the-way/%'";
         assert_eq!(query(&node, kept), [[SqlValue::Integer(0)]]);
+    }
+
+    /// A message's mark goes once the frames before its answer on the same
+    /// connection are handled, even when `drained` never arrives and another
+    /// group has unsettled frames.
+    #[tokio::test]
+    async fn a_mark_goes_on_its_connection_without_a_drain_or_another_groups_settled_frames() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let other = json!({"t": "deliver", "env": {"v": 0, "kind": "application",
+            "group_id": "other-group", "epoch": 0, "msg_id": "o-1",
+            "sender": "mb-peer", "ct": ""}});
+        let failed = crate::inbound::Failure {
+            kind: crate::inbound::Kind::WaitsUnbounded,
+            group_id: Some("other-group".into()),
+            reason: crate::inbound::STORE_FAILS.into(),
+        };
+        assert!(node.keep_for_later(&other, &failed));
+        let transient = crate::inbound::Failure {
+            kind: crate::inbound::Kind::Transient,
+            group_id: None,
+            reason: "other_transient".into(),
+        };
+        crate::inbound::Frames::gave_up_frame(&node, &other, &transient).await;
+        assert!(!node.link_drained());
+        let msg_id = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &msg_id, 2));
+        node.frame_done();
+        assert_eq!(on_the_way(&node, &group), [msg_id.as_str()]);
+        node.frame_done();
+        assert_eq!(on_the_way(&node, &group), [""; 0]);
+        write(
+            &node,
+            "CREATE TRIGGER block_kv BEFORE DELETE ON kv \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END",
+        );
+        node.forget_taken();
+        write(&node, "DROP TRIGGER block_kv");
+        node.forget_taken();
+        let kept = format!("SELECT COUNT(*) FROM kv WHERE key = 'on-the-way/{group}'");
+        assert_eq!(query(&node, &kept), [[SqlValue::Integer(0)]]);
+        for i in 0..=1024 {
+            node.unsettled_for(Some(&format!("spill-{i}")));
+        }
+        assert!(node.group_unsettled(&group));
+    }
+
+    /// A message whose row ends just after the transaction that forgot the
+    /// marks: its own mark is known, and goes once its frames are handled.
+    #[tokio::test]
+    async fn a_mark_noted_as_others_are_forgotten_is_forgotten_later() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        drain_handled(&node).await;
+        let first = queue(&node, &group);
+        tokio::join!(step(&node), taken_after(&node, &mut peer, &first, 1));
+        node.frame_done();
+        let second = queue(&node, &group);
+        let row = node.stored(|tx| outbox::in_state(tx, "queued")).unwrap();
+        let mark = Mark {
+            connection: 1,
+            frames: node.frames_counted().1 + 1,
+        };
+        let node = Arc::new(node);
+        let ends = Arc::clone(&node);
+        *lock(&node.outbox.forgotten) = Some(Box::new(move || {
+            ends.stored(|tx| {
+                outbox::update(tx, row[0].seq, None, Some("done"))?;
+                ends.message_taken(tx, &row[0], Some(mark))
+            })
+            .unwrap();
+        }));
+        node.forget_taken();
+        assert_eq!(on_the_way(&node, &group), [second]);
+        node.frame_done();
+        node.forget_taken();
+        let kept = "SELECT COUNT(*) FROM kv WHERE key LIKE 'on-the-way/%'";
+        assert_eq!(query(&node, kept), [[SqlValue::Integer(0)]]);
+        assert!(lock(&node.outbox.taken).is_empty());
+    }
+
+    /// Another caller of `outbox_request` answering while `Worker::end` waits
+    /// on the store lock cannot overwrite the message's mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_outbox_request_cannot_overwrite_a_messages_mark() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        drain_handled(&node).await;
+        let msg_id = queue(&node, &group);
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let databases = node.databases().unwrap();
+        let relay = async {
+            next(&mut peer).await;
+            let (queued, _) = node.frames_counted();
+            for _ in 0..2 {
+                say(&peer, &json!({"t": "deliver", "env": {}}));
+            }
+            while node.frames_counted().0 < queued + 2 {
+                tokio::task::yield_now().await;
+            }
+            let blocker = std::thread::spawn(move || {
+                databases
+                    .store()
+                    .transaction(|tx| {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO kv (key, value) VALUES ('_lock', '1')",
+                            &[],
+                        )?;
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            locked_rx.await.unwrap();
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            let other = async {
+                let mark = node
+                    .outbox_request(
+                        &json_object! {"t": "send", "msg_id": "other-req"},
+                        "other-req",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(mark.is_some());
+            };
+            let answer_other = async {
+                let frame = next(&mut peer).await;
+                assert_eq!(frame["msg_id"], "other-req");
+                say(&peer, &json!({"t": "accepted", "msg_id": "other-req"}));
+            };
+            tokio::join!(other, answer_other);
+            let _ = release_tx.send(());
+            blocker.join().unwrap();
+        };
+        let node_for_step = Arc::clone(&node);
+        let worker = tokio::spawn(async move { step(&node_for_step).await });
+        relay.await;
+        worker.await.unwrap();
+        assert_eq!(on_the_way(&node, &group), [msg_id.as_str()]);
     }
 
     /// SPEC §3.1: a message queued while the group's cadence Update is due
@@ -2398,7 +2661,7 @@ pub(super) mod tests {
             .store()
             .transaction(|tx| store::outbox::enqueue(tx, "commit", Some(&group), &payload, 0))
             .unwrap();
-        let worker = Worker { node: &node };
+        let worker = Worker::new(&node);
         let row = node
             .outbox_stored(|tx| store::outbox::get(tx, seq))
             .unwrap()
@@ -2416,7 +2679,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_app_host_reads_the_nodes_clock_and_a_due_row_ends_the_idle() {
         let (_dir, node, _, _peer) = connected().await;
-        let worker = Worker { node: &node };
+        let worker = Worker::new(&node);
         assert_eq!(App::new(&node).now(), node.now_secs());
         worker.idle(Some(0.0)).await;
         node.stop().await;
@@ -2472,7 +2735,7 @@ pub(super) mod tests {
         assert!(!queue.holds(&row, &group));
         NodeSched { node: &node }.pause();
         assert!(lock(&node.outbox.sched).state().throttled_until > 0.0);
-        let worker = Worker { node: &node };
+        let worker = Worker::new(&node);
         assert_eq!(worker.fail_unreadable().unwrap(), None);
         worker.sas_send_failed(&Json::Null, "x");
         // A grant the register holds nothing pending for: nothing taken back.
@@ -3145,7 +3408,7 @@ pub(super) mod tests {
             state: "queued".into(),
         };
         assert!(queue.holds(&row, &group));
-        assert!(Worker { node: &node }.fail_unreadable().is_err());
+        assert!(Worker::new(&node).fail_unreadable().is_err());
     }
 
     /// A group whose freshness can't be judged (a rule without its
@@ -3308,7 +3571,7 @@ pub(super) mod tests {
         };
         let seq = app.enqueue("commit", &group, &payload, 0).unwrap();
         let row = app.outbox_row(seq).unwrap().unwrap();
-        let worker = Worker { node: &node };
+        let worker = Worker::new(&node);
         assert_eq!(worker.end_row(&row, "failed", "x", None).await, Ok(()));
         assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "failed");
         assert_eq!(
@@ -3333,7 +3596,7 @@ pub(super) mod tests {
             &node,
             "UPDATE groups SET hidden = 'not a flag', tier = 'not a flag'",
         );
-        let worker = Worker { node: &node };
+        let worker = Worker::new(&node);
         assert_eq!(worker.end_row(&row, "failed", "x", None).await, Ok(()));
         assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "failed");
         let told = query(
@@ -3806,7 +4069,7 @@ pub(super) mod tests {
                 );
             };
             let mut sched = NodeSched { node: &node };
-            let host = Worker { node: &node };
+            let host = Worker::new(&node);
             let (stopped, ()) = tokio::join!(worker::step(&host, &mut sched), refusal);
             assert!(stopped.is_err());
             write(&node, "DROP TRIGGER cut");
@@ -3861,7 +4124,7 @@ pub(super) mod tests {
             frame
         };
         let mut sched = NodeSched { node: &node };
-        let host = Worker { node: &node };
+        let host = Worker::new(&node);
         let (stopped, sent) = tokio::join!(worker::step(&host, &mut sched), refusal);
         assert!(stopped.is_err(), "the worker ends, to be started again");
         assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));

@@ -546,7 +546,7 @@ pub fn sealed_hop(
 }
 
 /// The message, if known, is [`FROM_BEFORE`]. So is this instance's own that
-/// the relay refused: it was never sent.
+/// the relay refused after a resume came since it was queued.
 ///
 /// # Errors
 ///
@@ -564,7 +564,7 @@ pub fn from_before(tx: &mut dyn Tx, group_id: &str, msg_id: &str) -> Result<(), 
 pub const FROM_BEFORE: i64 = -1;
 
 /// Mark every message known in the group as [`FROM_BEFORE`], but not those
-/// in `but`.
+/// in `but`, and remember which unsent messages were queued before this resume.
 ///
 /// # Errors
 ///
@@ -574,6 +574,7 @@ pub fn mark_from_before(
     group_id: &str,
     but: &[String],
 ) -> Result<(), StorageError> {
+    super::outbox::mark_before_resume(tx, group_id)?;
     tx.execute(
         "UPDATE hops SET hop = ? WHERE group_id = ? AND hop != ? \
          AND msg_id NOT IN (SELECT value FROM json_each(?))",

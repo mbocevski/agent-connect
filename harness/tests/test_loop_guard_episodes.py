@@ -4,6 +4,7 @@ the limit again, whoever was offline and whatever arrives late."""
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -769,3 +770,108 @@ async def test_names_that_waited_for_the_resume_are_no_turns(cluster: Cluster, t
     past = await a.post(trio.gid, text="one too many", to=[b.me], reply_to=[sent[-1]])
     await trio.heard(past, b)
     await trio.paused_everywhere()
+
+
+@pytest.mark.parametrize("between", ["remark", "hop_zero"])
+async def test_a_refused_message_without_a_resume_keeps_its_queued_count(
+    trio: Group, malicious_relay: Proxy, between: str
+) -> None:
+    """Without a resume, a message sealed past the limit whose epoch moved on
+    (with a racing commit refused and a person's remark or hop-0 messages in
+    between) still goes out past the limit and pauses the group."""
+    a, b, c = trio.nodes
+    for n in trio.nodes:
+        await n.set_safety(trio.gid, {"sender_per_minute": 30})
+    for member in (b, c):
+        assert await a.set_role(trio.gid, member.me, "admin") == "committing"
+        await converged(trio.nodes, trio.gid)
+    q0 = await trio.heard(await b.post(trio.gid, scope="human", text="q0"), a, c)
+    await trio.talk(a, b, LIMIT)
+    held: list[Frame] = []
+    state = {"holds": True}
+
+    def hold(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if state["holds"] and frame.get("t") == "send" and env.get("kind") == "application":
+            held.append(frame)
+            return []
+        if state["holds"]:
+            return [frame]
+        out = [*held, frame]
+        held.clear()
+        return out
+
+    malicious_relay(a).client_filters.append(hold)
+    past = await a.post(trio.gid, text="past", to=[b.me], reply_to=[q0])
+    await a.wait(lambda: bool(held))
+    epoch = a.epoch(trio.gid)
+    assert await b.change_policy(trio.gid, {"floor": "mention"}) == "committing"
+    assert (
+        await c.change_policy(trio.gid, {"floor": "moderated", "floor_moderator": a.me})
+        == "committing"
+    )
+    for n in trio.nodes:
+        await n.wait(lambda n=n: n.epoch(trio.gid) >= epoch + 2)
+    if between == "remark":
+        await trio.heard(await b.post(trio.gid, scope="human", text="remark", to=[a.me]), a, c)
+    else:
+        await trio.say(c, 0)
+    state["holds"] = False
+    await trio.heard(await b.post(trio.gid, scope="human", text="flush"), a, c)
+    await trio.heard(past, b, c)
+    assert hop(b, past) == LIMIT + 1
+    assert not triggered(b, past)
+    await trio.paused_everywhere()
+
+
+async def test_a_missing_drain_does_not_keep_sent_messages_past_a_resume(
+    group: GroupFixture, malicious_relay: Proxy, partition: Cut
+) -> None:
+    """When the relay never sends `drained`, a sent message's mark still goes
+    once the frames ahead of its answer on that connection are handled."""
+    nodes, gid = await group(3, invite="multi")
+    await nodes[0].change_policy(gid, {"max_agent_turns": LIMIT})
+    await converged(nodes, gid)
+    trio = Group(nodes, gid)
+    a, b, c = trio.nodes
+    for n in trio.nodes:
+        await n.set_safety(trio.gid, {"sender_per_minute": 30})
+    await trio.heard(await b.post(trio.gid, scope="human", text="init"), a, c)
+    back: list[Frame] = []
+
+    def withhold(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "drained":
+            back.append(frame)
+            return []
+        return [frame]
+
+    first = await trio.heard(await a.post(trio.gid, text="t0", to=[b.me]), b, c)
+    malicious_relay(b).server_filters.append(withhold)
+    await partition(b)
+    b.proxy.heal()
+    with contextlib.suppress(TimeoutError):
+        await b.wait(lambda: b.link_connected, within=0.1)
+    b.advance_alone(6)
+    await b.wait(lambda: len(back) >= 1 and b.link_connected)
+    await partition(b)
+    second = await b.post(trio.gid, text="t1", to=[a.me], reply_to=[first])
+    b.proxy.heal()
+    with contextlib.suppress(TimeoutError):
+        await b.wait(lambda: b.link_connected, within=0.1)
+    b.advance_alone(12)
+    await b.wait(lambda: len(back) >= 2 and b.link_connected)
+    with pytest.raises(TimeoutError):
+        await a.adapter.wait_for(lambda: has(a, second), 0.2)
+    b.advance_alone(31)
+    await trio.heard(second, a, c)
+    third = await trio.heard(await a.post(trio.gid, text="t2", to=[b.me], reply_to=[second]), b, c)
+    fourth = await trio.heard(await b.post(trio.gid, text="t3", to=[a.me], reply_to=[third]), a, c)
+    await a.post(trio.gid, scope="human", kind="control.resume", body={})
+    await trio.heard(await a.post(trio.gid, scope="human", text="go"), b, c)
+    reply = await b.post(trio.gid, text="fresh", to=[a.me], reply_to=[fourth])
+    await trio.heard(reply, a, c)
+    (got,) = [d for d in a.adapter.deliveries if d.msg_id == reply]
+    assert got.hop == 1
+    assert triggered(a, reply)
+    await trio.heard(await a.post(trio.gid, scope="human", text="end"), b, c)
+    assert trio.paused() == [None, None, None]

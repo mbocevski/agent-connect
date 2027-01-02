@@ -1057,7 +1057,8 @@ fn refused_messages_are_asked_about_again() {
             },
         };
         let expected = told.map(|n| marker(&frames[n]["env"], "application"));
-        assert_eq!(state.lost_by(&place, is_safe), expected, "{what}");
+        let asked = state.may_lose(&place);
+        assert_eq!(first_lost(asked, is_safe), expected, "{what}");
     }
 }
 
@@ -1536,4 +1537,33 @@ fn a_commit_that_cant_be_undone_once_it_is_merged_is_done_again() {
             "consume.before_commit",
         ],
     );
+}
+
+/// Whether the message that a Welcome passes is safe is asked without the
+/// outage's lock: the store answers that, and what ends a sent message holds
+/// the store while it reads the outage's state.
+#[test]
+fn a_welcome_asks_the_store_without_the_outages_lock() {
+    let outage = Outage::default();
+    let (failing, failed) = message_of("g", "failing");
+    let now = Moment::of(SystemTime::UNIX_EPOCH);
+    for _ in 0..MAX_TRANSIENT_RETRIES {
+        outage.begin(Some(&failing), Some(1), None);
+        outage.keep((Some("g"), &failing), &failed, 1, now, 1);
+    }
+    let line = Line {
+        group: "g".into(),
+        known: true,
+    };
+    outage.begin(Some("w"), Some(1), Some(line));
+    outage.state().in_hand.follows = Some(failing);
+    let asked = std::cell::Cell::new(0);
+    let waits = outage.welcome_waits(("g", "w"), 1, |_| {
+        asked.set(asked.get() + 1);
+        assert!(outage.state.try_lock().is_ok(), "the lock is free");
+        false
+    });
+    assert_eq!((waits, asked.get()), (false, 1));
+    let told = marker(&failed["env"], "application");
+    assert_eq!(outage.state().passed["g"], Some(told));
 }

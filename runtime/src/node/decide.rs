@@ -601,7 +601,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
     fn dropped_hop(&self, msg_id: &str, inner: &Map<String, Value>) -> Option<u64> {
         let zero = Value::from(0);
         let claimed = inner.get("hop").unwrap_or(&zero);
-        if inner.get("origin").and_then(Value::as_str) == Some("human") || !valid_hop(claimed) {
+        if inner.get("origin").and_then(Value::as_str) == Some("human")
+            || inner.get("kind").and_then(Value::as_str) == Some(crate::freshness::BEACON)
+            || !valid_hop(claimed)
+        {
             return None;
         }
         self.t
@@ -802,8 +805,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
 
     fn reset_loop_guard(&self) -> Result<(), Failure> {
         self.t.stored(|tx| {
-            let on_the_way =
-                crate::store::outbox::on_the_way(tx, self.group_id_(), self.t.node.handled())?;
+            let on_the_way = crate::store::outbox::on_the_way(
+                tx,
+                self.group_id_(),
+                self.t.node.handled(self.group_id_()),
+            )?;
             crate::groups::reset_loop_guard(tx, self.group_id_(), &on_the_way)
         })?;
         self.t.node.wake_groups();
@@ -2476,6 +2482,68 @@ mod tests {
                 &["m-sealed", "m-waits", "m-pause"]
             )),
             [4, -1, -1]
+        );
+    }
+
+    /// SPEC §10.3: a beacon neither counts toward the loop guard nor records a
+    /// hop, whether its epoch matches, disagrees, fails schema validation, is
+    /// dropped by policy, or is queued by this node's freshness timer.
+    #[tokio::test]
+    async fn beacons_never_count_toward_the_loop_guard_whatever_their_epoch() {
+        let (_dir, node, group) = crate::node::test_support::node_caught_up();
+        let before_hops = query(&node, "SELECT * FROM hops");
+        let beacon = |body: Value| {
+            let mut inner = inner_of(crate::freshness::BEACON, &body);
+            inner["hop"] = json!(99);
+            inner
+        };
+        for (i, body) in [
+            json!({"epoch": 0, "at": 0}),
+            json!({"epoch": 2, "at": 0}),
+            json!({"epoch": "bad", "at": 0}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            receive(
+                &node,
+                &group,
+                &format!("b-{i}"),
+                &event_of(&beacon(body), false),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        overrides(&node, &group, &json!({"sender_per_minute": 1}));
+        receive(
+            &node,
+            &group,
+            "b-rate",
+            &event_of(&beacon(json!({"epoch": 0, "at": 0})), false),
+            true,
+        )
+        .await
+        .unwrap();
+        node.transact(None, |t| {
+            t.stored(|tx| store::kv::set(tx, &format!("trigger_hop/{group}"), "20"))?;
+            let host = crate::node::fresh::FreshTx::new(t);
+            let _ = crate::freshness::TimerHost::send_internal(
+                &host,
+                &group,
+                crate::freshness::BEACON,
+                &crate::freshness::unsealed_beacon(),
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(query(&node, "SELECT * FROM hops"), before_hops);
+        assert!(!store(&node, |tx| inbox::reached(tx, &group, 2)));
+        assert_eq!(store(&node, |tx| crate::groups::paused(tx, &group)), None);
+        assert_eq!(
+            query(&node, "SELECT * FROM events WHERE type = 'loop_guard'"),
+            Vec::<Vec<SqlValue>>::new()
         );
     }
 

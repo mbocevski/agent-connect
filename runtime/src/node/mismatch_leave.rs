@@ -873,7 +873,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             () = self.timer.sleep_until(until) => return Ok(Answer::NotNow),
         };
         Ok(match answer {
-            Ok(Ok(())) => {
+            Ok(Ok(_)) => {
                 self.mismatch_leaves.forget(group_id);
                 Answer::Accepted
             }

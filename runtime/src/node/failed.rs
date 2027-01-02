@@ -508,7 +508,9 @@ pub(super) fn guard_failed<T: Transport + 'static, M: Timer + 'static>(
     identity: &str,
     inner: &serde_json::Map<String, Value>,
 ) {
-    if crate::limits::inner_problem(inner).is_some() {
+    if inner.get("kind").and_then(Value::as_str) == Some(crate::freshness::BEACON)
+        || crate::limits::inner_problem(inner).is_some()
+    {
         return;
     }
     let tripped = t.step(|| {
