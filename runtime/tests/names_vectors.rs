@@ -5,8 +5,9 @@
 mod replay;
 
 use agentconnect_runtime::names::{
-    FINGERPRINT_HEX_DIGITS, IDENTITY_BODY_CHARS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, clean,
-    identity_short_id, looks_like_id, member_label, sender_state_for, short_id_from_fingerprint,
+    FINGERPRINT_HEX_DIGITS, IDENTITY_BODY_CHARS, MAX_NAME_CHARS, SHORT_ID_HEX_DIGITS, Said, clean,
+    identity_short_id, looks_like_id, member_label, sender_state, short_id_from_fingerprint,
+    state_text,
 };
 use serde_json::json;
 
@@ -29,14 +30,13 @@ fn names_are_cleaned_as_recorded() {
 fn member_labels_and_notices_match_shared_vectors() {
     replay::check(
         LABELS_FILE,
-        &["short_id", "label", "label_no_state", "notice"],
+        &["short_id", "state", "label", "label_no_state", "notice"],
         |case| {
             let identity = case["identity"].as_str().unwrap();
             let fp = case["fingerprint"].as_str().unwrap();
             let short = short_id_from_fingerprint(fp).unwrap();
             assert_eq!(identity_short_id(identity).as_deref(), Some(short.as_str()));
             let name = case["display_name"].as_str();
-            let state = case["state"].as_str();
             let verified = case["verified"].as_bool().unwrap();
             let new_since = case["new_since_verified"].as_bool();
             let scope = case["scope"].as_str().unwrap();
@@ -44,21 +44,29 @@ fn member_labels_and_notices_match_shared_vectors() {
             let anchor = case["anchor"].as_str();
             let name_when_verified = case["name_when_verified"].as_str();
             let verified_name_recorded = case["verified_name_recorded"].as_bool().unwrap_or(true);
-            let computed = sender_state_for(
-                verified,
-                new_since,
-                trust,
-                anchor,
-                name,
-                name_when_verified,
-                verified_name_recorded,
-            );
+            let computed = sender_state(verified, new_since, trust, anchor);
+            let state = match case["state"].as_str() {
+                Some("you") => "you",
+                _ => computed,
+            };
+            let said = |state, devices| {
+                let said = Said {
+                    name,
+                    when_verified: name_when_verified,
+                    recorded: verified_name_recorded,
+                    devices,
+                };
+                state_text(state, &said)
+            };
+            let count = |n: usize| usize::try_from(case["devices"][n].as_u64().unwrap()).unwrap();
+            let devices = case.get("devices").map(|_| (count(0), count(1)));
             json!({
                 "short_id": short,
-                "label": member_label(name, &short, state),
+                "state": state,
+                "label": member_label(name, &short, Some(&said(state, devices))),
                 "label_no_state": member_label(name, &short, None),
                 "notice": agentconnect_runtime::payloads::notice(
-                    name, &short, &computed, scope
+                    name, &short, &said(computed, None), scope
                 ),
             })
         },

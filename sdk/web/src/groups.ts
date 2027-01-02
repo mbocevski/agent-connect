@@ -50,9 +50,11 @@ function info(said: Body<"GET /v0/groups/{gid}">): GroupInfo {
       self: one.self,
       verified: one.verified,
       verifiedNameRecorded: one.verified_name_recorded !== false,
+      devices: { verified: one.instances.filter((device) => device.verified).length, all: one.instances.length },
       untrusted: {
         name: one.display_name,
         nameWhenVerified: one.name_when_verified ?? null,
+        lastKnownName: one.last_known_name ?? null,
         previousName: one.previous_display_name ?? null,
       },
     })),

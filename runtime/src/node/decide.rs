@@ -1125,7 +1125,11 @@ mod tests {
         crate::node::test_support::let_in(&node, &group, &other, true);
         assert_eq!(sent("m-1").await, (no.clone(), yes), "the other one is");
         assert!(store(&node, |tx| admissions::confirm(
-            tx, &group, PEER, "00", 9
+            tx,
+            &group,
+            PEER,
+            ("00", 9),
+            None
         )));
         assert_eq!(sent("m-2").await, (json!(true), no));
     }
@@ -2029,7 +2033,9 @@ mod tests {
         // stays under its rule, as it was.
         let connection = || query(&node, "SELECT * FROM auto_connections");
         let before = connection();
-        store(&node, |tx| admissions::confirm(tx, &group, PEER, "00", 9));
+        store(&node, |tx| {
+            admissions::confirm(tx, &group, PEER, ("00", 9), None)
+        });
         assert_eq!(connection(), before);
         let state = decided(&node, &group, |d| {
             (d.trust_state(), d.verified(&peer_instance()))
@@ -3288,7 +3294,9 @@ mod tests {
             ),
         );
         crate::node::test_support::let_in(&node, &group, &peer_inst, true);
-        store(&node, |tx| admissions::confirm(tx, &group, &peer, "00", 0));
+        store(&node, |tx| {
+            admissions::confirm(tx, &group, &peer, ("00", 0), Some("Peer"))
+        });
         write(
             &node,
             &format!(
@@ -3325,7 +3333,7 @@ mod tests {
             shaped["notice"]
                 .as_str()
                 .unwrap()
-                .contains("verified (as \"Peer\")")
+                .contains("(verified as \"Peer\", renamed since;")
         );
 
         // Group view, held item, approvals and trust connections all carry `name_when_verified`.
@@ -3354,7 +3362,7 @@ mod tests {
             .unwrap();
         assert_eq!(m_view["name_when_verified"], "Peer");
         assert_eq!(m_view["previous_display_name"], "Peer");
-        assert_eq!(m_view["state"], "verified (as \"Peer\")");
+        assert_eq!(m_view["state"], "verified");
 
         overrides(&node, &group, &json!({"require_approval": "inbound"}));
         receive(&node, &group, "m-held-1", &from_peer(message()), true)
@@ -3393,7 +3401,9 @@ mod tests {
             ),
         );
         crate::node::test_support::let_in(&node, &group, &peer_inst, true);
-        store(&node, |tx| admissions::confirm(tx, &group, &peer, "00", 0));
+        store(&node, |tx| {
+            admissions::confirm(tx, &group, &peer, ("00", 0), Some("Vera"))
+        });
         write(
             &node,
             &format!(
@@ -3430,7 +3440,7 @@ mod tests {
             old_shaped["notice"]
                 .as_str()
                 .unwrap()
-                .contains("verified (no name recorded)")
+                .contains("(verified; its name then isn't known;")
         );
         let apps_old = Value::from(&node.approvals_list(&human_caller).unwrap());
         assert_eq!(apps_old["messages"][0]["verified_name_recorded"], false);

@@ -1,7 +1,7 @@
-"""Showing that a member's name changed: ``verified (as "...")`` across the
-local API, CLI, ``groups show``, events, MCP and SDK, ``member_renamed`` once
-per member and hour, namesakes told apart, and old verifications without a
-stored name."""
+"""Showing that a member's name changed: ``verified as "...", renamed since``
+across the local API, CLI, events, MCP and SDK, with the name that the human was
+shown when they compared codes; ``member_renamed`` once per member and hour;
+namesakes told apart; and verifications from before names were recorded."""
 
 from __future__ import annotations
 
@@ -15,8 +15,10 @@ if TYPE_CHECKING:
     from agentconnect.mcp.session import Session
 
 import pytest
+import typer
 
 import agentconnect_core as ac
+from agentconnect import cli as cli_module
 from agentconnect.adapter import GroupView, identity_short_id
 from agentconnect.keystore import FileKeystore
 from agentconnect.mcp.tools import _groups as mcp_groups
@@ -26,6 +28,7 @@ from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import (
     Cluster,
     Node,
+    compare,
     converged,
     core_of,
     instance_of,
@@ -153,7 +156,7 @@ async def _check_delivery_surfaces(
     assert expected_state in mcp_msg["notice"]
     mcp_grp = await mcp_groups(cast("Session", _McpSession(ann)), {"group": gid})
     (mcp_bob,) = (m for m in mcp_grp["members"] if m["identity"] == bob.me)
-    assert mcp_bob["state"] == expected_state
+    assert mcp_bob["state"] == "verified"
     assert mcp_bob["name_when_verified"] == "Priya's reviewer"
 
     sdk_msg = parse_payload(wh_payload)
@@ -185,9 +188,9 @@ async def test_verified_member_rename_is_shown_everywhere_until_reverified(
     assert (await _member(ann, gid, bob.me))["state"] == "verified"
     assert "name_when_verified" not in await _member(ann, gid, bob.me)
 
-    # Actual rename: shown as `verified (as "Priya's reviewer")` everywhere.
+    # Actual rename: the name of the comparison is shown everywhere.
     await _send_names(cluster, bob, ann, gid, "Marko's deploy bot")
-    expected_state = 'verified (as "Priya\'s reviewer")'
+    expected_state = 'verified as "Priya\'s reviewer", renamed since'
     expected_label = f'"Marko\'s deploy bot" [{short}] ({expected_state})'
 
     for scope in ("agent", "human"):
@@ -196,21 +199,25 @@ async def test_verified_member_rename_is_shown_everywhere_until_reverified(
         assert m["verified"] is True
         assert m["name_when_verified"] == "Priya's reviewer"
         assert m["previous_display_name"] == "Priya's reviewer"
-        assert m["state"] == expected_state
+        assert m["state"] == "verified"
 
     for extra in ((), ("--human",)):
         assert expected_label in await cli("groups", "show", gid, *extra)
     shown_json = json.loads(await cli("groups", "show", gid, "--json"))
     (m_json,) = (m for m in shown_json["members"] if m["identity"] == bob.me)
-    assert (m_json["state"], m_json["name_when_verified"]) == (expected_state, "Priya's reviewer")
+    assert (m_json["state"], m_json["name_when_verified"]) == ("verified", "Priya's reviewer")
 
     agent_events = await _events(ann, gid, scope="agent")
     assert [e["type"] for e in agent_events if e["type"] == "member_renamed"] == []
     (ev,) = await _renames(ann, gid)
     assert (ev["data"]["identity"], ev["data"]["short_id"]) == (bob.me, short)
     assert (ev["data"]["from"], ev["data"]["to"]) == ("Priya's reviewer", "Marko's deploy bot")
-    assert ev["data"]["state"] == expected_state
-    assert f'"Priya\'s reviewer" changed its name to {expected_label}.' in await cli("events")
+    assert ev["data"]["state"] == "verified"
+    told = (
+        f'"Priya\'s reviewer" is now called "Marko\'s deploy bot" [{short}]. '
+        'You compared codes under "Priya\'s reviewer".'
+    )
+    assert told in " ".join((await cli("events")).split())
 
     await _check_delivery_surfaces(ann, bob, gid, expected_state, expected_label)
 
@@ -257,13 +264,13 @@ async def test_namesakes_and_rename_to_another_name_stay_distinct(
     shown = await cli("groups", "show", gid)
     assert f'"Priya\'s reviewer" [{short_b}] (verified)' in shown
     assert f'"Priya\'s reviewer" [{short_c}] (not verified)' in shown
-    assert '    was          "Helper"\n' in shown
+    assert '    name before  "Helper"\n' in shown
 
-    # Verified Bob renames to Carol's original name: Bob keeps `(as "Priya's reviewer")`.
+    # Verified Bob renames to Carol's original name: Bob keeps the name of the comparison.
     await _send_names(cluster, bob, ann, gid, "Helper")
     await _send_names(cluster, carol, ann, gid, "\u0420riya's reviewer")
     shown2 = await cli("groups", "show", gid)
-    assert f'"Helper" [{short_b}] (verified (as "Priya\'s reviewer"))' in shown2
+    assert f'"Helper" [{short_b}] (verified as "Priya\'s reviewer", renamed since)' in shown2
     assert f'"\u0420riya\'s reviewer" [{short_c}] (not verified)' in shown2
 
 
@@ -302,15 +309,13 @@ async def test_thirty_renames_in_a_minute_emit_one_event_and_count_rest_next_hou
     assert second["from"] == "Name 1"
     assert second["to"] == "Name 30"
     assert second["changes"] == 29
-    assert "(29 changes in the last hour)" in await cli("events")
+    told = " ".join((await cli("events")).split())
+    assert '"Name 1" changed its name 29 times and is now called "Name 30" [' in told
 
 
-async def test_removed_and_back_clears_verified_as_and_old_store_makes_no_wrong_claim(
-    cluster: Cluster, sockdir: Path
-) -> None:
+async def test_removed_and_back_clears_the_names(cluster: Cluster, sockdir: Path) -> None:
     ann = await cluster.node("ann", data_dir=sockdir / "ann", display_name="Ann", serve_api=True)
     bob = await cluster.node("bob", data_dir=sockdir / "bob", display_name="Priya")
-    cli = _cli_runner(ann, sockdir)
     gid = await ann.create_group("Ops", "Lifecycle")
     await ann.idle()
     await cluster.invite(ann, bob, gid)
@@ -347,6 +352,22 @@ async def test_removed_and_back_clears_verified_as_and_old_store_makes_no_wrong_
     assert "name_when_verified" not in m_back
     assert "previous_display_name" not in m_back
 
+
+async def _pair(cluster: Cluster, sockdir: Path) -> tuple[Node, Node, str]:
+    ann = await cluster.node("ann", data_dir=sockdir / "ann", display_name="Ann", serve_api=True)
+    bob = await cluster.node("bob", data_dir=sockdir / "bob", display_name="Priya")
+    gid = await ann.create_group("Ops", "Review")
+    await ann.idle()
+    await cluster.invite(ann, bob, gid)
+    await names_sent(cluster, gid)
+    return ann, bob, gid
+
+
+async def test_an_old_verification_has_a_last_known_name_and_none_that_is_verified(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    ann, bob, gid = await _pair(cluster, sockdir)
+    cli = _cli_runner(ann, sockdir)
     # Simulate an old store: verified before names were recorded (delete `name/{gid}/{bob.me}`).
     await verify(ann, bob, gid)
     await ann.stop()
@@ -358,15 +379,20 @@ async def test_removed_and_back_clears_verified_as_and_old_store_makes_no_wrong_
     assert m_old["verified"] is True
     assert m_old["verified_name_recorded"] is False
     assert "name_when_verified" not in m_old
-    assert m_old["state"] == "verified (no name recorded)"
-    assert f'"Fresh" [{short}] (verified (no name recorded))' in await cli("groups", "show", gid)
+    assert m_old["state"] == "verified"
+    shown = await cli("groups", "show", gid)
+    assert f'"Priya" [{short}] (verified; its name then isn\'t known)' in shown
 
-    # Renaming in that state still makes no false `as "Fresh"` claim.
-    await _send_names(cluster, bob, ann, gid, "Renamed")
+    # Renamed since, twice: the first name known stays, and never as verified.
+    await _send_names(cluster, bob, ann, gid, "Once", "Renamed")
     m_old_renamed = await _member(ann, gid, bob.me)
     assert "name_when_verified" not in m_old_renamed
     assert m_old_renamed["verified_name_recorded"] is False
-    assert m_old_renamed["state"] == "verified (no name recorded)"
+    assert m_old_renamed["state"] == "verified"
+    assert m_old_renamed["last_known_name"] == "Priya"
+    assert m_old_renamed["previous_display_name"] == "Once"
+    shown = await cli("groups", "show", gid)
+    assert '    last known   "Priya"\n    name before  "Once"\n' in shown
 
     # Re-verifying records the current name and clears the warning.
     await verify(ann, bob, gid)
@@ -374,3 +400,89 @@ async def test_removed_and_back_clears_verified_as_and_old_store_makes_no_wrong_
     assert m_reverified["state"] == "verified"
     assert "verified_name_recorded" not in m_reverified
     assert "name_when_verified" not in m_reverified
+    assert "last_known_name" not in m_reverified
+
+
+async def _only_priya_counts(ann: Node, bob: Node, gid: str) -> None:
+    member = await _member(ann, gid, bob.me)
+    assert (member["display_name"], member["state"]) == ("Marko", "verified")
+    assert member["name_when_verified"] == "Priya"
+    assert "verified_name_recorded" not in member
+
+
+async def test_a_rename_between_the_code_and_the_yes_through_the_api(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """The name that was shown is the one that counts, and the run and the
+    answer say that there is another by now."""
+    ann, bob, gid = await _pair(cluster, sockdir)
+    run, _ = await compare(ann, bob, gid)
+    assert (run["state"], run["peer_name"]) == ("done", "Priya")
+    assert "renamed_to" not in run
+    await _send_names(cluster, bob, ann, gid, "Marko")
+    now = ann.sas_run(gid, run["run"])
+    assert (now["peer_name"], now["renamed_to"]) == ("Priya", "Marko")
+    path = f"/v0/groups/{gid}/members/{bob.me}/verify"
+    # A client can't choose the name.
+    done = await ann.api("POST", path, {"run": run["run"], "peer_name": "Marko"}, scope="human")
+    assert done == {"verified": True, "renamed_to": "Marko"}
+    await _only_priya_counts(ann, bob, gid)
+    # Compared again, with the new name shown: that one counts from now on.
+    await verify(ann, bob, gid)
+    assert "name_when_verified" not in await _member(ann, gid, bob.me)
+
+
+async def test_a_rename_before_the_code_doesnt_change_the_name_shown(
+    cluster: Cluster, sockdir: Path
+) -> None:
+    """One side started, and the other changes its name before it starts too."""
+    ann, bob, gid = await _pair(cluster, sockdir)
+    run = (await ann.sas_start(gid, bob.me))["run"]
+    await _send_names(cluster, bob, ann, gid, "Marko")
+    await bob.sas_start(gid, ann.me)
+    await ann.wait(lambda: ann.sas_run(gid, run)["state"] in {"done", "aborted"})
+    shown = ann.sas_run(gid, run)
+    assert (shown["state"], shown["peer_name"], shown["renamed_to"]) == ("done", "Priya", "Marko")
+    await ann.mark_verified(gid, bob.me, run)
+    await _only_priya_counts(ann, bob, gid)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before the yes", "with the yes"])
+async def test_a_rename_between_the_code_and_the_yes_through_the_cli(
+    cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    """The person hears of it before they say yes, or right after it if it came
+    when the daemon had been asked for the last time."""
+    ann, bob, gid = await _pair(cluster, sockdir)
+    # The other side starts it.
+    await bob.sas_start(gid, ann.me)
+    loop, asked = asyncio.get_running_loop(), []
+    real_ask, real_confirm = cli_module._ask_renamed, typer.confirm
+
+    def rename() -> None:
+        sent = _send_names(cluster, bob, ann, gid, "Marko")
+        asyncio.run_coroutine_threadsafe(sent, loop).result(60)
+
+    def confirm(text: str, **_: Any) -> bool:
+        asked.append(text)
+        if not late and len(asked) == 1:
+            rename()
+        return True
+
+    def ask_renamed(*args: Any) -> str | None:
+        told = real_ask(*args)
+        if late:
+            rename()
+        return told
+
+    monkeypatch.setattr(cli_module, "_ask_renamed", ask_renamed)
+    monkeypatch.setattr(typer, "confirm", confirm)
+    out = " ".join((await _cli_runner(ann, sockdir)("verify", gid, bob.me)).split())
+    monkeypatch.setattr(typer, "confirm", real_confirm)
+    assert 'Comparing short codes with "Priya" [' in out
+    assert all('"Priya"' in text for text in asked[:1])
+    before = '"Priya" changed its name since you started to compare: it is now called "Marko".'
+    after = '"Priya" changed its name while you answered: it is now called "Marko".'
+    assert (before in out, after in out) == (not late, late), out
+    assert asked[2:] == ([] if late else ["Mark it as verified?"])
+    await _only_priya_counts(ann, bob, gid)

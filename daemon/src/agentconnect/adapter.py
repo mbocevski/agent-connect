@@ -152,26 +152,16 @@ def shown_name(raw: str | None) -> str | None:
     return None if cleaned is None else without_double_quotes(cleaned)
 
 
-def sender_state(  # noqa: PLR0913
+def sender_state(
     verified: bool,
     new_since_verified: bool | None = None,
     trust: str = "unverified",
     anchor: str | None = None,
-    *,
-    display_name: str | None = None,
-    name_when_verified: str | None = None,
-    verified_name_recorded: bool = True,
 ) -> str:
-    """The sender's verification state from its sending instance, any rename
-    since verification, and for a member that a standing rule connected
-    (``trust`` is ``auto``), the rule's anchor."""
+    """The sender's verification state from its sending instance and, for a
+    member that a standing rule connected (``trust`` is ``auto``), the rule's
+    anchor: always one of a few fixed texts."""
     if verified:
-        current = shown_name(display_name)
-        was = shown_name(name_when_verified)
-        if was is not None and current != was:
-            return f'verified (as "{was}")'
-        if not verified_name_recorded and current is not None:
-            return "verified (no name recorded)"
         return "verified"
     if new_since_verified is True:
         return "new device, not verified"
@@ -188,6 +178,29 @@ def safe_handle(raw: str) -> str:
         :MAX_NOTICE_NAME
     ]
     return cleaned or "?"
+
+
+def state_text(
+    state: str,
+    display_name: str | None,
+    name_when_verified: str | None = None,
+    verified_name_recorded: bool = True,
+    devices: tuple[int, int] | None = None,
+) -> str:
+    """The fixed ``state`` as a label or notice says it, with what became of the
+    name under which the codes were compared. ``devices``: how many of a
+    member's are verified, and how many it has."""
+    now, was = shown_name(display_name), shown_name(name_when_verified)
+    verified = "verified"
+    if was is not None and now != was:
+        verified = f'verified as "{was}", renamed since'
+    elif not verified_name_recorded and now is not None:
+        verified = "verified; its name then isn't known"
+    if state == "verified":
+        return verified
+    if devices is not None and devices[0] > 0:
+        return f"{state}; {devices[0]} of {devices[1]} devices {verified}"
+    return state
 
 
 def member_label(
@@ -230,14 +243,11 @@ def notice(  # noqa: PLR0913 - what the sentence says of the sender
 ) -> str:
     """The SPEC 10.1 notice for text-oriented consumers: quoted name (or
     ``no name``), short id, verified state and quoted scope."""
-    state = sender_state(
-        verified,
-        new_since_verified,
-        trust,
-        anchor,
-        display_name=name,
-        name_when_verified=name_when_verified,
-        verified_name_recorded=verified_name_recorded,
+    state = state_text(
+        sender_state(verified, new_since_verified, trust, anchor),
+        name,
+        name_when_verified,
+        verified_name_recorded,
     )
     state_and_scope = f"{state}; scope: {_quoted(scope, MAX_NOTICE_SCOPE)}"
     return (
@@ -336,7 +346,7 @@ class Sender:
     short_id: str = ""
     #: Name when verified, while ``verified`` is true and the shown name differs.
     name_when_verified: str | None = None
-    #: ``False`` when ``verified`` with a shown name and no name was recorded at verification.
+    #: ``False`` if ``verified``, and what it was called then isn't known.
     verified_name_recorded: bool = True
 
     def __post_init__(self) -> None:
@@ -348,14 +358,11 @@ class Sender:
         return member_label(
             self.display_name,
             self.short_id or safe_handle(self.identity),
-            sender_state(
-                self.verified,
-                self.new_since_verified,
-                self.trust,
-                self.anchor,
-                display_name=self.display_name,
-                name_when_verified=self.name_when_verified,
-                verified_name_recorded=self.verified_name_recorded,
+            state_text(
+                sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+                self.display_name,
+                self.name_when_verified,
+                self.verified_name_recorded,
             ),
         )
 

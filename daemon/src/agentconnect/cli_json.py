@@ -75,6 +75,7 @@ GROUP_VIEW: dict[str, Any] = {
             "state": "str",
             "name_when_verified?": "str",
             "verified_name_recorded?": "bool",
+            "last_known_name?": "str",
             "previous_display_name?": "str",
             "self": "bool",
             "instances": [

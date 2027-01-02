@@ -139,16 +139,7 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await expect(page.locator("#mine")).to_have_text(theirs["labels"]["peer"])
         await expect(page.locator("#theirs")).to_have_text(theirs["labels"]["self"])
         await expect(page.locator("#emoji li")).to_have_count(7)
-        await page.click("#same")
-        # Shown when the page hears that the comparison is over: that must not
-        # take the place of what the answer said.
-        await expect(page.locator("#again")).to_be_visible(timeout=SOON)
-        named = re.compile(r'"native" \[[0-9a-f-]+\] \(verified\)')
-        await expect(people).to_contain_text(named, timeout=SOON)
-        await expect(page.locator("#step")).to_contain_text("Confirmed.")
-        await expect(people).not_to_contain_text("not verified")
-
-        # Verified member changes its name: notice, member list and messages show `(as "native")`.
+        # The member changes its name while the person compares.
         await native.stop()
         core = core_of(native)
         raw_shop = base64.urlsafe_b64decode(shop + "=" * (-len(shop) % 4))
@@ -168,13 +159,25 @@ async def test_a_person_walks_through_the_example(  # noqa: PLR0915 (one walk)
         await send_as(cluster, native, shop, ct, kind="application", epoch=epoch)
         del core
         await native.start()
-        await expect(page.locator("#notices")).to_contain_text(
-            "A member that you confirmed changed its name", timeout=SOON
+        # The page says so before the yes, which counts for the name that it showed.
+        await expect(page.locator("#renamed")).to_contain_text(
+            'It is now "impostor" [', timeout=SOON
         )
-        await expect(people).to_contain_text('(verified (as "native"))', timeout=SOON)
+        await expect(page.locator("#renamed")).to_contain_text('counts for "native" [')
+        await expect(page.locator("#with")).to_contain_text('"native" [')
+        await page.click("#same")
+        # Shown when the page hears that the comparison is over: that must not
+        # take the place of what the answer said.
+        await expect(page.locator("#again")).to_be_visible(timeout=SOON)
+        await expect(people).to_contain_text('(verified as "native", renamed since)', timeout=SOON)
+        await expect(page.locator("#step")).to_contain_text("Confirmed.")
+        await expect(people).not_to_contain_text("not verified")
+        await expect(page.locator("#notices")).to_contain_text(
+            "A member changed its name.", timeout=SOON
+        )
         await native.post(shop, text="under new name")
         await expect(said.last).to_contain_text(
-            '(verified (as "native")): under new name', timeout=SOON
+            '(verified as "native", renamed since): under new name', timeout=SOON
         )
 
         # The codes differ: the member leaves, and the page says so once it's done.

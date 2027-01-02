@@ -18,11 +18,12 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 40] = [
+pub const GROUP_KEYS: [&str; 41] = [
     "close_pending",
     "card_held",
     "card_full",
     "name",
+    "renames",
     "name_due",
     "name_told",
     "name_sent_at",

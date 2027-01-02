@@ -1,12 +1,10 @@
-- Show a verified member that changed its name as `verified (as "…")` (and a
-  named member from an older verification without a stored name as
-  `verified (no name recorded)`) across the SPEC §10.1 notice, the CLI
-  (`groups show`, `verify`, `events`, `approvals`, `trust connections`,
-  `trust revoke` and `send`), the local API (`members[].state`,
-  `name_when_verified`, `verified_name_recorded` and `previous_display_name`,
-  plus `sender` in deliveries and held items), MCP, the Python SDK (`Sender`)
-  and `@agentconnect/web` (`GroupMember`, `MessageSender`, `Message` and
-  `memberLabel`), until `agentconnect verify` confirms the member again; and
-  emit human-only `member_renamed` (`identity`, `short_id`, `from`, `to`,
-  `state`, `changes`) at most once per member and hour, counting further
-  changes in that hour for the next.
+- Show what a verified member was called when you compared codes, if it has
+  changed its name since: `(verified as "…", renamed since)`, or
+  `(verified; its name then isn't known)` after a verification from before names
+  were recorded, in the notice before a message, the CLI, MCP, the Python SDK and
+  `@agentconnect/web`. The name is the one you were shown: a rename between the code and your
+  answer is told, and doesn't count. `groups show` has the name before, and the
+  API has `state`, `name_when_verified`, `verified_name_recorded`,
+  `last_known_name`, `previous_display_name` and `renamed_to`. A human-only
+  `member_renamed` event tells of renames, at most once per member and hour and at
+  most 10 an hour in a group for members without a verified device.

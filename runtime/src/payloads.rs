@@ -203,14 +203,14 @@ pub fn message_payload(view: &Json, delivery: &Json) -> Json {
     if !verified_name_recorded {
         sender_fields.push(("verified_name_recorded".into(), Json::Bool(false)));
     }
-    let state = crate::names::sender_state_for(
-        verified,
-        new_since,
-        &text(sender, "trust"),
-        anchor,
-        display_name,
-        name_when_verified,
-        verified_name_recorded,
+    let state = crate::names::state_text(
+        crate::names::sender_state(verified, new_since, &text(sender, "trust"), anchor),
+        &crate::names::Said {
+            name: display_name,
+            when_verified: name_when_verified,
+            recorded: verified_name_recorded,
+            devices: None,
+        },
     );
     let mut out = vec![
         ("event".into(), Json::String(event_name(&kind).to_owned())),

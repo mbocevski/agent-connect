@@ -515,7 +515,8 @@ async fn an_introduction_by_an_unconfirmed_instance_decides_nothing() {
     // The same introduction, once codes were compared with that instance.
     w.node
         .tx(|tx| {
-            crate::store::admissions::confirm(tx, &w.group, &introducer, &instance, 9).map(drop)
+            crate::store::admissions::confirm(tx, &w.group, &introducer, (&instance, 9), None)
+                .map(drop)
         })
         .unwrap();
     let dave = w.knocker("dave");

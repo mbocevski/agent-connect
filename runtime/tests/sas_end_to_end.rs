@@ -335,6 +335,7 @@ impl Host for RealHost<'_> {
         _identity: &str,
         _instance: &str,
         _epoch: u64,
+        _name: Option<&str>,
     ) -> Result<bool, Error> {
         Ok(true)
     }

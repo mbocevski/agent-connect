@@ -517,13 +517,7 @@ def _member_view(m: dict[str, Any]) -> dict[str, Any]:
             "you"
             if m["self"]
             else sender_state(
-                bool(m["verified"]),
-                None,
-                str(trust),
-                anchor if isinstance(anchor, str) else None,
-                display_name=raw_name if isinstance(raw_name, str) else None,
-                name_when_verified=raw_was if isinstance(raw_was, str) else None,
-                verified_name_recorded=recorded,
+                bool(m["verified"]), None, str(trust), anchor if isinstance(anchor, str) else None
             )
         )
     out: dict[str, Any] = {
@@ -544,8 +538,9 @@ def _member_view(m: dict[str, Any]) -> dict[str, Any]:
         out["name_when_verified"] = raw_was
     if not recorded:
         out["verified_name_recorded"] = False
-    if isinstance(m.get("previous_display_name"), str):
-        out["previous_display_name"] = m["previous_display_name"]
+    for known in ("last_known_name", "previous_display_name"):
+        if isinstance(m.get(known), str):
+            out[known] = m[known]
     out["self"] = m["self"]
     out["instances"] = [
         {

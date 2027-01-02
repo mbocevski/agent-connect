@@ -182,10 +182,23 @@ export function cleanName(raw: string | null | undefined): string | null {
   return cut;
 }
 
-/** Optional verification-time name details for `memberLabel` when `state` is `"verified"`. */
+/** What became of the name under which the codes were compared. */
 export interface MemberLabelOptions {
   readonly nameWhenVerified?: string | null | undefined;
   readonly verifiedNameRecorded?: boolean | undefined;
+  /** For a member, not for a sender: with these, one that isn't verified because
+   * some of its devices aren't is shown with what holds for the others. */
+  readonly devices?: { readonly verified: number; readonly all: number } | undefined;
+}
+
+// The same words as the daemon's and the runtime's (`testdata/runtime-member-labels.json`).
+function stateText(state: string, now: string | null, { nameWhenVerified, verifiedNameRecorded, devices }: MemberLabelOptions): string {
+  const was = cleanName(nameWhenVerified)?.replace(DOUBLE_QUOTES, "'") ?? null;
+  let verified = "verified";
+  if (was !== null && now !== was) verified = `verified as "${was}", renamed since`;
+  else if (verifiedNameRecorded === false && now !== null) verified = "verified; its name then isn't known";
+  if (state === "verified") return verified;
+  return devices && devices.verified > 0 ? `${state}; ${devices.verified} of ${devices.all} devices ${verified}` : state;
 }
 
 /** How to show a member: `"name" [shortId] (state)`, or `[shortId] (no name; state)`.
@@ -199,16 +212,7 @@ export function memberLabel(
   const id = shortId || "?";
   const cleaned = cleanName(displayName);
   const shown = cleaned === null ? null : cleaned.replace(DOUBLE_QUOTES, "'");
-  let effective = state ?? null;
-  if (effective === "verified" && options !== undefined) {
-    const wasCleaned = cleanName(options.nameWhenVerified);
-    const was = wasCleaned === null ? null : wasCleaned.replace(DOUBLE_QUOTES, "'");
-    if (was !== null && shown !== was) {
-      effective = `verified (as "${was}")`;
-    } else if (options.verifiedNameRecorded === false && shown !== null) {
-      effective = "verified (no name recorded)";
-    }
-  }
+  const effective = state && options ? stateText(state, shown, options) : state;
   if (shown !== null) {
     return effective ? `"${shown}" [${id}] (${effective})` : `"${shown}" [${id}]`;
   }

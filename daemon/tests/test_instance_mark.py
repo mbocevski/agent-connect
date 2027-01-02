@@ -85,9 +85,14 @@ def test_a_mark_that_isnt_there_is_unknown(sent: dict[str, Any]) -> None:
 def test_short_id_label_and_notice_match_shared_vectors(case: dict[str, Any]) -> None:
     assert adapter.short_id_from_fingerprint(case["fingerprint"]) == case["short_id"]
     assert adapter.identity_short_id(case["identity"]) == case["short_id"]
-    assert (
-        adapter.member_label(case["display_name"], case["short_id"], case["state"]) == case["label"]
+    said = adapter.state_text(
+        case["state"],
+        case["display_name"],
+        case.get("name_when_verified"),
+        case.get("verified_name_recorded", True),
+        tuple(case["devices"]) if "devices" in case else None,
     )
+    assert adapter.member_label(case["display_name"], case["short_id"], said) == case["label"]
     assert adapter.member_label(case["display_name"], case["short_id"]) == case["label_no_state"]
 
     payload = _payload(
@@ -140,7 +145,8 @@ def test_short_id_label_and_notice_match_shared_vectors(case: dict[str, Any]) ->
     assert isinstance(sdk_msg, Message)
     assert sdk_msg.sender.short_id == case["short_id"]
     assert sdk_msg.notice_text == case["notice"]
-    if not case["name"].startswith("self_"):
+    # A message is from one device, so its label says nothing of the others.
+    if not case["name"].startswith("self_") and "devices" not in case:
         assert sdk_msg.sender.label == case["label"]
         assert delivery.sender.label == case["label"]
 

@@ -521,17 +521,13 @@ test("shortId, cleanName, looksLikeId and memberLabel match shared vectors", () 
   }
   for (const c of testdata("runtime-member-labels.json").cases) {
     assert.equal(shortIdFromFingerprint(c.fingerprint), c.short_id, c.name);
-    assert.equal(memberLabel(c.display_name, c.short_id, c.state), c.label, c.name);
+    const [verified, all] = c.devices ?? [];
+    const options = {
+      nameWhenVerified: c.name_when_verified,
+      verifiedNameRecorded: c.verified_name_recorded,
+      devices: c.devices && { verified, all },
+    };
+    assert.equal(memberLabel(c.display_name, c.short_id, c.state, options), c.label, c.name);
     assert.equal(memberLabel(c.display_name, c.short_id), c.label_no_state, c.name);
-    if (c.verified && !c.name.startsWith("self_")) {
-      assert.equal(
-        memberLabel(c.display_name, c.short_id, "verified", {
-          nameWhenVerified: c.name_when_verified,
-          verifiedNameRecorded: c.verified_name_recorded,
-        }),
-        c.label,
-        c.name,
-      );
-    }
   }
 });

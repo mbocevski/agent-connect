@@ -1820,7 +1820,7 @@ async fn framed_deliveries_include_renamed_and_unrecorded_verified_fields() {
     crate::node::test_support::let_in(&node, &group, &sender, true);
     node.tx(|tx| {
         crate::store::membership::set_display_name(tx, &group, PEER, "Priya")?;
-        crate::store::admissions::confirm(tx, &group, PEER, "00", 0)?;
+        crate::store::admissions::confirm(tx, &group, PEER, ("00", 0), Some("Priya"))?;
         crate::store::cards::received(tx, &group, &sender, "nc-1", "Marko", false)
     })
     .unwrap();

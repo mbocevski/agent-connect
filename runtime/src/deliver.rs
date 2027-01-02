@@ -100,7 +100,7 @@ pub struct Member {
     pub display_name: Option<String>,
     /// The name when verified, while `verified` and the shown name differs.
     pub name_when_verified: Option<String>,
-    /// `false` when `verified` with a shown name and no name was recorded at verification.
+    /// `false` if `verified`, and what it was called then isn't known.
     pub verified_name_recorded: bool,
 }
 

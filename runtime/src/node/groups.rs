@@ -1256,7 +1256,7 @@ mod tests {
         });
         assert_eq!(told(), std::slice::from_ref(&removal));
         // One that came back, whoever answered it.
-        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 4))
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", ("0b", 4), None))
             .unwrap();
         commit(5, "0b", json!([leaf("0b")]), json!([leaf("0b")]));
         let returned = json!({
@@ -1265,7 +1265,7 @@ mod tests {
         assert_eq!(told(), [removal, returned]);
         // A notice that can't be recorded fails the commit's step, which is
         // done again: the human isn't left without it.
-        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 5))
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", ("0b", 5), None))
             .unwrap();
         let summary = Json::from(&json!({
             "epoch": 6, "committer": leaf("0b"), "added": [leaf("0b")], "removed": [leaf("0b")],

@@ -12,13 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from agentconnect.adapter import (
-    identity_short_id,
-    member_label,
-    sender_state,
-    short_id_from_fingerprint,
-    shown_name,
-)
+from agentconnect.adapter import identity_short_id, short_id_from_fingerprint, shown_name
 from agentconnect.cli_support import clean, when
 from agentconnect.return_notices import RETURN, way_back
 
@@ -172,36 +166,38 @@ def _unverified(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
 
 
 def _renamed(data: Mapping[str, Any]) -> list[str]:
-    raw_from, raw_to = data.get("from"), data.get("to")
-    old_shown = shown_name(raw_from) if isinstance(raw_from, str) else None
-    old_text = f'"{old_shown}"' if old_shown is not None else "no name"
-    to_name = raw_to if isinstance(raw_to, str) else None
-    raw_short = data.get("short_id")
-    short = (
-        short_id_from_fingerprint(raw_short)
-        if isinstance(raw_short, str) and short_id_from_fingerprint(raw_short)
-        else identity_short_id(str(data.get("identity") or ""))
-    ) or clean(data.get("identity") or "?")
-    state = data.get("state")
-    if not isinstance(state, str):
-        raw_was = data.get("name_when_verified")
-        state = sender_state(
-            bool(data.get("verified")),
-            None,
-            "verified" if data.get("verified") else "unverified",
-            None,
-            display_name=to_name,
-            name_when_verified=raw_was if isinstance(raw_was, str) else None,
-            verified_name_recorded=data.get("verified_name_recorded") is not False,
-        )
-    now_label = member_label(to_name, short, clean(state))
-    changes = data.get("changes")
-    more = (
-        f" ({changes} changes in the last hour)"
-        if isinstance(changes, int) and not isinstance(changes, bool) and changes > 1
-        else ""
+    def quoted(field: str) -> str | None:
+        raw = data.get(field)
+        shown = shown_name(raw) if isinstance(raw, str) else None
+        return None if shown is None else f'"{shown}"'
+
+    before, now, compared = quoted("from"), quoted("to"), quoted("name_when_verified")
+    identity = str(data.get("identity") or "")
+    short = short_id_from_fingerprint(str(data.get("short_id") or "")) or identity_short_id(
+        identity
     )
-    return [f"{old_text} changed its name to {now_label}{more}."]
+    who = f"[{short or clean(identity or '?')}]"
+    changes = data.get("changes")
+    several = isinstance(changes, int) and not isinstance(changes, bool) and changes > 1
+    said = before or "A member without a name"
+    if several:
+        said += f" changed its name {changes} times and"
+    if now is None:
+        said += f" has no name {'again' if several and before is None else 'any more'} {who}."
+    elif several and now == before:
+        said += f" is {now} again {who}."
+    else:
+        said += f" is now called {now} {who}."
+    if compared is not None:
+        said += f" You compared codes under {compared}."
+    elif data.get("verified") is True:
+        known = data.get("verified_name_recorded") is not False
+        said += (
+            " You compared codes under that name."
+            if known
+            else " You compared codes with it, but its name then isn't known."
+        )
+    return [said]
 
 
 def _by_device(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:

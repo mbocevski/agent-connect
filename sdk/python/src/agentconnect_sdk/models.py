@@ -26,6 +26,7 @@ from agentconnect.adapter import (
     notice,
     safe_handle,
     sender_state,
+    state_text,
 )
 from agentconnect_core import part_kind
 from agentconnect_sdk.errors import PayloadError
@@ -85,7 +86,7 @@ class Sender:
     short_id: str = ""
     #: Name when verified, while ``verified`` is true and the shown name differs.
     name_when_verified: str | None = None
-    #: ``False`` when ``verified`` with a shown name and no name was recorded at verification.
+    #: ``False`` if ``verified``, and what it was called then isn't known.
     verified_name_recorded: bool = True
 
     def __post_init__(self) -> None:
@@ -97,14 +98,11 @@ class Sender:
         return member_label(
             self.display_name,
             self.short_id or safe_handle(self.identity),
-            sender_state(
-                self.verified,
-                self.new_since_verified,
-                self.trust,
-                self.anchor,
-                display_name=self.display_name,
-                name_when_verified=self.name_when_verified,
-                verified_name_recorded=self.verified_name_recorded,
+            state_text(
+                sender_state(self.verified, self.new_since_verified, self.trust, self.anchor),
+                self.display_name,
+                self.name_when_verified,
+                self.verified_name_recorded,
             ),
         )
 

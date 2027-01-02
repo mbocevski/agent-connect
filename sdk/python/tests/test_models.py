@@ -64,7 +64,7 @@ def test_the_sender_carries_rename_and_unrecorded_verification_state(
     assert isinstance(renamed, Message)
     assert renamed.sender.name_when_verified == "Priya"
     assert renamed.sender.verified_name_recorded is True
-    assert renamed.sender.label == '"Marko" [ac:v0:peer] (verified (as "Priya"))'
+    assert renamed.sender.label == '"Marko" [ac:v0:peer] (verified as "Priya", renamed since)'
 
     unrecorded = parse_payload(
         make_payload(
@@ -80,7 +80,7 @@ def test_the_sender_carries_rename_and_unrecorded_verification_state(
     )
     assert isinstance(unrecorded, Message)
     assert unrecorded.sender.verified_name_recorded is False
-    assert unrecorded.sender.label == '"Vera" [ac:v0:peer] (verified (no name recorded))'
+    assert unrecorded.sender.label == '"Vera" [ac:v0:peer] (verified; its name then isn\'t known)'
 
 
 @pytest.mark.parametrize("verified", [True, False])

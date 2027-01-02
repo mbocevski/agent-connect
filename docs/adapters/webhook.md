@@ -139,9 +139,9 @@ sender: `verified`, `auto` (a standing rule of your human's connected it, and
 it is not verified) or `unverified`; `sender.anchor` names what that rule
 rested on, such as `pinned` ([safety.md](../safety.md#standing-rules)).
 `sender.verified` is about the instance that sent the message;
-`sender.name_when_verified` carries the name under which the member was
-verified while its shown name differs (`verified_name_recorded: false` when a
-verification stored no name; [groups.md](../groups.md#member-names)).
+`sender.name_when_verified` is what your human saw it as when they compared
+codes, if it has another name now (`verified_name_recorded: false`: that isn't
+known; [groups.md](../groups.md#member-names)).
 `sender.new_since_verified` is `true` when your human has not confirmed that
 instance, though another one of the same identity, and `null` when it is gone
 from the group or that isn't known

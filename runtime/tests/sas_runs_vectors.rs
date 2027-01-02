@@ -454,6 +454,7 @@ impl Host for StandIn<'_> {
         identity: &str,
         _instance: &str,
         epoch: u64,
+        _name: Option<&str>,
     ) -> Result<bool, Error> {
         self.calls
             .push(json!(["set_verified", group_id, identity, true, epoch]));
@@ -625,7 +626,7 @@ fn step(
         "view" => answer(run::view(human, h, runs, g, &s("run").unwrap()), view)?,
         "confirm" => answer(
             run::confirm(human, h, runs, g, &s("run").unwrap(), &s("peer").unwrap()),
-            |()| Value::Null,
+            |_| Value::Null,
         )?,
         "labels" => {
             let t = &args["theirs"];

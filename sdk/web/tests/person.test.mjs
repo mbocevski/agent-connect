@@ -198,6 +198,8 @@ const refused = (promise, code) =>
     assert.ok(!`${e.message} ${e.stack} ${JSON.stringify(e)}`.includes("EVIL"));
     return true;
   });
+// All but what says of itself that a peer wrote it.
+const ours = ({ untrusted: _, ...rest }) => JSON.stringify(rest);
 async function compared() {
   click();
   return person.compare(G, PEER);
@@ -376,7 +378,8 @@ test("a comparison tells what the person has to know at each step", async () => 
   assert.equal(now.code.digits, "1234-5678-9012");
   assert.deepEqual([now.code.mine, now.code.theirs], ["aaaaaaaa", "bbbbbbbb"]);
   assert.deepEqual([now.code.emoji.length, now.code.emoji[0], now.code.emoji[6].name], [7, { picture: "🐶", name: "Dog" }, EMOJI[63][1]]);
-  assert.ok(!JSON.stringify(now).includes("EVIL"));
+  assert.deepEqual(now.untrusted, { name: EVIL, renamedTo: null });
+  assert.ok(!ours(now).includes("EVIL"));
   assert.ok(Object.isFrozen(now));
 });
 
@@ -427,7 +430,7 @@ test("the end of a comparison says why, and names who ended it by identity", asy
     assert.match(now.help, help);
     assert.equal(now.offerDifferent, offer, JSON.stringify(run));
     assert.equal(now.endedBy, run.committer ?? null);
-    assert.ok(!JSON.stringify(now).includes("EVIL"));
+    assert.ok(!ours(now).includes("EVIL"));
   }
 });
 
@@ -448,7 +451,7 @@ test("whose changes ended the comparisons before is told in every state, by iden
     const now = await compared();
     assert.equal(now.state, state);
     assert.deepEqual(now.stoppedBy, committers, state);
-    assert.ok(!JSON.stringify(now).includes("EVIL"));
+    assert.ok(!ours(now).includes("EVIL"));
   }
   for (const run of [RUN, DONE, { ...RUN, ...stopped, committers: [] }]) {
     human.compare = ok(run);
@@ -501,7 +504,8 @@ test("same confirms this very run and says which devices are left", async () => 
   await opened();
   const comparison = await compared();
   click();
-  assert.deepEqual(await comparison.same(), { remaining: ["b2b2b2b200000000"] });
+  const same = { renamed: false, untrusted: { name: EVIL, renamedTo: null } };
+  assert.deepEqual(await comparison.same(), { remaining: ["b2b2b2b200000000"], ...same });
   assert.deepEqual(worker.humans.at(-1), ["same", G, PEER, "r1"]);
   // Over then, without a word of being late.
   human.comparison = ok({ ...DONE, answerable: false });
@@ -515,7 +519,32 @@ test("what is confirmed stays said so if the other devices can't be read", async
   const comparison = await compared();
   agent.group = no(500, "internal");
   click();
-  assert.deepEqual(await comparison.same(), { remaining: null });
+  assert.equal((await comparison.same()).remaining, null);
+});
+
+test("a name that changes before the answer is told, and the answer counts for the one shown", async () => {
+  await opened();
+  const comparison = await compared();
+  assert.deepEqual([comparison.renamed, comparison.untrusted], [false, { name: EVIL, renamedTo: null }]);
+  // While the person compares: a state of its own, which the click has to follow.
+  human.comparison = ok({ ...DONE, renamed_to: "Marko" });
+  const next = comparison.next();
+  await after(1000);
+  const now = await next;
+  assert.deepEqual([now.state, now.renamed, now.untrusted], ["code", true, { name: EVIL, renamedTo: "Marko" }]);
+  // Too late to tell before: with the answer. It can have no name any more.
+  for (const to of ["Mallory", null]) {
+    human.same = ok({ verified: true, renamed_to: to });
+    click();
+    const { renamed, untrusted } = await comparison.same();
+    assert.deepEqual([renamed, untrusted], [true, { name: EVIL, renamedTo: to }]);
+  }
+  // Nor is it forgotten when the worker ends.
+  const last = now.next();
+  await restarted();
+  human.comparison = no(404, "not_found");
+  await after(1000);
+  assert.deepEqual([(await last).state, (await last).renamed, (await last).untrusted], ["over", true, now.untrusted]);
 });
 
 test("same that comes too late means: compare again", async () => {

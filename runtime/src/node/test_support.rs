@@ -343,7 +343,14 @@ pub(in crate::node) fn let_in<
             if confirmed {
                 known.confirm(instance);
             }
-            crate::store::admissions::save(tx, group, &known)
+            crate::store::admissions::save(tx, group, &known)?;
+            let named = crate::store::members::of(tx, group)?
+                .into_iter()
+                .find(|m| confirmed && m.identity == instance.identity);
+            named.map_or(Ok(()), |m| {
+                let name = m.display_name.as_deref();
+                crate::store::names::record_verified(tx, group, &m.identity, name)
+            })
         })
         .unwrap();
 }

@@ -146,47 +146,39 @@ pub fn shown_name(raw: &str) -> Option<String> {
     clean(raw).map(|c| without_double_quotes(&c))
 }
 
-/// The state of a verified sender or member: `"verified"` while its shown name
-/// matches `name_when_verified`, `"verified (as \"…\")"` while it differs, and
-/// `"verified (no name recorded)"` when a name is shown for a verification
-/// that recorded none.
-#[must_use]
-pub fn verified_state(
-    display_name: Option<&str>,
-    name_when_verified: Option<&str>,
-    verified_name_recorded: bool,
-) -> String {
-    let current = display_name.and_then(shown_name);
-    if let Some(was) = name_when_verified.and_then(shown_name)
-        && current.as_deref() != Some(was.as_str())
-    {
-        return format!("verified (as \"{was}\")");
-    }
-    if !verified_name_recorded && current.is_some() {
-        return "verified (no name recorded)".into();
-    }
-    "verified".into()
+/// What a label or notice says beside the fixed word of a member's or sender's
+/// state.
+#[derive(Clone, Copy)]
+pub struct Said<'a> {
+    /// What it calls itself now.
+    pub name: Option<&'a str>,
+    /// The name it had when it was verified, if that is another one.
+    pub when_verified: Option<&'a str>,
+    /// Whether that name is known.
+    pub recorded: bool,
+    /// For a member: how many of its devices are verified, and how many it has.
+    pub devices: Option<(usize, usize)>,
 }
 
-/// The sender's verification state in the SPEC §10.1 notice and labels, from
-/// the sending instance (`verified`, `new_since_verified`), any rename since
-/// verification (`name_when_verified`, `verified_name_recorded`), and for a
-/// member that a standing rule connected (`trust` is `auto`), the rule's
-/// anchor.
+/// [`sender_state`]'s word as a label or notice says it: `verified as "…",
+/// renamed since` after a rename, `verified; its name then isn't known` if the
+/// verification recorded none. Of a member that isn't verified as some of its
+/// devices aren't, it adds how many are.
 #[must_use]
-pub fn sender_state_for(
-    verified: bool,
-    new_since_verified: Option<bool>,
-    trust: &str,
-    anchor: Option<&str>,
-    display_name: Option<&str>,
-    name_when_verified: Option<&str>,
-    verified_name_recorded: bool,
-) -> String {
-    if verified {
-        verified_state(display_name, name_when_verified, verified_name_recorded)
-    } else {
-        sender_state(false, new_since_verified, trust, anchor).to_owned()
+pub fn state_text(state: &str, said: &Said<'_>) -> String {
+    let now = said.name.and_then(shown_name);
+    let was = said.when_verified.and_then(shown_name);
+    let verified = match was {
+        Some(was) if now.as_ref() != Some(&was) => {
+            format!("verified as \"{was}\", renamed since")
+        }
+        _ if !said.recorded && now.is_some() => "verified; its name then isn't known".into(),
+        _ => "verified".to_owned(),
+    };
+    match said.devices {
+        _ if state == "verified" => verified,
+        Some((some, all)) if some > 0 => format!("{state}; {some} of {all} devices {verified}"),
+        _ => state.to_owned(),
     }
 }
 

@@ -612,6 +612,7 @@ Response:
     "state": str,
     "name_when_verified"?: str,
     "verified_name_recorded"?: bool,
+    "last_known_name"?: str,
     "previous_display_name"?: str,
     "instances": [{
       "instance_id": str,
@@ -1252,6 +1253,7 @@ Response:
   "stopped": bool,
   "answerable": bool,
   "expires_at": int,
+  "renamed_to"?: str | null,
   "peer_instance"?: str,
   "sas"?: {
     "decimal": str,
@@ -1270,7 +1272,7 @@ Response:
 
 ### `GET /v0/groups/{gid}/sas/runs/{run}`
 
-A SAS run: `state` (`starting`, `waiting`, `exchanging`, `done`, `aborted`), the code and both instance labels once `done`, `unpaired` (and `unpaired_text`) when the run is still unpaired after 60 s, the abort `reason`, whether it was a `warning` (and the `committer` whose commit ended it), `next` when the daemon restarted the run in a new epoch, and `stopped` after two warnings with the member, with `committers`: the identities of the members whose commits ended those comparisons. `answerable` is whether `same` can still be recorded for it.
+A SAS run: `state` (`starting`, `waiting`, `exchanging`, `done`, `aborted`), the code and both instance labels once `done`, `unpaired` (and `unpaired_text`) when the run is still unpaired after 60 s, the abort `reason`, whether it was a `warning` (and the `committer` whose commit ended it), `next` when the daemon restarted the run in a new epoch, and `stopped` after two warnings with the member, with `committers`: the identities of the members whose commits ended those comparisons. `answerable` is whether `same` can still be recorded for it. `peer_name` is what the member called itself when the run began: show that name to the human, as `same` is recorded for it. `renamed_to` is there if the member has another name by now (`null`: none): tell the human before they answer.
 
 Needs the **human token**.
 
@@ -1295,6 +1297,7 @@ Response:
   "stopped": bool,
   "answerable": bool,
   "expires_at": int,
+  "renamed_to"?: str | null,
   "peer_instance"?: str,
   "sas"?: {
     "decimal": str,
@@ -1338,6 +1341,7 @@ Response:
   "stopped": bool,
   "answerable": bool,
   "expires_at": int,
+  "renamed_to"?: str | null,
   "peer_instance"?: str,
   "sas"?: {
     "decimal": str,
@@ -1381,6 +1385,7 @@ Response:
   "stopped": bool,
   "answerable": bool,
   "expires_at": int,
+  "renamed_to"?: str | null,
   "peer_instance"?: str,
   "sas"?: {
     "decimal": str,
@@ -1425,7 +1430,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/members/{identity}/verify`
 
-Record the human's answer "same code" for a SAS run (SPEC 11.5): `run` is the run whose code and labels the human compared. It must have its code, the answer must come within 600 s of it, and no newer run or warning with the member may have come since: otherwise `409 stale_epoch` (or `409 not_done`), compare again. Only the instance that the run was made with is confirmed. `verified: false` takes back what was confirmed of every instance of the member and needs no run; with `instance` (16 hex characters) of that one only, which may be gone from the group or be your own identity's, and of those of the same identity that it let in (`404 not_found` for one that never was in the group as this daemon knows it). A body with `epoch` (the group-wide code this replaced) is refused with `400 bad_request`.
+Record the human's answer "same code" for a SAS run (SPEC 11.5): `run` is the run whose code and labels the human compared. It must have its code, the answer must come within 600 s of it, and no newer run or warning with the member may have come since: otherwise `409 stale_epoch` (or `409 not_done`), compare again. Only the instance that the run was made with is confirmed, and for the name that the run has (`peer_name`), whatever the member calls itself by now. If that is another name, `renamed_to` has it (`null`: none): tell the human. `verified: false` takes back what was confirmed of every instance of the member and needs no run; with `instance` (16 hex characters) of that one only, which may be gone from the group or be your own identity's, and of those of the same identity that it let in (`404 not_found` for one that never was in the group as this daemon knows it). A body with `epoch` (the group-wide code this replaced) is refused with `400 bad_request`.
 
 Needs the **human token**.
 
@@ -1443,7 +1448,8 @@ Response:
 
 ```text
 {
-  "verified": bool
+  "verified": bool,
+  "renamed_to"?: str | null
 }
 ```
 

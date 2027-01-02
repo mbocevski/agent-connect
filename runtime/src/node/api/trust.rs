@@ -770,7 +770,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`Engine.mark_verified`): the member verified by the run the human
     /// compared, or the flag cleared: for all its instances, or with
     /// `instance` for that one, which may be gone, and all it let in. Your own
-    /// identity's other instances can be named too. `{verified}`.
+    /// identity's other instances can be named too. `{verified}`, and
+    /// `renamed_to` if the member changed its name since the run began: what was
+    /// confirmed counts for the name that the run has.
     ///
     /// # Errors
     ///
@@ -786,6 +788,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let (me, mailbox) = (self.me(), self.mailbox());
         self.route(|t| {
             let host = ApiHost::new(t);
+            let mut renamed = None;
             let answer = (|| {
                 let active = t
                     .stored(|tx| crate::store::groups::get(tx, group_id))
@@ -816,7 +819,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
                     let mut with = None;
                     self.sas_on_route(t, group_id, |h, runs| {
-                        sas::confirm(human, h, runs, group_id, run, identity)?;
+                        renamed = sas::confirm(human, h, runs, group_id, run, identity)?;
                         with = Some(sas::compared(human, h, runs, group_id, run)?);
                         Ok(Json::Null)
                     })?;
@@ -837,10 +840,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     }
                 }
                 t.wake_delivery();
-                Ok(Json::Object(vec![(
-                    "verified".into(),
-                    Json::Bool(verified),
-                )]))
+                let mut out = vec![("verified".into(), Json::Bool(verified))];
+                if let Some(sas::Renamed { to: now }) = renamed.take() {
+                    out.push(("renamed_to".into(), now.map_or(Json::Null, Json::String)));
+                }
+                Ok(Json::Object(out))
             })();
             (answer, host.seam())
         })
