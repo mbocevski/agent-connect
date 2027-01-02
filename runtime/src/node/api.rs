@@ -563,6 +563,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // The relay by its origin only: a password or a token in the
         // configured URL isn't the caller's to see.
         let relay_url = crate::platform::url_origin(&self.relay_url);
+        let at = self.reading();
         let facts = status::Facts {
             identity: &me,
             fingerprint: &fingerprint,
@@ -573,11 +574,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             keystore: self.keystore_kind,
             connected: self.link.connected(),
             serves_queue: self.serves_deliveries(),
-            now: self.now_secs(),
+            now: at.now,
         };
         let mut status = self.api_tx(|tx| {
             let held = crate::store::held::held_items(tx, "pending")?;
-            let held = self.held_ending(tx, facts.now, held)?;
+            let held = self.held_ending(tx, at, held)?;
             status::status(tx, &facts, scope, &held)
         })?;
         if let crate::pyjson::Json::Object(fields) = &mut status

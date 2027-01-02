@@ -21,6 +21,12 @@ pub trait Timer: Send + Sync {
     /// anything.
     fn running(&self) -> Duration;
 
+    /// The time on `clock` and [`Timer::running`] as one reading, for what
+    /// compares the two: a test's timer never moves between them.
+    fn reading(&self, clock: &dyn Clock) -> (SystemTime, Duration) {
+        (clock.now(), self.running())
+    }
+
     /// Resolve once the clock reads `at` or later.
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send;
 
@@ -68,14 +74,22 @@ struct Sleeper {
 
 type Sleepers = Vec<Sleeper>;
 
+/// What one advance of a [`ManualTimer`] changes, under one lock.
+#[derive(Debug, Default)]
+struct Moving {
+    sleepers: Sleepers,
+    /// What [`ManualTimer::advance`] moved it by: a clock that is set isn't.
+    ran: Duration,
+}
+
 /// A timer for tests on a [`FakeClock`]: time moves only through
 /// [`ManualTimer::advance`], which wakes every sleeper that is due.
 #[derive(Debug)]
 pub struct ManualTimer {
     clock: Arc<FakeClock>,
-    sleepers: Mutex<Sleepers>,
-    /// What [`ManualTimer::advance`] moved it by: a clock that is set isn't.
-    ran: Mutex<Duration>,
+    /// Held while the clock moves and while a sleep compares itself with it, so
+    /// no sleep looks at the old time and lies down after its wake.
+    moving: Mutex<Moving>,
 }
 
 impl ManualTimer {
@@ -84,20 +98,20 @@ impl ManualTimer {
     pub fn new(clock: Arc<FakeClock>) -> Self {
         Self {
             clock,
-            sleepers: Mutex::new(Vec::new()),
-            ran: Mutex::new(Duration::ZERO),
+            moving: Mutex::default(),
         }
     }
 
-    fn sleepers(&self) -> std::sync::MutexGuard<'_, Sleepers> {
-        self.sleepers.lock().unwrap_or_else(PoisonError::into_inner)
+    fn moving(&self) -> std::sync::MutexGuard<'_, Moving> {
+        self.moving.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many sleeps are waiting: the code under test is blocked on a
     /// deadline once this is non-zero.
     #[must_use]
     pub fn waiting(&self) -> usize {
-        self.sleepers()
+        self.moving()
+            .sleepers
             .iter()
             .filter(|s| !s.wake.is_closed())
             .count()
@@ -106,7 +120,8 @@ impl ManualTimer {
     /// The earliest time a waiting sleeper is due, if any waits.
     #[must_use]
     pub fn next_due(&self) -> Option<SystemTime> {
-        self.sleepers()
+        self.moving()
+            .sleepers
             .iter()
             .filter(|s| !s.wake.is_closed())
             .map(|s| s.at)
@@ -117,7 +132,8 @@ impl ManualTimer {
     /// test that moves the clock to a retry waits for.
     #[must_use]
     pub fn next_wake(&self) -> Option<SystemTime> {
-        self.sleepers()
+        self.moving()
+            .sleepers
             .iter()
             .filter(|s| !s.guard && !s.wake.is_closed())
             .map(|s| s.at)
@@ -145,13 +161,14 @@ impl ManualTimer {
 
     /// Move the clock forward by `by` and wake every sleeper now due.
     pub fn advance(&self, by: Duration) {
+        let mut moving = self.moving();
         self.clock.advance(by);
-        *self.ran.lock().unwrap_or_else(PoisonError::into_inner) += by;
+        moving.ran += by;
         let now = self.clock.now();
-        let mut sleepers = self.sleepers();
-        let (due, later): (Sleepers, Sleepers) = sleepers.drain(..).partition(|s| s.at <= now);
-        *sleepers = later;
-        drop(sleepers);
+        let (due, later): (Sleepers, Sleepers) =
+            moving.sleepers.drain(..).partition(|s| s.at <= now);
+        moving.sleepers = later;
+        drop(moving);
         for sleeper in due {
             let _ = sleeper.wake.send(());
         }
@@ -161,10 +178,10 @@ impl ManualTimer {
     /// has passed by it ([`Timer::running`]), and no sleeper wakes. Each sleeps
     /// for what it had left, as the native timer's do.
     pub fn set_clock(&self, to: SystemTime) {
-        let mut sleepers = self.sleepers();
+        let mut moving = self.moving();
         let from = self.clock.now();
         self.clock.set(to);
-        for sleeper in sleepers.iter_mut() {
+        for sleeper in &mut moving.sleepers {
             let left = sleeper.at.duration_since(from).unwrap_or_default();
             sleeper.at = to + left;
         }
@@ -172,11 +189,13 @@ impl ManualTimer {
 
     fn wait(&self, at: SystemTime, guard: bool) -> impl Future<Output = ()> + Send + use<> {
         let (wake, woken) = oneshot::channel();
+        let mut moving = self.moving();
         if at <= self.clock.now() {
             let _ = wake.send(());
         } else {
-            self.sleepers().push(Sleeper { at, guard, wake });
+            moving.sleepers.push(Sleeper { at, guard, wake });
         }
+        drop(moving);
         async move {
             let _ = woken.await;
         }
@@ -190,6 +209,10 @@ impl<T: Timer> Timer for Arc<T> {
 
     fn running(&self) -> Duration {
         (**self).running()
+    }
+
+    fn reading(&self, clock: &dyn Clock) -> (SystemTime, Duration) {
+        (**self).reading(clock)
     }
 
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
@@ -207,7 +230,12 @@ impl Timer for ManualTimer {
     }
 
     fn running(&self) -> Duration {
-        *self.ran.lock().unwrap_or_else(PoisonError::into_inner)
+        self.moving().ran
+    }
+
+    fn reading(&self, clock: &dyn Clock) -> (SystemTime, Duration) {
+        let moving = self.moving();
+        (clock.now(), moving.ran)
     }
 
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
@@ -283,6 +311,54 @@ mod tests {
         spawn.run_until_stalled();
         assert!(done.load(Ordering::SeqCst));
         assert_eq!(timer.waiting(), 0);
+    }
+
+    /// The clock and the running time are one reading: an advance on another
+    /// thread never shows in one of them alone, through an `Arc` too.
+    #[test]
+    fn a_reading_never_sees_half_an_advance() {
+        const DAY: Duration = Duration::from_hours(24);
+        let clock = Arc::new(FakeClock::new(Duration::ZERO));
+        let timer = Arc::new(ManualTimer::new(clock.clone()));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    timer.advance(DAY);
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            while !done.load(Ordering::SeqCst) {
+                let (now, ran) = timer.reading(&clock);
+                assert_eq!(now.duration_since(SystemTime::UNIX_EPOCH).unwrap(), ran);
+            }
+        });
+    }
+
+    /// A sleep that begins while the clock moves past its time isn't missed: it
+    /// is over when the advance is.
+    #[test]
+    fn a_sleep_that_begins_during_an_advance_is_not_missed() {
+        let clock = Arc::new(FakeClock::new(Duration::ZERO));
+        let timer = Arc::new(ManualTimer::new(clock.clone()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    start.wait();
+                    timer.advance(Duration::from_secs(1));
+                    start.wait();
+                }
+            });
+            for round in 0..20_000 {
+                let at = clock.now() + Duration::from_secs(1);
+                start.wait();
+                let mut sleep = std::pin::pin!(timer.sleep_until(at));
+                start.wait();
+                assert!(sleep.as_mut().poll(&mut cx).is_ready(), "round {round}");
+            }
+        });
     }
 
     /// Its running time goes on by the system's monotonic clock.

@@ -71,6 +71,9 @@ WAIT = 8.0  # real-time guard for every wait; nothing sleeps
 # runtimes sleep on: the first retries' backoffs (0.5 to 1, 1 to 2, 2 to 4 s), and
 # no longer timer (rate windows, holds, the floor, invites).
 RETRY_HORIZON = 5.0
+# The runtime's default handler timeout (`sdk.handler_timeout_secs`): a longer
+# jump of the clock cuts off a hand-over that is under way.
+HANDLER_TIMEOUT = 120.0
 # Real time without progress before such a wait wakes that retry.
 QUIET = 0.25
 
@@ -830,12 +833,23 @@ class Cluster:
         Check what a woken timer did only through ``until``, never straight
         after the advance: a Rust node's timers run on its own runtime, and
         their work goes on into the store and the relay, so it may not have
-        happened yet when the advance returns (harness/CONTRACT.md)."""
-        self.clock.advance(seconds)
-        for n in self.nodes:
-            n.advance(seconds)  # its own clock, moved with the cluster's
-        for m in self.mcps:
-            m.advance(seconds)  # the same, for the node it hosts
+        happened yet when the advance returns (harness/CONTRACT.md).
+
+        A jump past the handler timeout waits until no node hands anything to
+        an adapter: it would cut that off, and the retry, with all that is
+        behind it, would wait on a clock that nobody moves. A scenario that
+        means to cut one off moves the node's own clock (`node.advance`)."""
+        members = [*self.nodes, *self.mcps]  # a node's own clock moves with the cluster's
+        if seconds > HANDLER_TIMEOUT:
+            try:
+                await limited(self._jump(members, seconds), WAIT)
+            except TimeoutError as e:
+                e.add_note("the clock can't jump: a node still hands something to its adapter")
+                raise
+        else:
+            self.clock.advance(seconds)
+            for m in members:
+                m.advance(seconds)
         for _ in range(5):  # loop turns, not a poll: the woken timers run
             await asyncio.sleep(0)
         if until is None:
@@ -849,6 +863,17 @@ class Cluster:
                 await asyncio.sleep(RUST_POLL)
 
         await limited(loop(), within)
+
+    async def _jump(self, members: Sequence[Node | McpInstance], seconds: float) -> None:
+        """Move every clock once no member hands anything over. A member that
+        began to since the look at it moves as soon as it is done."""
+        while not all([m.advance_between_hand_overs(0) for m in members]):  # noqa: ASYNC110 - nothing to wait on
+            await asyncio.sleep(RUST_POLL)
+        self.clock.advance(seconds)
+        left = [m for m in members if not m.advance_between_hand_overs(seconds)]
+        while left:
+            await asyncio.sleep(RUST_POLL)
+            left = [m for m in left if not m.advance_between_hand_overs(seconds)]
 
     def next_wake(self) -> float | None:
         """Seconds to the earliest sleep due on the shared clock or on a

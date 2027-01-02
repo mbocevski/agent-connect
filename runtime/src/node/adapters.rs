@@ -290,6 +290,17 @@ pub(super) struct Running<T: Transport, M: Timer> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Run `move_clock` if the node hands nothing to an adapter now, and whether
+    /// it ran ([`Gate::between_hand_overs`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn between_hand_overs_for_tests(&self, move_clock: impl FnOnce()) -> bool {
+        if let Some(running) = self.adapters.running.get() {
+            return running.gate.between_hand_overs(move_clock);
+        }
+        move_clock();
+        true
+    }
+
     /// What every registered adapter kept of `identity`'s messages in
     /// `group` (only from its `instances`, when given), each one given back
     /// ([`Adapter::withdraw`], `Engine.drop_pending_from`), in the order

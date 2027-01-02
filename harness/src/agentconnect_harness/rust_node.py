@@ -424,6 +424,13 @@ class RustNode:
         if self.native is not None:
             self.native._advance_for_testing(seconds)
 
+    def advance_between_hand_overs(self, seconds: float) -> bool:
+        """The same if the node hands nothing to an adapter now, and whether its
+        clock is where it should be: a stopped node has none to move."""
+        if self.native is None:
+            return True
+        return self.native._advance_between_hand_overs_for_testing(seconds)
+
     def advance_alone(self, seconds: float) -> None:
         """Move this node's clock and nobody else's, for good. A day that
         passes for one member makes its next message begin with a key update.

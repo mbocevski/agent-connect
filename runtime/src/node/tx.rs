@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::Node;
 use super::events::{flags, hidden, restricted};
-use super::inbound::storage;
+use super::inbound::{Reading, storage};
 use crate::after_commit;
 use crate::emit::{self, Recording};
 use crate::inbound::Failure;
@@ -45,7 +45,7 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     /// The node's databases, which the transaction is on.
     databases: &'a super::Databases,
     tx: RefCell<&'a mut dyn Tx>,
-    now: i64,
+    at: Reading,
     /// The events raised, for the events worker once it commits.
     batch: RefCell<Vec<emit::Event>>,
     /// Whether to wake the delivery workers once it commits.
@@ -94,7 +94,12 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
 
     /// The time the transaction runs at, in seconds.
     pub(super) fn now_secs(&self) -> i64 {
-        self.now
+        self.at.now
+    }
+
+    /// [`InTx::now_secs`], with how long the node had run then.
+    pub(super) fn reading(&self) -> Reading {
+        self.at
     }
 
     /// Raise `kind` for `group_id` (`Engine.emit` inside a transaction, or
@@ -172,7 +177,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     }
 
     /// A transaction under way that a host was lent (`tx`), on the node's
-    /// own `databases`, seen as an `InTx` of its own at `now`: for one of
+    /// own `databases`, seen as an `InTx` of its own `at` then: for one of
     /// the node's services that runs only over a transaction (the routes'
     /// host's held card, a knock's refresh). What it raises isn't told after
     /// a commit, as this transaction never sees one: the caller checks
@@ -181,14 +186,14 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     pub(super) fn lent_to<'b>(
         node: &'b Node<T, M>,
         databases: &'b super::Databases,
-        now: i64,
+        at: Reading,
         tx: &'b mut dyn Tx,
     ) -> InTx<'b, T, M> {
         InTx {
             node,
             databases,
             tx: RefCell::new(tx),
-            now,
+            at,
             batch: RefCell::new(Vec::new()),
             wake: Cell::new(false),
             rewind: RefCell::new(Vec::new()),
@@ -208,7 +213,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
     where
         'a: 'b,
     {
-        InTx::lent_to(self.node, self.databases, self.now, tx)
+        InTx::lent_to(self.node, self.databases, self.at, tx)
     }
 
     /// The events it recorded, taken: for a caller that tells them after
@@ -323,7 +328,7 @@ impl Deferred {
             node: _,
             databases: _,
             tx: _,
-            now: _,
+            at: _,
             batch,
             wake,
             rewind,
@@ -397,7 +402,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Recorder<'_, '_, '_, T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> Recording for Recorder<'_, '_, '_, T, M> {
     fn now(&self) -> i64 {
-        self.t.now
+        self.t.at.now
     }
 
     fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
@@ -448,7 +453,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Recording for Recorder<'_, '_, 
 /// The node's own transaction records through it as a [`Recorder`] does.
 impl<T: Transport + 'static, M: Timer + 'static> Recording for InTx<'_, T, M> {
     fn now(&self) -> i64 {
-        self.now
+        self.at.now
     }
 
     fn hidden_from_agent(&self, group_id: Option<&str>) -> Result<bool, Failure> {
@@ -557,7 +562,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     node: self,
                     databases: &databases,
                     tx: RefCell::new(tx),
-                    now: self.now_secs(),
+                    at: self.reading(),
                     batch: RefCell::new(Vec::new()),
                     wake: Cell::new(false),
                     rewind: RefCell::new(Vec::new()),
@@ -681,7 +686,7 @@ pub(super) fn refresh_in<T: Transport + 'static, M: Timer + 'static>(
     let databases = node
         .databases()
         .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-    let t = InTx::lent_to(node, &databases, node.now_secs(), tx);
+    let t = InTx::lent_to(node, &databases, node.reading(), tx);
     let host = super::groups::GroupsHost::new(&t);
     let refreshed = crate::groups::refresh(&host, group_id);
     if let Some(port) = host.seam() {
@@ -852,7 +857,7 @@ mod tests {
         let (_dir, node, group) = node();
         let databases = node.databases().unwrap();
         node.tx(|tx| {
-            let quiet = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            let quiet = InTx::lent_to(&node, &databases, node.reading(), &mut *tx);
             assert_eq!(refresh_answer(&quiet, &group, Ok(())), Ok(()));
             quiet.wake_delivery();
             assert!(matches!(
@@ -863,7 +868,7 @@ mod tests {
         })
         .unwrap();
         node.tx(|tx| {
-            let queued = InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            let queued = InTx::lent_to(&node, &databases, node.reading(), &mut *tx);
             queued.wake_outbox();
             assert!(matches!(
                 refresh_answer(&queued, &group, Ok(())),

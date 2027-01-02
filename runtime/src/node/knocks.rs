@@ -642,7 +642,7 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         let databases = node
             .databases()
             .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-        let t = super::tx::InTx::lent_to(&node, &databases, node.now_secs(), tx);
+        let t = super::tx::InTx::lent_to(&node, &databases, node.reading(), tx);
         let host = super::api::hosts::ApiHost::new(&t);
         let told = {
             let mut lent = t.lend();
@@ -2046,7 +2046,7 @@ pub(in crate::node) mod tests {
         let (_dir, node, group) = node();
         let databases = node.databases().unwrap();
         node.tx(|tx| {
-            let t = super::super::tx::InTx::lent_to(&node, &databases, node.now_secs(), &mut *tx);
+            let t = super::super::tx::InTx::lent_to(&node, &databases, node.reading(), &mut *tx);
             t.emit(
                 Some(&group),
                 "auto_approved",

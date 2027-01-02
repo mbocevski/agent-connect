@@ -422,6 +422,18 @@ impl<C: Clock, T: Timer> Gate<C, T> {
         })
     }
 
+    /// Run `move_clock` if no hand-over is under way, and whether it ran; none
+    /// begins meanwhile. So a test's clock jumps past no handler's timeout.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn between_hand_overs(&self, move_clock: impl FnOnce()) -> bool {
+        let busy = lock(&self.busy);
+        let idle = busy.count == 0;
+        if idle {
+            move_clock();
+        }
+        idle
+    }
+
     /// No hand-over is under way.
     async fn quiet(&self) {
         loop {

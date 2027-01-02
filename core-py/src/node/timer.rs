@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use agentconnect_core::clock::Clock;
 #[cfg(feature = "test-hooks")]
 use agentconnect_runtime::platform::ManualTimer;
 use agentconnect_runtime::platform::{Timer, TokioTimer};
@@ -38,6 +39,14 @@ impl Timer for NodeTimer {
             Self::System(t) => t.running(),
             #[cfg(feature = "test-hooks")]
             Self::Test(t) => t.running(),
+        }
+    }
+
+    fn reading(&self, clock: &dyn Clock) -> (SystemTime, Duration) {
+        match self {
+            Self::System(t) => t.reading(clock),
+            #[cfg(feature = "test-hooks")]
+            Self::Test(t) => t.reading(clock),
         }
     }
 

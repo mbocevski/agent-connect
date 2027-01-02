@@ -151,7 +151,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
     }
 
     fn running(&self) -> Duration {
-        self.t.node.timer.running()
+        self.t.reading().running
     }
 
     fn me(&self) -> &str {

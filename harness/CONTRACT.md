@@ -192,6 +192,12 @@ Moving the clock:
   flight: wait for its outcome first (the refusal's event, say). A Rust
   node's requests wait for their answer on the node's clock, so a jump
   past their deadline ends one as unanswered and its frame is sent again.
+- A jump of more than 120 seconds, the default handler timeout, waits until
+  no native node hands anything to an adapter. It would cut the hand-over
+  off, also one whose message the test has seen already, and the retry,
+  with all that is behind it in the group, would wait on a clock that nobody
+  moves. To cut one off on purpose, move the node's own clock
+  (`node.advance`).
 - Never advance eight times or more with nothing waited for between the
   steps. A Rust node pings a relay it hasn't heard from for four steps of 5
   seconds or more, and drops the connection when nothing came in the next
