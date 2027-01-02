@@ -196,11 +196,27 @@ impl Stored for String {
     }
 }
 
+/// The node's time in whole seconds since the Unix epoch, and how long it had
+/// run then ([`Timer::running`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reading {
+    pub(super) now: i64,
+    pub(super) running: std::time::Duration,
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The node's time, in whole seconds since the Unix epoch.
     #[must_use]
     pub fn now_secs(&self) -> i64 {
         i64::try_from(self.clock.unix_millis() / 1000).unwrap_or(i64::MAX)
+    }
+
+    /// [`Node::now_secs`] and the running time ([`Timer::reading`]) as one.
+    pub(super) fn reading(&self) -> Reading {
+        let (now, running) = self.timer.reading(&*self.clock);
+        let since = now.duration_since(std::time::UNIX_EPOCH);
+        let now = i64::try_from(since.unwrap_or_default().as_secs()).unwrap_or(i64::MAX);
+        Reading { now, running }
     }
 
     /// Run `f` in one transaction of the runtime database.

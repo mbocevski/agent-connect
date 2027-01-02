@@ -353,6 +353,29 @@ async fn a_handler_past_its_timeout_is_cancelled_and_retried() {
     assert_eq!(s.taken().len(), 1);
 }
 
+/// A test moves the clock between two hand-overs, never during one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_moved_between_hand_overs_cuts_none_off() {
+    let s = setup();
+    let past = || s.timer.advance(SETTINGS.timeout * 2);
+    s.adapter.answer("m1", &[Answer::Never, Answer::Ack]);
+    s.add("g", "m1");
+    s.deliveries.wake();
+    settle().await;
+    let start = s.timer.now();
+    assert!(!s.handlers.gate.between_hand_overs(past));
+    assert_eq!(s.timer.now(), start);
+    past();
+    settle().await;
+    s.adapter.stop_gate.notify_waiters(); // cancelled, it stops
+    settle().await;
+    // Nothing is handed over until its retry.
+    assert!(s.handlers.gate.between_hand_overs(past));
+    assert_eq!(s.timer.now(), start + SETTINGS.timeout * 4);
+    settle().await;
+    assert_eq!(s.taken(), [("m1".into(), "ack")]);
+}
+
 /// An adapter that times its own deliveries is left to it: the handler
 /// timeout doesn't cancel one. Close still does.
 #[tokio::test(flavor = "current_thread")]

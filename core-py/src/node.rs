@@ -674,6 +674,28 @@ impl Node {
         Ok(())
     }
 
+    /// **Tests only** (the `test-hooks` build): [`Node::_advance_for_testing`]
+    /// if the node hands nothing to an adapter now, and whether it did; a
+    /// hand-over under way would be cut off by a jump past its timeout.
+    ///
+    /// Raises as [`Node::_advance_for_testing`] does, and `RuntimeError` for a
+    /// node that isn't running.
+    #[cfg(feature = "test-hooks")]
+    fn _advance_between_hand_overs_for_testing(
+        &self,
+        py: Python<'_>,
+        seconds: f64,
+    ) -> PyResult<bool> {
+        let manual = self
+            .manual
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
+        let by = std::time::Duration::try_from_secs_f64(seconds)
+            .map_err(|_| PyValueError::new_err("seconds is a duration"))?;
+        let node = self.running(py)?;
+        Ok(py.detach(|| node.between_hand_overs_for_tests(|| manual.advance(by))))
+    }
+
     /// **Tests only** (the `test-hooks` build): have [`Node::serve`] take the
     /// API server's deadlines, and its certificate's dates and renewal, from
     /// a clock of its own, which starts at `now_secs` after the Unix epoch

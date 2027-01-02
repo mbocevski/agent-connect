@@ -179,8 +179,9 @@ async def test_a_stuck_handler_holds_up_its_group_only(cluster: Cluster) -> None
     await a.send(g2, {"text": "other group"})
     await until(lambda: (g2, "other group") in calls)
     assert (g1, "after, same group") not in calls  # strict order within a group
-    # Past the handler timeout the stuck call is cancelled and retried.
-    await cluster.advance(b.config.sdk_handler_timeout + 1)
+    # Past the handler timeout the stuck call is cancelled and retried. Only on
+    # b's own clock: the cluster's would wait for the call to end.
+    b.advance(b.config.sdk_handler_timeout + 1)
     await advance_until(cluster.advance, 10, lambda: (g1, "after, same group") in calls)
     g1_calls = [t for g, t in calls if g == g1]
     assert g1_calls == ["stuck", "stuck", "after, same group"]

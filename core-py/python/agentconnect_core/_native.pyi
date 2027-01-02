@@ -323,6 +323,9 @@ class Node:
         the config names, as ``open`` does."""
     def _advance_for_testing(self, seconds: float) -> None:
         """**Tests only**: move a test node's clock forward."""
+    def _advance_between_hand_overs_for_testing(self, seconds: float) -> bool:
+        """**Tests only**: move it if the node hands nothing to an adapter
+        now, and whether it did."""
     def _set_api_clock_for_testing(self, now_secs: float) -> None:
         """**Tests only**: have ``serve`` take the API server's deadlines and
         its certificate's dates from a clock of its own, starting at

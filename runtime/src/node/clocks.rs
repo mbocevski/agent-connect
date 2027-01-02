@@ -74,17 +74,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         }
         let waited = self.retention_waits();
-        let (before, since) = (self.now_secs(), self.timer.running());
+        let before = self.reading();
         let Some(relay) = self.rest.time().await else {
             return;
         };
-        let (after, running) = (self.now_secs(), self.timer.running());
+        let after = self.reading();
         // To the time of the answer; what it changes is stored by the next.
         self.count_running();
-        if running.saturating_sub(since).as_secs() <= clocks::SLOW_SECS.unsigned_abs()
-            && let Some(says) = Says::of(relay, before, after)
+        if after.running.saturating_sub(before.running).as_secs()
+            <= clocks::SLOW_SECS.unsigned_abs()
+            && let Some(says) = Says::of(relay, before.now, after.now)
         {
-            self.clocks_say(says, i64::try_from(running.as_secs()).unwrap_or(i64::MAX));
+            self.clocks_say(
+                says,
+                i64::try_from(after.running.as_secs()).unwrap_or(i64::MAX),
+            );
         }
         if waited {
             self.retention_heard(relay).await;

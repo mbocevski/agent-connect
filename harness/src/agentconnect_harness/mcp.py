@@ -266,6 +266,11 @@ class McpInstance:
         if self._hosts:
             self.host.node._advance_for_testing(seconds)
 
+    def advance_between_hand_overs(self, seconds: float) -> bool:
+        """The same if that node hands nothing to an adapter now, and whether
+        its clock is where it should be."""
+        return not self._hosts or self.host.node._advance_between_hand_overs_for_testing(seconds)
+
     def read(self, path: str) -> dict[str, Any]:
         """A read of the hosted node's local API as the human, for a
         :meth:`wait`'s predicate: it blocks until the node answers."""

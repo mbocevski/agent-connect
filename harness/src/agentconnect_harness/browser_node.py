@@ -204,6 +204,12 @@ class BrowserNode(RustNode):
             self.api_now("POST", f"/_test/advance/{seconds}")
 
     @override
+    def advance_between_hand_overs(self, seconds: float) -> bool:
+        """The same at once: a page can't be asked what it hands over."""
+        self.advance(seconds)
+        return True
+
+    @override
     def token(self, scope: str = "human") -> str:
         return self._tokens[scope]
 

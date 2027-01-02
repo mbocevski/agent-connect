@@ -22,7 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::Node;
-use super::inbound::{Stored, storage};
+use super::inbound::{Reading, Stored, storage};
 use super::tx::InTx;
 use crate::admissions::{Admissions, Instance};
 use crate::deliver::Checked;
@@ -68,15 +68,14 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
     /// ([`held_times::end`]). Every held row is read through here, so that what is
     /// shown, approved and dropped agrees.
     fn ending(&self, rows: Vec<HeldRow>) -> Result<Vec<HeldRow>, Failure> {
-        self.stored(|tx| self.t.node.held_ending(&*tx, self.t.now_secs(), rows))
+        self.stored(|tx| self.t.node.held_ending(&*tx, self.t.reading(), rows))
     }
 
     /// Whether nobody knows if the window of `hold_id` has passed
     /// ([`held_times::unsure`]).
     fn is_unsure(&self, hold_id: &str) -> Result<bool, Failure> {
-        let now = self.t.now_secs();
         self.stored(|tx| {
-            let times = self.t.node.held_times(&*tx, now)?;
+            let times = self.t.node.held_times(&*tx, self.t.reading())?;
             match table::held(tx, hold_id)? {
                 Some(row) => held_times::unsure(&*tx, &row, &times),
                 None => Ok(false),
@@ -201,14 +200,14 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// `rows`, pending ones, with the end of each window by the clock at `now`.
+    /// `rows`, pending ones, with the end of each window by the clock `at` then.
     pub(super) fn held_ending(
         &self,
         tx: &dyn Tx,
-        now: i64,
+        at: Reading,
         mut rows: Vec<HeldRow>,
     ) -> Result<Vec<HeldRow>, StorageError> {
-        let times = self.held_times(tx, now)?;
+        let times = self.held_times(tx, at)?;
         for item in &mut rows {
             item.expires_at = held_times::end(tx, item, &times)?;
         }
@@ -352,7 +351,7 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         let now = self.t.now_secs();
         self.stored(|tx| {
             table::add_held(tx, item)?;
-            let ran = self.t.node.held_times(&*tx, now)?.ran;
+            let ran = self.t.node.held_times(&*tx, self.t.reading())?.ran;
             held_times::note(tx, &item.hold_id, ran, now)
         })
     }
@@ -360,9 +359,8 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     /// Asked before an approval: a lost note is made again first
     /// ([`held_times::renote`]).
     fn unsure(&self, hold_id: &str) -> Result<bool, Failure> {
-        let now = self.t.now_secs();
         self.stored(|tx| {
-            let times = self.t.node.held_times(&*tx, now)?;
+            let times = self.t.node.held_times(&*tx, self.t.reading())?;
             match table::held(tx, hold_id)? {
                 Some(row) => held_times::renote(tx, &row, &times),
                 None => Ok(()),
@@ -689,7 +687,7 @@ pub(super) fn renew<T: Transport + 'static, M: Timer + 'static>(
     let until = now.saturating_add(host.approval_ttl(group_id)?);
     host.stored(|tx| {
         table::renew(tx, hold_id, now, until)?;
-        let ran = t.node.held_times(&*tx, now)?.ran;
+        let ran = t.node.held_times(&*tx, t.reading())?.ran;
         held_times::note_again(tx, hold_id, ran, now)
     })
 }

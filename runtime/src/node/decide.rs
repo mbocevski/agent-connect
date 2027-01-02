@@ -422,7 +422,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         let waiting = self
             .t
             .node
-            .held_ending(tx, now, held.into_iter().collect())?;
+            .held_ending(tx, self.t.reading(), held.into_iter().collect())?;
         let Some(held) = waiting.into_iter().find(|held| now < held.expires_at) else {
             return Ok(None);
         };
