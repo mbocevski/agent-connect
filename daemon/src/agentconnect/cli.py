@@ -245,6 +245,10 @@ _RELAY_LACKS = {
     "resync_request": "This relay doesn't support returning to a group yet. "
     "Ask its operator to update it.",
 }
+_CARD_UNLOADED_WARNING = (
+    "your agent's card hasn't loaded, so others can't see it; "
+    "for the reason: agentconnect status --human"
+)
 
 
 @app.command()
@@ -254,7 +258,8 @@ def status(
         typer.Option(
             "--human",
             help="Your own view, with the human token: counts what the agent isn't shown, "
-            "and warns when this computer's clock and the relay's differ.",
+            "and warns when this computer's clock and the relay's differ or with why a local "
+            "agent's card hasn't loaded. Tries that card again first, for at most a second.",
         ),
     ] = False,
     config: ConfigOpt = None,
@@ -263,12 +268,15 @@ def status(
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
-    deliver, warns when your agent's card can't be sent, for example because it has too
-    many skills, warns when the relay lacks something that this version uses, and
-    warns of a database that can't be used: which file it is and what helps."""
+    deliver, warns when your agent's card hasn't loaded or can't be sent, for
+    example because it has too many skills, warns when the relay lacks something
+    that this version uses, and warns of a database that can't be used: which
+    file it is and what helps."""
     with guard(as_json):
         try:
-            info = connect(config, human=human).request("GET", "/v0/status")
+            info = connect(config, human=human).request(
+                "GET", "/v0/status?wait=1" if human else "/v0/status"
+            )
         except ApiClientError as e:
             if e.code != "database_unusable":
                 raise
@@ -299,13 +307,15 @@ def status(
         for name in info["relay"].get("missing_features", []):
             if (lacks := _RELAY_LACKS.get(name)) is not None:
                 typer.echo(f"warning      {lacks}")
-        warning = (info.get("offline") or {}).get("warning")
-        if warning:
-            typer.echo(f"warning      {warning}")
-        if clock := info.get("clock_warning"):
-            typer.echo(f"warning      {clock}")
-        if card := info.get("own_card_refused"):
-            typer.echo(f"warning      {card['warning']}")
+        for line in (
+            (info.get("offline") or {}).get("warning"),
+            info.get("clock_warning"),
+            (info.get("own_card_refused") or {}).get("warning"),
+            (info.get("own_card_unavailable") or {}).get("warning")
+            or (_CARD_UNLOADED_WARNING if info.get("own_card_unloaded") else None),
+        ):
+            if line:
+                typer.echo(f"warning      {line}")
         if unread := info.get("mcp_queue_unread"):
             typer.echo(f"mcp queue    {_unread_queue(unread)}")
         for db in info.get("databases_unusable", []):

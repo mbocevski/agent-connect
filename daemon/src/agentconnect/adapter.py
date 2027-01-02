@@ -34,7 +34,7 @@ import enum
 import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 import agentconnect_core as ac
 from agentconnect.base64url import unb64
@@ -419,6 +419,18 @@ class Event:
     event_id: str = ""
 
 
+class CardUnavailable(NamedTuple):
+    """Why an Agent Card that is expected isn't loaded."""
+
+    #: ``scheme://host:port`` of the configured URL, or the socket's path.
+    endpoint: str
+    #: ``refused``, ``token_refused``, ``timed_out``, ``not_agent_card`` or
+    #: ``other_agent``.
+    reason: str
+    #: The setting that says where the agent is.
+    setting: str = "a2a.local_agent_url"
+
+
 @dataclass(frozen=True)
 class Capabilities:
     """What an adapter accepts and can originate (``control.capabilities``)."""
@@ -429,6 +441,8 @@ class Capabilities:
     # Whether it is set up to have an Agent Card, loaded or not. While it isn't
     # loaded (the local agent is down), no name card stands in for it.
     card_expected: bool = False
+    # Why it isn't loaded, once a try failed.
+    card_unavailable: CardUnavailable | None = None
     # Whether an agent behind it answers the messages that trigger it. Of a
     # group's adapters, one is triggered by a message (the one that sent what
     # it replies to, else the first that answers); the others get it as

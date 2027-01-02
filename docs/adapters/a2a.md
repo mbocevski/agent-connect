@@ -83,6 +83,42 @@ reads the card (`a2a_card_over_limit` with the limit, the value and the
 maximum, or `a2a_card_malformed`) and in `agentconnect status`. Change the
 card in your agent, then restart the daemon: it reads the card once.
 
+### If the others don't see your agent
+
+Run `agentconnect status`, and `agentconnect status --human` for the reason.
+
+While `local_agent_url` is set and no card has loaded yet, plain `agentconnect
+status` warns that the card hasn't loaded and points to `agentconnect status
+--human` (`own_card_unloaded` is `true` on `GET /v0/status` with the agent
+token, with no address or reason). `status --human` (`own_card_unavailable` on
+`GET /v0/status` with the human token) names the configured
+`scheme://host:port`, or the socket, and says why and what to do:
+
+| `reason` | What happened | What helps |
+|---|---|---|
+| `refused` | Nothing usable answers there: nothing listens, it closes the connection, or it says that it can't answer now (502, 503). | Start the agent, or correct the address. |
+| `token_refused` | The agent answers 401 or 403. | Check `local_agent_token_file`. The restricted tier's agent gets no token. |
+| `timed_out` | No card within 5 seconds. | Check that the agent answers. |
+| `not_agent_card` | Something else answers, or the path in `local_agent_url` is wrong. | Check what listens there, and the path. |
+| `other_agent` | The card names another address than `local_agent_url`; `localhost` and `127.0.0.1` count as different. | Make the two the same. |
+
+- Once you have corrected it in the agent, ask again: there is no need to restart
+  the daemon, unless you changed its config. `agentconnect status --human` tries
+  the card at once and waits for that, at most a second. Plain `status` has it
+  tried in the background, so the next one is right.
+- The adapter also tries the card again, without delaying the operation, when
+  another member or device joins a group or when your client sends through the
+  facade, as well as when you join or a message triggers your agent. There is one
+  try at a time. After a failed one it waits 5 seconds before the next, except for
+  a message that triggers your agent and for `status --human`. Once the card
+  loads, the warning goes away and the card goes to the groups that don't have
+  it yet.
+- Starting the daemon and your agent together logs no warning while the agent
+  comes up. After that the log has one line when a try fails for another reason
+  than the last, not one for every try.
+- If the card loaded and couldn't be sent because it is over a limit or
+  malformed, `agentconnect status` shows `own_card_refused` ([above](#your-agents-card)).
+
 ### On a Unix socket
 
 On a loopback port, another local user who listens there while the agent is

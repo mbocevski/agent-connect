@@ -62,7 +62,7 @@ class Receives(Protocol):
     """What the node needs of an adapter. It may also have
     ``on_outbound(send)``, ``close()``, ``bind_deliverable(check)``,
     ``bind_node_store(store)``, ``bind_capabilities_changed(notify)``,
-    ``ignored_cancel(group)``, a ``restricted`` flag and a
+    ``try_card(now)``, ``ignored_cancel(group)``, a ``restricted`` flag and a
     ``times_deliveries`` flag: it bounds its own ``deliver``, which the node
     then cancels only as it stops."""
 
@@ -126,7 +126,7 @@ class NodeAdapter:
     The refusal goes by hook name: keeping nothing otherwise is the adapter
     author's promise."""
 
-    __slots__ = ("_adapter", "name", "restricted", "times_deliveries")
+    __slots__ = ("_adapter", "_changed", "name", "restricted", "times_deliveries")
 
     def __init__(self, adapter: Receives) -> None:
         name = getattr(adapter, "name", None)
@@ -139,6 +139,7 @@ class NodeAdapter:
                 msg = f"adapter {name!r} has {hook}: it {why}, so it can't run on the node"
                 raise ValueError(msg)
         self._adapter = adapter
+        self._changed: Callable[[str], None] | None = None
         self.name = name
         self.restricted = bool(getattr(adapter, "restricted", False))
         self.times_deliveries = bool(getattr(adapter, "times_deliveries", False))
@@ -146,11 +147,13 @@ class NodeAdapter:
     def capabilities_json(self) -> str:
         """The adapter's capabilities, as the node reads them."""
         caps = self._adapter.capabilities()
+        unavailable = caps.card_unavailable
         return json.dumps(
             {
                 "accepts": list(caps.accepts),
                 "agent_card": caps.agent_card,
                 "card_expected": caps.card_expected,
+                "card_unavailable": None if unavailable is None else unavailable._asdict(),
                 "answers": caps.answers,
             }
         )
@@ -210,9 +213,17 @@ class NodeAdapter:
     def _bind_capabilities_changed(self, changed: Callable[[str], None]) -> None:
         """The node keeps the capabilities it read at registration: an adapter
         whose own change later (``bind_capabilities_changed``) tells it."""
+        self._changed = changed
         hook = getattr(self._adapter, "bind_capabilities_changed", None)
         if hook is not None:
             hook(lambda: changed(self.capabilities_json()))
+
+    async def _try_card(self, now: str | None) -> None:
+        """The status was asked for while the adapter's Agent Card isn't loaded
+        (``try_card``). With ``now`` this returns once the try has ended."""
+        hook = getattr(self._adapter, "try_card", None)
+        if hook is not None:
+            await hook(now=now is not None)
 
     async def _outbound(self, send: AdapterSend) -> None:
         """The adapter's own start (``on_outbound``), with its send on the
@@ -220,6 +231,13 @@ class NodeAdapter:
         hook = getattr(self._adapter, "on_outbound", None)
         if hook is not None:
             await hook(_sender(send))
+            caps = self._adapter.capabilities()
+            if (
+                self._changed is not None
+                and caps.agent_card is None
+                and caps.card_unavailable is not None
+            ):
+                self._changed(self.capabilities_json())
 
     async def _close(self) -> None:
         """The node stops: the adapter releases its workers and connections

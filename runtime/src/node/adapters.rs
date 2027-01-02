@@ -88,6 +88,14 @@ pub(super) struct Adapters<M: Timer> {
     pub(super) sse: [bool; 2],
 }
 
+/// Why an expected own Agent Card is missing on [`Adapters::own_card_unavailable`].
+pub(super) enum CardMissing {
+    /// Reported endpoint and reason.
+    Known(crate::capabilities::CardUnavailable),
+    /// Expected, with no endpoint or reason reported yet.
+    Awaited,
+}
+
 impl<M: Timer + 'static> Adapters<M> {
     fn registered(&self) -> Vec<Registered<'_>> {
         self.entries
@@ -208,6 +216,31 @@ impl<M: Timer + 'static> Adapters<M> {
                 crate::capabilities::card_refusal(&card)
             })
     }
+
+    /// The first registered adapter visible to the caller (`include_restricted`
+    /// includes restricted-tier adapters) that is set up to have an Agent Card
+    /// and has none loaded, with its reported endpoint and reason if any.
+    pub(super) fn own_card_unavailable(&self, include_restricted: bool) -> Option<CardMissing> {
+        self.entries
+            .iter()
+            .filter(|e| include_restricted || !e.restricted)
+            .find_map(|e| {
+                let caps = lock(&e.capabilities);
+                if !lacks_card(&caps) {
+                    return None;
+                }
+                Some(
+                    caps.card_unavailable
+                        .clone()
+                        .map_or(CardMissing::Awaited, CardMissing::Known),
+                )
+            })
+    }
+}
+
+/// Whether an adapter with `caps` is set up to have an Agent Card and has none.
+fn lacks_card(caps: &Capabilities) -> bool {
+    caps.card_expected && caps.agent_card.is_none()
 }
 
 /// What an adapter learns about the group (`GroupView`), if it still
@@ -326,6 +359,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         Ok(withdrawn)
+    }
+
+    /// The status is asked for, by a `person` or the main agent: each adapter
+    /// that the caller sees and that lacks its Agent Card tries to load it
+    /// ([`Adapter::try_card`]). With `wait`, they begin at once and this returns
+    /// when they have ended, or after [`CARD_WAIT`](crate::delivery::CARD_WAIT).
+    pub(crate) async fn try_cards(&self, person: bool, wait: bool) {
+        let Some(registry) = self.adapters.registry() else {
+            return;
+        };
+        // All begin here: the waits below are for all of them at once.
+        let tries: Vec<_> = registry
+            .entries
+            .iter()
+            .filter(|e| (person || !e.restricted) && lacks_card(&lock(&e.capabilities)))
+            .filter_map(|e| e.handlers.try_card(wait))
+            .collect();
+        if wait {
+            for tried in tries {
+                tried.await;
+            }
+        }
     }
 
     /// Whether `adapter` is this node's delivery queue itself, not merely

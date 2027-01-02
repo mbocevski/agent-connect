@@ -97,6 +97,10 @@ impl std::fmt::Debug for Handover {
     }
 }
 
+/// The longest a person's status waits for a try to load an adapter's card
+/// ([`Adapter::try_card`]).
+pub const CARD_WAIT: Duration = Duration::from_secs(1);
+
 /// What runs the agent's handler for a delivery or an event.
 ///
 /// **The contract.** A [`Handover`]'s outcome means its handler has
@@ -155,6 +159,17 @@ pub trait Adapter: Send + Sync + 'static {
     /// answers it from then on. Python's defaults unless it says otherwise.
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    /// The status was asked for while its Agent Card isn't loaded: have it try
+    /// to load the card, at once if `now`, as a person waits for it, and else
+    /// after the pause it keeps between tries. The try begins whether or not
+    /// what this returns is awaited; that resolves once the try has ended, and
+    /// after [`CARD_WAIT`] at the latest. `None`, the default, for an adapter
+    /// that has nothing to try.
+    fn try_card(&self, now: bool) -> Option<BoxFuture<()>> {
+        let _ = now;
+        None
     }
 
     /// What it would give back of what `identity` (only its `instances`,
@@ -277,6 +292,9 @@ pub struct Capabilities {
     /// Whether it is set up to have an Agent Card, loaded or not: a name card
     /// never stands in for one whose agent can't be reached now.
     pub card_expected: bool,
+    /// Why an expected Agent Card hasn't loaded yet, with its sanitized
+    /// configured endpoint.
+    pub card_unavailable: Option<crate::capabilities::CardUnavailable>,
     /// Whether an agent behind it answers the messages that trigger it: of
     /// a group's adapters, a triggering message goes to the one that sent
     /// what it replies to, else the first that answers.
@@ -290,6 +308,7 @@ impl Default for Capabilities {
             accepts: vec!["text".into(), "data".into()],
             agent_card: None,
             card_expected: false,
+            card_unavailable: None,
             answers: true,
         }
     }
@@ -566,6 +585,11 @@ impl<C: Clock, T: Timer> Handlers<C, T> {
         instances: Option<&BTreeSet<String>>,
     ) -> Result<Withdrawal, WithdrawRefused> {
         self.adapter.withdraw(group, identity, instances)
+    }
+
+    /// Its adapter's [`Adapter::try_card`].
+    pub fn try_card(&self, now: bool) -> Option<BoxFuture<()>> {
+        self.adapter.try_card(now)
     }
 
     /// Its adapter's [`Adapter::close`].

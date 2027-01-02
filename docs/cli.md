@@ -413,7 +413,7 @@ agentconnect version [OPTIONS]
 
 ### `agentconnect status`
 
-Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7. Says so too when an MCP session left messages that this runtime doesn't deliver, warns when your agent's card can't be sent, for example because it has too many skills, warns when the relay lacks something that this version uses, and warns of a database that can't be used: which file it is and what helps.
+Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7. Says so too when an MCP session left messages that this runtime doesn't deliver, warns when your agent's card hasn't loaded or can't be sent, for example because it has too many skills, warns when the relay lacks something that this version uses, and warns of a database that can't be used: which file it is and what helps.
 
 ```text
 agentconnect status [OPTIONS]
@@ -421,7 +421,7 @@ agentconnect status [OPTIONS]
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--human` | flag | off | Your own view, with the human token: counts what the agent isn't shown, and warns when this computer's clock and the relay's differ. |
+| `--human` | flag | off | Your own view, with the human token: counts what the agent isn't shown, and warns when this computer's clock and the relay's differ or with why a local agent's card hasn't loaded. Tries that card again first, for at most a second. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 

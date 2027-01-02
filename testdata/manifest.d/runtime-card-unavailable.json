@@ -1,0 +1,8 @@
+{
+  "description": "Where a configured agent is, as it is shown (scheme://host:port only, stripping credentials, paths, queries and fragments; or a socket's path), and the plain-words status warning when its expected own Agent Card hasn't loaded (runtime::capabilities::shown_endpoint, CardUnavailable, daemon a2a_adapter._origin). Replayed and written by runtime/tests/card_unavailable_vectors.rs, and checked against Python in daemon/tests/test_a2a_unavailable.py.",
+  "suites": [
+    "rust",
+    "python"
+  ],
+  "written_by": "runtime/tests/card_unavailable_vectors.rs"
+}

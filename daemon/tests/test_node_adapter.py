@@ -117,6 +117,7 @@ def test_its_capabilities_are_the_fields_the_node_reads() -> None:
         "accepts": ["text"],
         "agent_card": {"name": "r"},
         "card_expected": False,
+        "card_unavailable": None,
         "answers": False,
     }
 

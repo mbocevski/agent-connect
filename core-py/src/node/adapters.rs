@@ -62,7 +62,8 @@ use std::time::Duration;
 
 use agentconnect_runtime::config::py_repr;
 use agentconnect_runtime::delivery::{
-    Adapter, BoxFuture, Capabilities, Handover, Outcome, View, WithdrawRefused, Withdrawal,
+    Adapter, BoxFuture, CARD_WAIT, Capabilities, Handover, Outcome, View, WithdrawRefused,
+    Withdrawal,
 };
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::emit::Event;
@@ -409,6 +410,8 @@ pub(super) struct PyNodeAdapter {
     name: String,
     restricted: bool,
     times_deliveries: bool,
+    /// Its face can have its Agent Card tried (`_try_card`).
+    tries_card: bool,
     capabilities: Capabilities,
     obj: Arc<Py<PyAny>>,
     boundary: Arc<Boundary>,
@@ -483,6 +486,7 @@ impl PyNodeAdapter {
             name,
             restricted,
             times_deliveries,
+            tries_card: obj.hasattr("_try_card")?,
             capabilities,
             obj: Arc::new(obj.clone().unbind()),
             boundary: Arc::clone(boundary),
@@ -579,6 +583,25 @@ fn notified(r: &Reported) -> Outcome {
     }
 }
 
+fn parse_card_unavailable(
+    fields: Vec<(String, Json)>,
+) -> Option<agentconnect_runtime::capabilities::CardUnavailable> {
+    use agentconnect_runtime::capabilities::{CardSetting, CardUnavailable, CardUnavailableReason};
+
+    let mut endpoint = None;
+    let mut reason = None;
+    let mut setting = None;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("endpoint", Json::String(s)) => endpoint = Some(s),
+            ("reason", Json::String(r)) => reason = Some(CardUnavailableReason::from_code(&r)?),
+            ("setting", Json::String(s)) => setting = Some(CardSetting::from_name(&s)?),
+            _ => return None,
+        }
+    }
+    Some(CardUnavailable::new(&endpoint?, setting?, reason?))
+}
+
 /// The capabilities the host's face of an adapter gave as JSON text, as
 /// the node reads them; Python's defaults for what it leaves out.
 pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
@@ -600,8 +623,14 @@ pub(super) fn capabilities(text: &str) -> Option<Capabilities> {
             ("agent_card", Json::Null) => caps.agent_card = None,
             ("agent_card", card @ Json::Object(_)) => caps.agent_card = Some(card),
             ("card_expected", Json::Bool(b)) => caps.card_expected = b,
+            ("card_unavailable", Json::Null) => caps.card_unavailable = None,
+            ("card_unavailable", Json::Object(obj)) => {
+                caps.card_unavailable = Some(parse_card_unavailable(obj)?);
+            }
             ("answers", Json::Bool(b)) => caps.answers = b,
-            ("accepts" | "agent_card" | "card_expected" | "answers", _) => return None,
+            ("accepts" | "agent_card" | "card_expected" | "card_unavailable" | "answers", _) => {
+                return None;
+            }
             _ => {}
         }
     }
@@ -668,6 +697,32 @@ impl Adapter for PyNodeAdapter {
         let label = format!("{}:{}", self.name, event.event_id);
         let args = vec![view.map(pyjson::dumps), Some(event_text(event))];
         self.hand("event_json", args, label, None, true, None, notified)
+    }
+
+    /// Not cancelled when nobody waits any more: the try goes on, within the
+    /// adapter's own limit, and its news comes as the capabilities' change.
+    fn try_card(&self, now: bool) -> Option<BoxFuture<()>> {
+        if !self.tries_card {
+            return None;
+        }
+        let (reported, done) = oneshot::channel();
+        let sent = self.boundary.send(Job::Hand {
+            adapter: Arc::clone(&self.obj),
+            method: "_try_card",
+            args: vec![now.then(|| "now".to_owned())],
+            label: format!("{}:card", self.name),
+            due: None,
+            closing: None,
+            reported,
+            stopped: oneshot::channel().0,
+            call: oneshot::channel().0,
+        });
+        let until = Instant::now() + CARD_WAIT;
+        sent.then(|| -> BoxFuture<()> {
+            Box::pin(async move {
+                let _ = timeout_at(until, done).await;
+            })
+        })
     }
 
     fn close(&self) -> Option<Handover> {
@@ -1061,6 +1116,39 @@ mod tests {
                 .card_expected
         );
         assert_eq!(capabilities(r#"{"card_expected": 1}"#), None);
+        let unavail = capabilities(
+            r#"{"card_expected": true, "card_unavailable": {"endpoint": "http://u:p@127.0.0.1:9999/x", "reason": "refused", "setting": "a2a.local_agent_url"}}"#,
+        )
+        .unwrap()
+        .card_unavailable
+        .unwrap();
+        assert_eq!(unavail.endpoint(), "http://127.0.0.1:9999");
+        assert_eq!(unavail.reason.code(), "refused");
+        assert_eq!(
+            capabilities(r#"{"card_unavailable": null}"#)
+                .unwrap()
+                .card_unavailable,
+            None
+        );
+        assert_eq!(capabilities(r#"{"card_unavailable": 1}"#), None);
+        assert_eq!(
+            capabilities(
+                r#"{"card_unavailable": {"endpoint": "http://127.0.0.1:9", "reason": "nope", "setting": "a2a.local_agent_url"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            capabilities(
+                r#"{"card_unavailable": {"endpoint": "http://127.0.0.1:9", "reason": "refused", "setting": "a2a.local_agent_url", "extra": 1}}"#
+            ),
+            None
+        );
+        for setting in [r#""#, r#", "setting": "a2a.other""#] {
+            let text = format!(
+                r#"{{"card_unavailable": {{"endpoint": "http://127.0.0.1:9", "reason": "refused"{setting}}}}}"#
+            );
+            assert_eq!(capabilities(&text), None, "{setting}");
+        }
         assert_eq!(capabilities("[]"), None);
     }
 

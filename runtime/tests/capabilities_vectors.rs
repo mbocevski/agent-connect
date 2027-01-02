@@ -66,6 +66,7 @@ impl CardHost for Host<'_> {
                         accepts,
                         agent_card: card,
                         card_expected: false,
+                        card_unavailable: None,
                         answers: true,
                     },
                 )

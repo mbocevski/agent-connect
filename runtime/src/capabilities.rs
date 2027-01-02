@@ -143,6 +143,246 @@ impl CardRefusal {
     }
 }
 
+/// What the status says when an adapter expects a card and hasn't reported why
+/// none is loaded yet.
+pub const CARD_AWAITED_WARNING: &str =
+    "your agent's card hasn't loaded yet; start the agent or check its configuration";
+
+/// Placeholder shown when a configured URL can't be reduced safely to
+/// `scheme://host:port`.
+pub const UNPARSABLE_ENDPOINT: &str = "(unparsable)";
+
+/// `scheme://host:port` of `url`, with credentials, path, query and fragment
+/// stripped; [`UNPARSABLE_ENDPOINT`] when `url` can't be parsed safely.
+#[must_use]
+pub fn shown_endpoint(url: &str) -> String {
+    let Some((raw_scheme, rest)) = url.split_once("://") else {
+        return UNPARSABLE_ENDPOINT.to_owned();
+    };
+    let mut chars = raw_scheme.chars();
+    let scheme_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok {
+        return UNPARSABLE_ENDPOINT.to_owned();
+    }
+    let scheme = raw_scheme.to_ascii_lowercase();
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    // An unencoded `@` after `/`, `?` or `#` may mean a password held one of
+    // those delimiters, so `authority` would hold part of the user info.
+    if tail.contains(['@', '\u{fe6b}', '\u{ff20}']) {
+        return UNPARSABLE_ENDPOINT.to_owned();
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.contains(['%', '\u{fe6b}', '\u{ff20}']) {
+        return UNPARSABLE_ENDPOINT.to_owned();
+    }
+    let (shown_host, port_part) = if let Some(after) = host_port.strip_prefix('[') {
+        let Some((v6, rest_port)) = after.split_once(']') else {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        };
+        if v6.is_empty()
+            || !v6.contains(':')
+            || !v6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        }
+        (format!("[{}]", v6.to_ascii_lowercase()), rest_port)
+    } else {
+        let (h, rest_port) = host_port
+            .find(':')
+            .map_or((host_port, ""), |i| (&host_port[..i], &host_port[i..]));
+        if h.is_empty()
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        }
+        (h.to_ascii_lowercase(), rest_port)
+    };
+    let port = if port_part.is_empty() {
+        match scheme.as_str() {
+            "http" => 80u16,
+            "https" => 443u16,
+            _ => return UNPARSABLE_ENDPOINT.to_owned(),
+        }
+    } else {
+        let Some(digits) = port_part.strip_prefix(':') else {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        }
+        let Ok(parsed) = digits.parse::<u16>() else {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        };
+        if parsed == 0 {
+            return UNPARSABLE_ENDPOINT.to_owned();
+        }
+        parsed
+    };
+    format!("{scheme}://{shown_host}:{port}")
+}
+
+/// Why an expected own Agent Card hasn't loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardUnavailableReason {
+    /// Nothing answers over HTTP there, or only that it can't now.
+    Refused,
+    /// The agent refused the token, or wants one.
+    TokenRefused,
+    /// Fetching the card timed out.
+    TimedOut,
+    /// Something answered, and it wasn't a usable Agent Card.
+    NotAgentCard,
+    /// The card's interface URL names another scheme, host or port than configured.
+    OtherAgent,
+}
+
+impl CardUnavailableReason {
+    /// Wire code in `GET /v0/status` and adapter capabilities.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::TokenRefused => "token_refused",
+            Self::TimedOut => "timed_out",
+            Self::NotAgentCard => "not_agent_card",
+            Self::OtherAgent => "other_agent",
+        }
+    }
+
+    /// Parse a wire code.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "refused" => Some(Self::Refused),
+            "token_refused" => Some(Self::TokenRefused),
+            "timed_out" => Some(Self::TimedOut),
+            "not_agent_card" => Some(Self::NotAgentCard),
+            "other_agent" => Some(Self::OtherAgent),
+            _ => None,
+        }
+    }
+}
+
+/// The setting that says where the agent is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardSetting {
+    /// `a2a.local_agent_url`.
+    Url,
+    /// `a2a.local_agent_socket`, which every request goes to.
+    Socket,
+    /// `a2a.restricted_agent_socket`, the restricted tier's.
+    RestrictedSocket,
+}
+
+impl CardSetting {
+    /// Its name in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Url => "a2a.local_agent_url",
+            Self::Socket => "a2a.local_agent_socket",
+            Self::RestrictedSocket => "a2a.restricted_agent_socket",
+        }
+    }
+
+    /// The setting of that name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Url, Self::Socket, Self::RestrictedSocket]
+            .into_iter()
+            .find(|s| s.name() == name)
+    }
+}
+
+/// An expected own Agent Card that hasn't been loaded yet: where the agent is
+/// configured to be, and why its card isn't there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardUnavailable {
+    endpoint: String,
+    setting: CardSetting,
+    /// Why the card hasn't loaded.
+    pub reason: CardUnavailableReason,
+}
+
+impl CardUnavailable {
+    /// `address` is what `setting` holds. A URL is reduced to
+    /// `scheme://host:port`, so credentials, paths and queries never enter
+    /// `Capabilities` or `GET /v0/status`; a socket's path is shown, unless it
+    /// has a control character, which a terminal would act on.
+    #[must_use]
+    pub fn new(address: &str, setting: CardSetting, reason: CardUnavailableReason) -> Self {
+        let endpoint = match setting {
+            CardSetting::Url => shown_endpoint(address),
+            _ if address.chars().any(char::is_control) => UNPARSABLE_ENDPOINT.to_owned(),
+            _ => address.to_owned(),
+        };
+        Self {
+            endpoint,
+            setting,
+            reason,
+        }
+    }
+
+    /// The configured endpoint as `scheme://host:port` (or `(unparsable)`), or
+    /// the socket's path.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Plain-words guidance for the person, naming the configured endpoint and
+    /// reason, with no text from the agent.
+    #[must_use]
+    pub fn warning(&self) -> String {
+        let setting = self.setting.name();
+        let (why, help) = match self.reason {
+            CardUnavailableReason::Refused => (
+                "nothing usable answers",
+                format!("start the agent or check {setting}"),
+            ),
+            CardUnavailableReason::TokenRefused => (
+                "the agent refused the token or wants one",
+                match self.setting {
+                    CardSetting::RestrictedSocket => {
+                        "the restricted tier's agent gets none, so let it answer without".to_owned()
+                    }
+                    _ => "check a2a.local_agent_token_file".to_owned(),
+                },
+            ),
+            CardUnavailableReason::TimedOut => (
+                "timed out",
+                format!("check that the agent answers or check {setting}"),
+            ),
+            CardUnavailableReason::NotAgentCard => (
+                "not an Agent Card",
+                match self.setting {
+                    CardSetting::Url => {
+                        format!("check what listens at {setting} and the path in it")
+                    }
+                    CardSetting::Socket => format!(
+                        "check what listens at {setting} and the path in a2a.local_agent_url"
+                    ),
+                    CardSetting::RestrictedSocket => format!("check what listens at {setting}"),
+                },
+            ),
+            CardUnavailableReason::OtherAgent => (
+                "its card names another address; localhost and 127.0.0.1 count as different",
+                format!("match the URL in its card with {setting}"),
+            ),
+        };
+        let endpoint = &self.endpoint;
+        format!("your agent's card at {endpoint} hasn't loaded ({why}); {help}")
+    }
+}
+
 /// Why `card` can't be sent, or `None` if it can: what [`queue_card`] and the
 /// send path refuse.
 #[must_use]
